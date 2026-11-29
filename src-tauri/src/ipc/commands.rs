@@ -178,21 +178,8 @@ async fn start_core_inner(app: &AppHandle, state: &AppState) -> Result<(), Strin
     // 【APP48 任务3】内核运行中：授权请求优先借道本地混合代理穿透阻断
     crate::core::license::set_local_mixed_port(state.settings.read().mixed_port);
 
-    // 启动后自动测速并切换到延迟最低的可用节点（用户随后仍可手动改选）
-    // 【APP26 任务2.3】仅当未开启 Go AIM 且用户从未手动点选节点时才自动优选
-    // APP34：移动端由内核启动流程（kernel.rs auto_select_best_proxy）统一
-    // 负责自动选点，这里跳过，避免同一轮启动并发两套测速重复轰击扩展内存。
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    if should_auto_select(state)
-        && let Some(group) = state.main_selector.read().clone()
-    {
-        spawn_auto_select(
-            app.clone(),
-            state.api_addr.read().clone(),
-            state.api_secret.read().clone(),
-            group,
-        );
-    }
+    // 启动后的最优节点选择与死节点即刻恢复统一由 apply_prepared →
+    // spawn_post_start_node_optimization 调度（全平台单轨，避免重复测速）。
     // 【APP6 任务2】iOS 上 VPN 运行在独立 PrismVPN 扩展进程，此前启动后
     // 从不执行首次内网握手激活；这里无论平台统一在启动成功后对开启的
     // Go Lan 触发一次 WireGuard 握手（发包即握手，wg-easy 立即显示在线）
@@ -370,19 +357,50 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
     let api_secret = generate_secret();
 
     // 配置构建：自定义规则 + Clash YAML（多订阅合并）→ sing-box runtime JSON
-    // Go Lan / Go Cus 仅在授权激活时生效（未激活传入默认配置 = 完全关闭）
-    let custom_rules = crate::core::store::load_custom_rules(&state.data_dir);
+    // Go Lan / Go Cus / 自定义规则仅在授权激活时生效（未激活传入空配置 = 完全关闭）
     let pro_unlocked = state.is_pro_active();
+    let custom_rules = if pro_unlocked {
+        crate::core::store::load_custom_rules(&state.data_dir)
+    } else {
+        Vec::new()
+    };
     let (go_lan_cfg, go_cus_cfg) = if pro_unlocked {
         (state.go_lan.read().clone(), state.go_cus.read().clone())
     } else {
         (Default::default(), Default::default())
     };
+    // 桌面端 TUN 属于 Pro 专属：授权过期或撤销后自动降级为系统代理，确保重启/重连合规
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let mode = if !pro_unlocked && mode == RunMode::Tun {
+        tracing::info!("未激活 Pro，桌面端运行模式由 Tun 自动降级为 SystemProxy");
+        *state.mode.write() = RunMode::SystemProxy;
+        RunMode::SystemProxy
+    } else {
+        mode
+    };
+    // 启动/重启前若历史缓存已确认默认节点死亡（delay == 0）或缺失，优先以缓存中
+    // 确认存活的最优节点作为初始 Proxy.default，避免内核启动瞬间直撞死节点报错。
+    let mut build_settings = settings.clone();
+    {
+        let metrics = state.node_metrics.read();
+        if let Some(alive_default) = crate::core::state::pick_initial_alive_default(
+            &settings,
+            &metrics.delays,
+            metrics.aim_best_node.as_deref(),
+            pro_unlocked && settings.go_aim_enabled,
+        ) {
+            tracing::info!(
+                "启动预选：原默认节点 {:?} 缺失或历史测速不可用，初始路由切换至缓存存活节点「{alive_default}」",
+                settings.selected_node
+            );
+            build_settings.selected_node = Some(alive_default);
+        }
+    }
     let built = crate::core::config_builder::build(
         &profiles,
         &custom_rules,
         mode,
-        &settings,
+        &build_settings,
         &state.data_dir,
         &work_dir,
         &api_addr,
@@ -477,33 +495,142 @@ fn post_start_optimization_route(
     }
 }
 
-/// 【APP82 任务3.2.1】内核就绪 1200ms 后在后台执行启动择优：给 iOS utun
-/// 路由与物理网卡绑定留出稳定时间，避免启动后 24ms 抢跑导致全员 0ms DEAD。
-/// AppState 由 Tauri 管理，后台任务通过 AppHandle 重新取用，避免为单一
-/// 函数改变全局状态所有权。
+/// 启动 / 重启 / 热重载即时健康体检与死节点秒级应急恢复：
+/// 先对当前内核主选择组实际激活的节点做一次真实 Clash API 204 测速（主测 Cloudflare，
+/// 备测 gstatic）。若该节点已不可用（如节点返回 name error / HTTP 200 / i/o timeout），
+/// 无论是否开启 Go AIM、也无论此前是否残留旧节点选择，都立刻在 1–2 秒内分波切换至
+/// 真正可用的低延迟节点，避免流量在 Go AIM 深度探测或全量测速完成前持续报错。
+async fn fast_recover_if_current_node_dead(
+    app_handle: &AppHandle,
+    state: &AppState,
+    reason: &str,
+) -> bool {
+    const PRIMARY_URL: &str = "http://cp.cloudflare.com/generate_204";
+    const FALLBACK_URL: &str = "http://www.gstatic.com/generate_204";
+    const CHECK_TIMEOUT_MS: u32 = 2200;
+
+    let api = state.kernel_api();
+    let main_group = state
+        .main_selector
+        .read()
+        .clone()
+        .unwrap_or_else(|| "Proxy".to_string());
+    let current_now = api.get_proxies().await.ok().and_then(|p| {
+        p.get("proxies")
+            .and_then(|m| m.get(&main_group))
+            .and_then(|g| g.get("now"))
+            .and_then(|v| v.as_str().map(String::from))
+    });
+    let Some(current) = current_now else {
+        return false;
+    };
+    let need_recover = if current.is_empty()
+        || current == main_group
+        || crate::core::config_builder::is_builtin_non_proxy_tag(&current)
+        || crate::core::config_builder::is_info_or_ad_node_name(&current)
+    {
+        true
+    } else {
+        let alive_delay = api
+            .test_delay(&current, PRIMARY_URL, CHECK_TIMEOUT_MS)
+            .await
+            .filter(|d| *d >= 5)
+            .or(api
+                .test_delay(&current, FALLBACK_URL, CHECK_TIMEOUT_MS)
+                .await
+                .filter(|d| *d >= 5));
+        if let Some(d) = alive_delay {
+            state.record_node_delays([(current.clone(), d as u32)]);
+            false
+        } else {
+            state.record_node_delays([(current.clone(), 0)]);
+            true
+        }
+    };
+    if !need_recover {
+        return false;
+    }
+
+    crate::core::logger::warn(
+        crate::core::logger::MOD_NODE,
+        &format!("[{reason}] 检测到默认节点「{current}」当前不可用，立即自动寻找最优可用节点"),
+    );
+    match crate::core::kernel::auto_select_best_proxy(&api, &main_group, app_handle.clone()).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("[{reason}] 死节点应急切优失败: {e:#}");
+            false
+        }
+    }
+}
+
+/// 执行启动 / 重启 / 热重载后的统一双轨择优调度（已处于 Running 且内核 API 已响应）。
+async fn run_post_ready_node_optimization(app_handle: AppHandle, reason: &'static str) {
+    let state = app_handle.state::<AppState>();
+    if *state.status.read() != CoreStatus::Running {
+        return;
+    }
+    // 第一步：无论走 Go AIM 还是全量延迟择优，先秒级校验当前默认节点是否存活；
+    // 若默认节点不可用立刻切到可用节点，防止启动/重启瞬间在死节点上报错刷屏。
+    let _ = fast_recover_if_current_node_dead(&app_handle, &state, reason).await;
+
+    if *state.status.read() != CoreStatus::Running {
+        return;
+    }
+    // 800ms–1200ms 内用户可能关闭开关或授权状态发生变化，以执行时状态为准。
+    let route = post_start_optimization_route(
+        state.is_pro_active(),
+        state.settings.read().go_aim_enabled,
+    );
+    match route {
+        PostStartOptimizationRoute::Aim => {
+            crate::core::go_aim::spawn_monitor(app_handle.clone());
+            crate::core::go_aim::start_probe(app_handle.clone());
+        }
+        PostStartOptimizationRoute::Latency => {
+            if let Err(e) = run_all_delays(app_handle.clone(), &state, true).await {
+                tracing::warn!("{reason}全量测速择优失败: {e}");
+            }
+        }
+    }
+}
+
+/// 【APP82 任务3.2.1】内核就绪 1000ms 后在后台执行启动/重启择优：给 iOS utun
+/// 路由与物理网卡绑定留出稳定时间，避免抢跑导致全员 0ms DEAD。
 fn spawn_post_start_node_optimization(app_handle: AppHandle, _state: &AppState) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        run_post_ready_node_optimization(app_handle, "内核启动/重启").await;
+    });
+}
+
+/// iOS 配置热重载后的最优节点复检：等待扩展侧 kqueue 完成软重启并恢复 Clash API
+/// 响应（最长 5 秒），随后执行与冷启动完全一致的死节点即刻恢复 + 自动择优。
+#[cfg(target_os = "ios")]
+fn spawn_post_reload_node_optimization(app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         let state = app_handle.state::<AppState>();
         if *state.status.read() != CoreStatus::Running {
             return;
         }
-        // 800ms 内用户可能关闭开关或授权状态发生变化，以执行时状态为准。
-        let route = post_start_optimization_route(
-            state.is_pro_active(),
-            state.settings.read().go_aim_enabled,
-        );
-        match route {
-            PostStartOptimizationRoute::Aim => {
-                crate::core::go_aim::spawn_monitor(app_handle.clone());
-                crate::core::go_aim::start_probe(app_handle.clone());
+        let api = state.kernel_api();
+        let mut ready = false;
+        for _ in 0..25 {
+            if *state.status.read() != CoreStatus::Running {
+                return;
             }
-            PostStartOptimizationRoute::Latency => {
-                if let Err(e) = run_all_delays(app_handle.clone(), &state, true).await {
-                    tracing::warn!("启动后全量测速择优失败: {e}");
-                }
+            if api.get_version().await.is_ok() {
+                ready = true;
+                break;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+        if !ready {
+            tracing::warn!("热重载后等待扩展 Clash API 恢复超时，跳过本轮自动选点");
+            return;
+        }
+        run_post_ready_node_optimization(app_handle, "内核热重载").await;
     });
 }
 
@@ -555,6 +682,8 @@ async fn apply_prepared(
         })?;
 
     *state.kernel_handle.write() = Some(Arc::new(handle));
+    // 新内核实例启动：清空上一轮 Go AIM 锁定缓存，确保本轮探测后必然向新内核下发 select_proxy
+    *state.aim_locked_node.write() = None;
 
     // 内核启动成功：清空运行时统计（60s 队列 / 活跃连接 / 分析聚合），
     // 今日流量基数不动（事件流随后会重新填充）
@@ -785,21 +914,8 @@ pub(crate) async fn restart_core(app: &AppHandle, state: &AppState) -> Result<()
         sanitize_err(&e.to_string())
     })?;
     crate::core::license::set_local_mixed_port(state.settings.read().mixed_port);
-
-    // 与 start_core 一致：重启后自动测速选点（APP26：同样受 Go AIM /
-    // 用户手动选点条件约束）
-    // APP34：移动端重启后的选点由 kernel.rs 统一负责，这里跳过避免重复测速。
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    if should_auto_select(state)
-        && let Some(group) = state.main_selector.read().clone()
-    {
-        spawn_auto_select(
-            app.clone(),
-            state.api_addr.read().clone(),
-            state.api_secret.read().clone(),
-            group,
-        );
-    }
+    // 重启后的死节点恢复与最优节点选择已由 apply_prepared →
+    // spawn_post_start_node_optimization 统一调度，不再重复发起 spawn_auto_select。
     Ok(())
 }
 
@@ -942,11 +1058,7 @@ async fn auto_select_fastest(
 ) -> anyhow::Result<Option<String>> {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        let endpoints = crate::core::kernel::collect_node_endpoints(data_dir);
-        if endpoints.is_empty() {
-            tracing::warn!("auto select: 无可用节点 server/port，跳过 TCP 测速");
-            return Ok(None);
-        }
+        let _ = data_dir;
         let proxies = api.get_proxies().await?;
         let empty = serde_json::Map::new();
         let map = proxies
@@ -966,20 +1078,47 @@ async fn auto_select_fastest(
         let candidates: Vec<String> = members
             .into_iter()
             .filter(|n| !crate::core::config_builder::is_builtin_non_proxy_tag(n))
+            .filter(|n| !crate::core::config_builder::is_info_or_ad_node_name(n))
             .filter(|n| map.get(n).map(|i| i.get("all").is_none()).unwrap_or(true))
             .collect();
-        let best = crate::core::kernel::tcp_select_fastest(&candidates, &endpoints).await;
-        // 【v0.4.25 任务4】手动指定绝对锁：测速完成后若用户已手动指定且节点
-        // 仍可用，绝不切换，只记录保持日志。
-        if manual_lock_keeps_node(state, &candidates) {
+        // 使用分波有界真实 Clash API 测速（6 路并发，避免原始 TCP 握手选中坏 WS/TLS 节点）
+        let best = crate::core::kernel::test_fastest_bounded(
+            api,
+            &candidates,
+            "http://cp.cloudflare.com/generate_204",
+            "http://www.gstatic.com/generate_204",
+            2400,
+        )
+        .await;
+        // 【v0.4.25 任务4】手动指定绝对锁：若用户手动指定的节点仍存活，则保留不覆盖；
+        // 若已不可用则放行自动切优。
+        let keep_manual = if manual_lock_keeps_node(state, &candidates) {
+            if let Some(cur) = state.settings.read().selected_node.clone() {
+                api.test_delay(&cur, "http://cp.cloudflare.com/generate_204", 2200)
+                    .await
+                    .filter(|d| *d >= 5)
+                    .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if keep_manual {
             return Ok(None);
         }
-        if let Some((name, _)) = &best {
-            // 仅发送 1 次 PUT 切换，避免任何额外重启动作
+        if let Some((name, delay)) = &best {
             api.select_proxy(group, name).await?;
+            let _ = api.select_proxy("GLOBAL", name).await;
             if state.settings.read().close_connections_on_switch {
                 let _ = api.close_all_connections().await;
             }
+            let mut settings = state.settings.read().clone();
+            settings.selected_node = Some(name.clone());
+            settings.user_manually_selected_node = false;
+            *state.user_manually_selected_node.write() = false;
+            let _ = state.save_settings(settings);
+            state.record_node_delays([(name.clone(), *delay as u32)]);
         }
         return Ok(best.map(|(name, _)| name));
     }
@@ -2429,6 +2568,12 @@ async fn hot_reload_mobile_config(app: &AppHandle, state: &AppState) -> Result<(
             .map_err(|e| format!("写入 App Group 热重载配置失败: {e}"))?;
         tracing::info!("hot reload config atomically written to {}", shared.display());
     }
+    if !prepared.built.final_group.is_empty() {
+        *state.main_selector.write() = Some(prepared.built.final_group);
+    }
+    // 扩展软重启后会按新配置重建 sing-box，清空旧 Go AIM 锁定缓存并异步重新校验最优节点
+    *state.aim_locked_node.write() = None;
+    spawn_post_reload_node_optimization(app.clone());
     Ok(())
 }
 
@@ -3655,7 +3800,11 @@ async fn run_all_delays(
         while stream.next().await.is_some() {}
     }
 
-    // 第二步：20 路并发滑动窗口测速
+    // 第二步：平滑并发滑动窗口测速（iOS 限制 8 路，守住 50MB Jetsam 与 DNS 频控红线；桌面 20 路）
+    #[cfg(target_os = "ios")]
+    const DELAY_CONCURRENCY: usize = 8;
+    #[cfg(not(target_os = "ios"))]
+    const DELAY_CONCURRENCY: usize = 20;
     let api = state.kernel_api();
     let mut all: Vec<(String, u32)> = Vec::with_capacity(total);
     let mut batch: Vec<(String, u32)> = Vec::new();
@@ -3699,7 +3848,7 @@ async fn run_all_delays(
                     (n.name, d)
                 }
             })
-            .buffer_unordered(20);
+            .buffer_unordered(DELAY_CONCURRENCY);
         while let Some((name, d)) = stream.next().await {
             done += 1;
             all.push((name.clone(), d));
@@ -3728,19 +3877,27 @@ async fn run_all_delays(
         }
     }
 
-    // 【v0.4.25 任务4】手动指定绝对锁：按本次实测节点列表统一判定。
-    // 启动择优（startup_optimization）同样受锁约束，绝不再绕过用户手动指定。
+    // 【v0.4.25 任务4】手动指定绝对锁：按本次实测节点列表统一判定；
+    // 若启动/重启/热重载后实测表明手动指定节点已失效（0ms），自动解除死锁并切换至最优可用节点。
     let best = lowest_latency_node(&all);
     let available: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
-    let auto_allowed = should_auto_select_node(&state.settings.read().clone(), &available);
+    let settings_snapshot = state.settings.read().clone();
+    let auto_allowed = should_auto_select_node(&settings_snapshot, &available);
+    let dead_manual_override =
+        startup_optimization && crate::core::state::should_override_dead_manual_node(&settings_snapshot, &all);
     if let Some((best_name, best_delay)) = best.clone()
-        && auto_allowed
+        && (auto_allowed || dead_manual_override)
     {
+        let prev_node = settings_snapshot.selected_node.clone().unwrap_or_default();
         let mut settings = state.settings.read().clone();
         let selection_changed = settings.selected_node.as_deref() != Some(best_name.as_str())
-            || settings.user_manually_selected_node;
+            || settings.user_manually_selected_node
+            || (dead_manual_override && settings.go_aim_pinned_node.is_some());
         settings.selected_node = Some(best_name.clone());
         settings.user_manually_selected_node = false;
+        if dead_manual_override {
+            settings.go_aim_pinned_node = None;
+        }
         *state.user_manually_selected_node.write() = false;
         if selection_changed && let Err(e) = state.save_settings(settings) {
             tracing::warn!("[APP54] 测速自动选点落盘失败: {e}");
@@ -3763,9 +3920,17 @@ async fn run_all_delays(
             }
         }
         let _ = app.emit("proxies://changed", ());
+        let _ = app.emit(
+            "settings://updated",
+            serde_json::to_value(state.settings.read().clone()).unwrap_or_default(),
+        );
         crate::core::logger::info(
             crate::core::logger::MOD_NODE,
-            &if startup_optimization {
+            &if dead_manual_override {
+                format!(
+                    "[自动容灾] 原节点「{prev_node}」启动/重启后不可用，已自动切换至最优节点「{best_name}」（{best_delay}ms）"
+                )
+            } else if startup_optimization {
                 format!(
                     "[自动择优] 全量测速完成，已自动选择最低延迟节点「{best_name}」（{best_delay}ms）"
                 )
