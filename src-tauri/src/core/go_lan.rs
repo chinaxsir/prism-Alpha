@@ -1486,6 +1486,25 @@ fn split_endpoint(hostport: &str) -> Result<(String, u16), String> {
 ///    1500ms 上限），取 `type == 1` 的最新 IPv4 记录；
 /// 4. DoH 失败才回退系统 `ToSocketAddrs`（800ms）；
 /// 5. 全部超时 → 后台线程继续解析并回填缓存，本次原样返回域名。
+/// 拒绝 FakeIP (198.18.0.0/15)、Prism TUN (172.19.0.0/16)、回环/链路本地/未指定 IP，
+/// 防止本机开启 FakeIP 代理时把 WireGuard DDNS 服务端解析污染成假 IP。
+fn is_routable_endpoint_ipv4(ip: &str) -> bool {
+    let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [b0, b1, ..] = v4.octets();
+    if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() {
+        return false;
+    }
+    if b0 == 172 && b1 == 19 {
+        return false;
+    }
+    if b0 == 198 && (b1 == 18 || b1 == 19) {
+        return false;
+    }
+    true
+}
+
 pub fn resolve_endpoint_host_to_ip(host: &str) -> String {
     let host = host.trim().trim_end_matches('/');
     if host.is_empty() {
@@ -1495,25 +1514,34 @@ pub fn resolve_endpoint_host_to_ip(host: &str) -> String {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_string();
     }
+    // 单元测试环境跳过外部网络解析，避免本机代理/FakeIP 污染结果
+    if cfg!(test) {
+        return host.to_string();
+    }
     let key = host.to_ascii_lowercase();
-    if let Some(ip) = endpoint_cache_get(&key) {
+    if let Some(ip) = endpoint_cache_get(&key)
+        && is_routable_endpoint_ipv4(&ip)
+    {
         return ip;
     }
     // 2. 同步 DoH（国内 223.5.5.5 / 1.12.12.12，1500ms）
-    if let Some(ip) = doh_resolve_ipv4(host) {
+    if let Some(ip) = doh_resolve_ipv4(host).filter(|ip| is_routable_endpoint_ipv4(ip)) {
         endpoint_cache_put(&key, &ip);
         return ip;
     }
-    // 3. DoH 失败：回退系统原生解析（800ms 硬性限时）
-    if let Some(ip) = resolve_with_deadline(host, 800) {
+    // 3. DoH 失败：回退系统原生解析（800ms 硬性限时），严格过滤 FakeIP / TUN
+    if let Some(ip) = resolve_with_deadline(host, 800).filter(|ip| is_routable_endpoint_ipv4(ip)) {
         endpoint_cache_put(&key, &ip);
         return ip;
     }
     // 4. 超时：后台继续解析并回填缓存，本次先原样返回域名
     let host_owned = host.to_string();
     std::thread::spawn(move || {
-        if let Some(ip) =
-            doh_resolve_ipv4(&host_owned).or_else(|| resolve_with_deadline(&host_owned, 5000))
+        if let Some(ip) = doh_resolve_ipv4(&host_owned)
+            .filter(|ip| is_routable_endpoint_ipv4(ip))
+            .or_else(|| {
+                resolve_with_deadline(&host_owned, 5000).filter(|ip| is_routable_endpoint_ipv4(ip))
+            })
         {
             endpoint_cache_put(&host_owned.to_ascii_lowercase(), &ip);
         }

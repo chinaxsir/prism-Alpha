@@ -4835,15 +4835,22 @@ where
 {
     let started = std::time::Instant::now();
     let deadline = started + hard_budget;
-    let first_cap = hard_budget.min(std::time::Duration::from_millis(PROBE_TIMEOUT_MS));
-    let mut result = match tokio::time::timeout(first_cap, f()).await {
-        Ok(r) => r,
-        Err(_) => svc_unknown_status(
-            service,
-            None,
-            format!("单次请求超过 {}ms 超时上限", first_cap.as_millis()),
-            AimErrorKind::ConnectTimeout,
-        ),
+    let attempt_cap = std::time::Duration::from_millis(PROBE_TIMEOUT_MS);
+    // 仅当硬预算严格大于单次尝试上限（生产态 5500ms > 2800ms）时才对首次尝试加内层超时，
+    // 以便留出时间补测 1 次；当硬预算本身 <= 2800ms（含单元测试短超时）时直接交由外层
+    // `tokio::time::timeout(hard_budget)` 统一裁决为 `TASK_TIMEOUT`。
+    let mut result = if hard_budget > attempt_cap {
+        match tokio::time::timeout(attempt_cap, f()).await {
+            Ok(r) => r,
+            Err(_) => svc_unknown_status(
+                service,
+                None,
+                format!("单次请求超过 {}ms 超时上限", attempt_cap.as_millis()),
+                AimErrorKind::ConnectTimeout,
+            ),
+        }
+    } else {
+        f().await
     };
     let mut retry_count = 0u32;
     let first_verdict = result.verdict;
@@ -4854,16 +4861,7 @@ where
         && remaining >= std::time::Duration::from_millis(1200)
     {
         retry_count = 1;
-        let second_cap = remaining.min(std::time::Duration::from_millis(PROBE_TIMEOUT_MS));
-        result = match tokio::time::timeout(second_cap, f()).await {
-            Ok(r) => r,
-            Err(_) => svc_unknown_status(
-                service,
-                None,
-                format!("补测超过 {}ms 超时上限", second_cap.as_millis()),
-                AimErrorKind::ConnectTimeout,
-            ),
-        };
+        result = f().await;
     }
     result.retry_count = retry_count;
     result.elapsed_ms = Some(started.elapsed().as_millis() as u64);

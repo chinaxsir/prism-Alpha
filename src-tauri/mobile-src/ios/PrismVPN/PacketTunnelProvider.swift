@@ -1870,8 +1870,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let sent: ssize_t = query.withUnsafeBytes { qBuf in
             guard let qBase = qBuf.baseAddress else { return -1 }
-            return withUnsafePointer(to: &dest) { dPtr in
-                dPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+            return withUnsafePointer(to: &dest) { sinPtr in
+                sinPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
                     Darwin.sendto(
                         fd,
                         qBase,

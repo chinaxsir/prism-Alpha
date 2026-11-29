@@ -1093,7 +1093,8 @@ async fn auto_select_fastest(
         // 【v0.4.25 任务4】手动指定绝对锁：若用户手动指定的节点仍存活，则保留不覆盖；
         // 若已不可用则放行自动切优。
         let keep_manual = if manual_lock_keeps_node(state, &candidates) {
-            if let Some(cur) = state.settings.read().selected_node.clone() {
+            let cur_selected = state.settings.read().selected_node.clone();
+            if let Some(cur) = cur_selected {
                 api.test_delay(&cur, "http://cp.cloudflare.com/generate_204", 2200)
                     .await
                     .filter(|d| *d >= 5)

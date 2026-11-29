@@ -7148,10 +7148,10 @@ rules:
         go_lan.enabled = true;
         go_lan.lan_cidrs = vec!["192.168.10.0/24".to_string()];
         go_lan.wg_config = Some(crate::core::go_lan::WgManualConfig {
-            server: "ishow.indevs.in".to_string(),
+            server: "ddns-offline-test.invalid".to_string(),
             server_port: 51821,
-            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
-            peer_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".to_string(),
+            private_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_string(),
+            peer_public_key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".to_string(),
             pre_shared_key: None,
             local_ip: "10.196.0.2/24".to_string(),
             mtu: 1420,
@@ -7178,7 +7178,7 @@ rules:
                 for cidr in cidrs {
                     let s = cidr.as_str().unwrap_or("");
                     assert!(
-                        !s.contains("ishow.indevs.in"),
+                        !s.contains("ddns-offline-test.invalid"),
                         "绝不能把 DDNS 域名塞入 ip_cidr: {rule:?}"
                     );
                 }
@@ -7189,7 +7189,7 @@ rules:
                 r["outbound"] == "direct"
                     && r["domain"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|d| d == "ishow.indevs.in"))
+                        .is_some_and(|a| a.iter().any(|d| d == "ddns-offline-test.invalid"))
             }),
             "未解析的 Go Lan DDNS 域名必须生成 domain → direct 豁免规则"
         );
@@ -7199,7 +7199,7 @@ rules:
                 r["server"] == "dns-direct"
                     && r["domain"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|d| d == "ishow.indevs.in"))
+                        .is_some_and(|a| a.iter().any(|d| d == "ddns-offline-test.invalid"))
             }),
             "未解析的 Go Lan DDNS 域名必须走 dns-direct 解析"
         );
