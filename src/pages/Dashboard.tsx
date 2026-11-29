@@ -412,13 +412,15 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Pro 引擎状态：挂载时静默刷新一次全局缓存（绝不重置为 null/false）；
-  // Go AIM 评级结果经事件实时刷新
+  // Pro 引擎状态：挂载与 Pro 解锁变化时静默刷新全局缓存（未激活 Pro 时不打
+  // Pro 专属接口，避免无谓的鉴权拒绝噪声）；Go AIM 评级结果经事件实时刷新
   useEffect(() => {
     const store = useCoreStore.getState();
     getGoAimStatus().then(store.setGoAimStatus).catch(() => undefined);
-    getGoLanSettings().then(store.setGoLanSettings).catch(() => undefined);
-    getGoCusSettings().then(store.setGoCusSettings).catch(() => undefined);
+    if (proUnlocked) {
+      getGoLanSettings().then(store.setGoLanSettings).catch(() => undefined);
+      getGoCusSettings().then(store.setGoCusSettings).catch(() => undefined);
+    }
     const unAim = listen<{ hint?: string }>("go-aim://updated", (e) => {
       // 【APP66 任务1】未连隧道时只做真实延迟测速：后端随事件下发 hint，
       // 这里明确告知用户「解锁徽章需先启动代理后重新检测」，绝不含糊其辞
@@ -430,7 +432,7 @@ export default function Dashboard() {
     return () => {
       unAim.then((fn) => fn());
     };
-  }, []);
+  }, [proUnlocked]);
 
   // 【APP51 任务1.3】全开关 0ms 乐观 UI：先同步改前端状态，再异步落盘；
   // 失败时回滚并 toast，点击后界面立即变色，绝不等待 IPC/内核重启

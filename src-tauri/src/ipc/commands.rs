@@ -1494,6 +1494,11 @@ pub async fn set_mode(
     };
     #[cfg(not(target_os = "ios"))]
     let mode = requested_mode;
+    // 商业化门控：桌面端 TUN 虚拟网卡模式为 Pro 专属（移动端 VPN 统一为 TUN）
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if mode == RunMode::Tun && !state.is_pro_active() {
+        return Err("TUN 虚拟网卡模式需要 Prism Pro 授权".into());
+    }
     let prev = *state.mode.read();
     if prev == mode {
         return Ok(());
@@ -1754,6 +1759,33 @@ pub async fn reset_node_selection_to_auto(
     Ok(())
 }
 
+/// 商业化门控（多订阅，纯磁盘校验函数，便于单测）：
+/// - Pro 激活态不限制订阅数；
+/// - 免费版允许添加第 1 条订阅或刷新已保存的订阅，禁止新增第 2 条独立订阅。
+fn check_subscription_quota_for_dir(
+    data_dir: &std::path::Path,
+    pro_active: bool,
+    target_url: &str,
+) -> Result<(), String> {
+    if pro_active {
+        return Ok(());
+    }
+    let normalized = sanitize_subscription_url(target_url);
+    let existing = crate::core::store::load_subscriptions(data_dir);
+    if existing.is_empty()
+        || existing
+            .iter()
+            .any(|r| sanitize_subscription_url(&r.url) == normalized)
+    {
+        return Ok(());
+    }
+    Err("免费版仅支持 1 条订阅，添加多订阅需要 Prism Pro 授权".into())
+}
+
+fn ensure_subscription_quota(state: &AppState, target_url: &str) -> Result<(), String> {
+    check_subscription_quota_for_dir(&state.data_dir, state.is_pro_active(), target_url)
+}
+
 /// 下载订阅并写入 profile.yaml。
 /// 兼容两种返回：Clash YAML 明文、base64 包裹的内容。
 /// 【APP42 任务2.1】name 为可选的用户自定义备注名。
@@ -1764,6 +1796,7 @@ pub async fn update_subscription(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    ensure_subscription_quota(&state, &url)?;
     refresh_subscription(&app, &state, &url)
         .await
         .map_err(|e| {
@@ -1903,14 +1936,24 @@ pub(crate) async fn refresh_subscription(
         (*state.status.read() == CoreStatus::Running).then(|| state.settings.read().mixed_port);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let local_proxy: Option<u16> = None;
-    let (raw_text, mut quota) = fetch_remote_text(&url, local_proxy, None).await?;
+    // 首拉失败时若错误属于「空响应体」，不立即退出，转入下方的 v2rayN / flag=clash /
+    // flag=shadowrocket 兼容回退链，最大限度兼容 V2Board / XBoard / SSPanel 各类边缘策略。
+    let first_fetch = fetch_remote_text(&url, local_proxy, None).await;
+    let (first_outcome, mut quota) = match first_fetch {
+        Ok((raw_text, q)) => (prepare_subscription_payload(raw_text), q),
+        Err(e) if e.contains("响应体为空") || e.contains("内容为空") => (
+            Err("订阅地址返回内容为空（请检查套餐状态或订阅链接是否有效）".to_string()),
+            None,
+        ),
+        Err(e) => return Err(e),
+    };
 
     // base64 包裹 / 六格式解析归一化：
-    // 若首拉内容无法识别或解析出 0 真实节点（且非机场明确提示），依次回退：
+    // 若首拉内容无法识别、返回空响应体或解析出 0 真实节点（且非机场明确提示），依次回退：
     // 1) v2rayN UA 重试；
-    // 2) 若链接未显式携带 flag= 参数，追加 flag=clash 用纯净 Clash.Meta UA 重试一次
-    //    （兼容 V2Board / XBoard / SSPanel 按 flag 参数强制输出标准 Clash YAML）。
-    let text = match prepare_subscription_payload(raw_text) {
+    // 2) 若链接未显式携带 flag= 参数，依次追加 flag=clash（Clash.Meta UA）与
+    //    flag=shadowrocket（Shadowrocket UA）重试（兼容 V2Board / XBoard / SSPanel）。
+    let text = match first_outcome {
         Ok(prepared) if subscription_has_usable_content(&prepared) => prepared,
         first_outcome => {
             let first_err_is_notice = matches!(&first_outcome, Err(e) if e.contains("机场提示："));
@@ -1946,6 +1989,24 @@ pub(crate) async fn refresh_subscription(
                 {
                     tracing::info!(
                         "flag=clash 重试成功，节点数 {}",
+                        subscription_real_node_count(&flag_prepared)
+                    );
+                    recovered = Some((flag_prepared, flag_q));
+                }
+            }
+
+            // 回退 3：追加 flag=shadowrocket 参数 + Shadowrocket UA（部分机场停用 Clash 模板仅保留 Shadowrocket/V2Ray 订阅）
+            if recovered.is_none() && !url.to_ascii_lowercase().contains("flag=") {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                let flag_url = format!("{url}{sep}flag=shadowrocket");
+                tracing::warn!("订阅重试追加 flag=shadowrocket（Shadowrocket UA）: {url}");
+                if let Ok((flag_raw, flag_q)) =
+                    fetch_remote_text(&flag_url, local_proxy, Some(SUBSCRIPTION_UAS[3])).await
+                    && let Ok(flag_prepared) = prepare_subscription_payload(flag_raw)
+                    && subscription_has_usable_content(&flag_prepared)
+                {
+                    tracing::info!(
+                        "flag=shadowrocket 重试成功，节点数 {}",
                         subscription_real_node_count(&flag_prepared)
                     );
                     recovered = Some((flag_prepared, flag_q));
@@ -2378,6 +2439,7 @@ async fn finalize_manual_import(
     nodes: Vec<serde_json::Value>,
     display_name: Option<&str>,
 ) -> Result<(usize, usize), String> {
+    ensure_subscription_quota(state, crate::core::subscription::MANUAL_SUB_URL)?;
     let (touched, total) = crate::core::subscription::merge_manual_nodes(&state.data_dir, nodes)?;
     crate::core::store::upsert_subscription(
         &state.data_dir,
@@ -2470,6 +2532,7 @@ pub async fn import_qr_or_text_payload(
             });
         }
         let url = text.clone();
+        ensure_subscription_quota(&state, &url)?;
         refresh_subscription(&app, &state, &url).await?;
         if let Some(n) = display_name {
             crate::core::store::set_subscription_name(&state.data_dir, &url, Some(n))
@@ -2580,7 +2643,7 @@ async fn hot_reload_mobile_config(app: &AppHandle, state: &AppState) -> Result<(
 /// 运行中配置重载统一入口：
 /// - iOS：走 App Group 原子热重载（保持 NEPacketTunnel 会话与 utun 不断开，避免撕毁重载触发 Code=12 或 Jetsam）；
 /// - 桌面 / Android：执行 restart_core 完整预检重启。
-async fn reload_running_core(app: &AppHandle, state: &AppState) -> Result<(), String> {
+pub(crate) async fn reload_running_core(app: &AppHandle, state: &AppState) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
         hot_reload_mobile_config(app, state).await
@@ -2958,7 +3021,10 @@ async fn fetch_remote_text(
                         got_v2ray = true;
                     }
                     match &best {
-                        Some((_, _, best_count, _)) if *best_count >= count && (*best_count > 0 || count == 0) => {}
+                        Some((best_text, _, best_count, _))
+                            if *best_count > count
+                                || (*best_count == count
+                                    && (*best_count > 0 || !best_text.trim().is_empty())) => {}
                         _ => best = Some((text, quota, count, ua)),
                     }
                     if !no_force && count > 0 {
@@ -3002,6 +3068,48 @@ async fn fetch_remote_text(
         return Ok((text.clone(), quota.clone()));
     }
     let mut zero_fallback = best.map(|(t, q, _, _)| (t, q));
+
+    // ---- HTTP/2 自动协商兜底：部分 CDN / V2Board / Cloudflare 边缘会对强制
+    // http1_only 返回 200 空体，直连 HTTP/1.1 全部无有效节点时再试一次自动 ALPN ----
+    {
+        let h2_uas: Vec<&str> = match force_ua {
+            Some(ua) => vec![ua],
+            None => vec![SUBSCRIPTION_UAS[0], SUBSCRIPTION_UAS[1]],
+        };
+        for ua in h2_uas {
+            if let Ok(client) = reqwest::Client::builder()
+                .user_agent(ua)
+                .timeout(SUBSCRIPTION_TIMEOUT)
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .danger_accept_invalid_certs(true)
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .no_proxy()
+                .build()
+            {
+                match try_fetch_text(&client, &url).await {
+                    Ok((text, quota)) => {
+                        let count = count_nodes_in_text(&text);
+                        if count > 0 {
+                            tracing::info!(
+                                "fetch succeeded via HTTP/2 fallback (ua={}) nodes={count}",
+                                ua.split('/').next().unwrap_or(ua)
+                            );
+                            return Ok((text, quota));
+                        }
+                        if zero_fallback
+                            .as_ref()
+                            .is_none_or(|(t, _)| t.trim().is_empty())
+                        {
+                            zero_fallback = Some((text, quota));
+                        }
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+        }
+    }
 
     // ---- 内核运行中：经本地 mixed 入站转发（同样轮询多 UA）----
     if let Some(port) = local_proxy {
@@ -3213,6 +3321,11 @@ async fn try_fetch_text(
 
     // 非 UTF-8 字节（面板偶发夹杂控制字符）按 lossy 转换，绝不因编码直接失败
     let text = String::from_utf8_lossy(&buf).into_owned();
+    // HTTP 200 空响应体视为本通道失败：避免空字符串污染 best/zero_fallback 覆盖
+    // 其他 UA 返回的有效节点或机场公告提示，并促使调用方继续尝试次波 UA / HTTP2 / flag 回退。
+    if text.trim().is_empty() {
+        return Err("HTTP 200 响应体为空".to_string());
+    }
     Ok((text, quota))
 }
 
@@ -4394,13 +4507,16 @@ pub async fn get_custom_rules(state: State<'_, AppState>) -> Result<Vec<String>,
     Ok(crate::core::store::load_custom_rules(&state.data_dir))
 }
 
-/// 保存自定义规则（内核运行中自动重启生效）
+/// 保存自定义规则（Pro 专属；内核运行中自动重载生效）
 #[tauri::command]
 pub async fn save_custom_rules(
     rules: Vec<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if !state.is_pro_active() {
+        return Err("自定义分流规则需要 Prism Pro 授权".into());
+    }
     // 【APP48 任务4】隐身保护：禁止任何针对授权服务域名/隐身 IP 的拦截规则，
     // 防止用户或恶意配置把 prism.sarl 打进 REJECT，导致授权校验永久失败。
     let filtered: Vec<String> = rules
@@ -4758,6 +4874,17 @@ pub async fn deactivate_pro(
     // 用户主动移除授权：不是「被解绑/已到期」，清掉历史原因避免误弹横幅
     crate::core::app_control::clear_revoke_reason(&state.data_dir);
 
+    let had_pro_kernel = {
+        let lan_on = state.go_lan.read().enabled;
+        let cus_on = state.go_cus.read().enabled;
+        let has_rules = !crate::core::store::load_custom_rules(&state.data_dir).is_empty();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let desktop_tun = *state.mode.read() == RunMode::Tun;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let desktop_tun = false;
+        lan_on || cus_on || has_rules || desktop_tun
+    };
+
     // Go AIM：落盘关闭 + 清理锁定节点并通知前端
     let mut settings = state.settings.read().clone();
     settings.go_aim_enabled = false;
@@ -4768,7 +4895,7 @@ pub async fn deactivate_pro(
         serde_json::json!({ "locked": null }),
     );
 
-    // Go Lan / Go Cus：落盘关闭并同步内存状态（内核下次启动/重建即不再启用）
+    // Go Lan / Go Cus：落盘关闭并同步内存状态
     let mut lan = state.go_lan.read().clone();
     if lan.enabled {
         lan.enabled = false;
@@ -4780,6 +4907,17 @@ pub async fn deactivate_pro(
         cus.enabled = false;
         let _ = crate::core::go_cus::save(&state.data_dir, &cus);
         *state.go_cus.write() = cus;
+    }
+
+    // 若内核运行中且已挂载 Go Lan / Go Cus / 自定义规则 / 桌面 TUN，异步重载剥离 Pro 路由，保持基础 VPN 不断开
+    if had_pro_kernel && *state.status.read() == CoreStatus::Running {
+        let app_reload = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app_reload.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_reload, &st).await {
+                tracing::warn!("反激活后热重载剥离 Pro 配置失败: {e}");
+            }
+        });
     }
 
     // 服务端解绑：后台异步执行，不阻塞前端返回（失败静默忽略）
@@ -4805,8 +4943,28 @@ pub async fn deactivate_license_device(
         .await
         .map_err(|e| sanitize_err(&e.to_string()))?;
 
+    let had_pro_kernel = {
+        let lan_on = state.go_lan.read().enabled;
+        let cus_on = state.go_cus.read().enabled;
+        let has_rules = !crate::core::store::load_custom_rules(&state.data_dir).is_empty();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let desktop_tun = *state.mode.read() == RunMode::Tun;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let desktop_tun = false;
+        lan_on || cus_on || has_rules || desktop_tun
+    };
+
     state.apply_entitlement(next.clone());
     crate::core::app_control::disable_pro_switches(state.inner());
+    if had_pro_kernel && *state.status.read() == CoreStatus::Running {
+        let app_reload = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app_reload.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_reload, &st).await {
+                tracing::warn!("解绑设备后热重载剥离 Pro 配置失败: {e}");
+            }
+        });
+    }
     crate::core::app_control::persist_revoke_reason(
         &state.data_dir,
         crate::core::app_control::REVOKE_DEACTIVATED,
@@ -4838,10 +4996,29 @@ pub async fn poll_license_status(
     let (ent, reason) = crate::core::license::recheck_online(&state.data_dir, &settings)
         .await
         .map_err(|e| sanitize_err(&e.to_string()))?;
+    let had_pro_kernel = {
+        let lan_on = state.go_lan.read().enabled;
+        let cus_on = state.go_cus.read().enabled;
+        let has_rules = !crate::core::store::load_custom_rules(&state.data_dir).is_empty();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let desktop_tun = *state.mode.read() == RunMode::Tun;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let desktop_tun = false;
+        lan_on || cus_on || has_rules || desktop_tun
+    };
     state.apply_entitlement(ent.clone());
     if let Some(reason) = reason {
         crate::core::app_control::persist_revoke_reason(&state.data_dir, &reason);
         crate::core::app_control::disable_pro_switches(state.inner());
+        if had_pro_kernel && *state.status.read() == CoreStatus::Running {
+            let app_reload = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_reload.state::<AppState>();
+                if let Err(e) = reload_running_core(&app_reload, &st).await {
+                    tracing::warn!("在线复核剥夺授权后热重载剥离 Pro 配置失败: {e}");
+                }
+            });
+        }
         crate::core::app_control::emit_license_revoked(&app, &reason, Some(&ent));
     }
     Ok(ent)
@@ -5015,6 +5192,9 @@ fn strip_stealth_connections(mut value: serde_json::Value) -> serde_json::Value 
 
 #[tauri::command]
 pub async fn get_connections(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if !state.is_pro_active() {
+        return Err("连接管理与流量分析需要 Prism Pro 授权".to_string());
+    }
     state
         .kernel_api()
         .get_connections()
@@ -5055,6 +5235,9 @@ pub async fn close_all_connections(state: State<'_, AppState>) -> Result<(), Str
 /// 避免仍活跃的连接被重复计数。
 #[tauri::command]
 pub async fn reset_analytics_stats(state: State<'_, AppState>) -> Result<(), String> {
+    if !state.is_pro_active() {
+        return Err("连接管理与流量分析需要 Prism Pro 授权".to_string());
+    }
     state.reset_analytics();
     Ok(())
 }
@@ -5619,11 +5802,13 @@ pub async fn save_settings(
 
     // 运行模式以 set_mode 为唯一入口（设置表单可能携带旧值，直接覆盖防止回退）
     settings.mode = *state.mode.read();
-    // 【APP-11 任务3】Go AIM 开关与锁定节点由 set_go_aim_enabled 命令专属管理：
-    // 设置表单不携带真实状态时会把仪表盘刚打开的 Go AIM 覆盖成 false，
-    // 这里强制保留内存中的权威值，杜绝跨页面状态互相踩踏。
+    // 【APP-11 任务3】Go AIM 开关、锁定节点与节点选择状态由专属命令管理：
+    // 设置页本地表单可能持有打开页面时的过期快照，必须保留内存权威值，
+    // 防止在设置页修改端口/IPv6/QUIC 时把最新自动/手动选中的节点覆盖回旧死节点。
     settings.go_aim_enabled = prev.go_aim_enabled;
     settings.go_aim_pinned_node = prev.go_aim_pinned_node.clone();
+    settings.selected_node = prev.selected_node.clone();
+    settings.user_manually_selected_node = prev.user_manually_selected_node;
 
     // 自启动立即生效（仅在变更时调用系统注册表 / LaunchAgent，避免每次改其他项重复写）
     if prev.auto_start != settings.auto_start {
@@ -6094,6 +6279,16 @@ pub async fn save_go_lan_settings(
 /// - iOS 侧由扩展实时判定并写入 `golan_bypass.json` 侧车，主程序读取后保持一致。
 #[tauri::command]
 pub async fn get_go_lan_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if !state.is_pro_active() {
+        return Ok(serde_json::json!({
+            "profiles": [],
+            "physicalIps": [],
+            "anyOnDemandDirect": false,
+            "goLanAnyDirect": false,
+            "profileStates": {},
+            "goLanProfileDirectMap": {},
+        }));
+    }
     let lan = state.go_lan.read().clone();
     let physical = crate::core::go_lan::detect_physical_lan_ipv4s();
     let ios_bypass = read_ios_bypass_sidecar(&state.work_dir());
@@ -6227,6 +6422,9 @@ pub async fn sync_go_lan_managed(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
+    if !state.is_pro_active() {
+        return Err("Go Lan 回家网络需要有效的 Pro 授权".into());
+    }
     let lan = crate::core::go_lan::sync_managed(&app).await?;
     // 拉取成功后若内核运行中，重建配置生效
     if *state.status.read() == CoreStatus::Running {
@@ -6249,6 +6447,9 @@ pub async fn test_go_lan_ip(
     current_cidrs: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<crate::core::go_lan::GoLanProbeResult, String> {
+    if !state.is_pro_active() {
+        return Err("Go Lan 回家网络需要有效的 Pro 授权".into());
+    }
     // 提前 .clone() 取走锁内值，避免 parking_lot::RwLockReadGuard（非 Send）
     // 跨越 await 边界导致 tauri::command Future + Send 要求失败
     let (go_lan_enabled, api_addr, api_secret, lan) = {
@@ -6344,7 +6545,7 @@ async fn persist_probe_auto_cidr(
 /// 自愈；前台再补一次可保证用户看到 VPN 图标瞬间即在线。
 #[tauri::command]
 pub async fn trigger_go_lan_handshakes(state: State<'_, AppState>) -> Result<usize, String> {
-    if !is_vpn_actually_running(&state) {
+    if !state.is_pro_active() || !is_vpn_actually_running(&state) {
         return Ok(0);
     }
     let (api_addr, api_secret, lan) = {
@@ -7041,5 +7242,43 @@ rules:
             .expect("合法 sing-box JSON 应成功归一化");
         assert!(subscription_has_usable_content(&prepared));
         assert_eq!(count_nodes_in_text(sb), 1);
+    }
+
+    #[test]
+    fn free_subscription_quota_allows_first_and_refresh_blocks_second() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism_quota_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 未激活 Pro：第 1 条订阅放行
+        assert!(
+            super::check_subscription_quota_for_dir(&dir, false, "https://a.example.com/sub")
+                .is_ok()
+        );
+        crate::core::store::upsert_subscription(&dir, "https://a.example.com/sub").unwrap();
+        // 刷新已存在的第 1 条订阅放行
+        assert!(
+            super::check_subscription_quota_for_dir(&dir, false, "https://a.example.com/sub")
+                .is_ok()
+        );
+        // 新增第 2 条订阅必须拦截
+        assert!(
+            super::check_subscription_quota_for_dir(&dir, false, "https://b.example.com/sub")
+                .is_err(),
+            "免费版不得添加第 2 条订阅"
+        );
+        // Pro 激活态放行多订阅
+        assert!(
+            super::check_subscription_quota_for_dir(&dir, true, "https://b.example.com/sub")
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

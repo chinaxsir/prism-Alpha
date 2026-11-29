@@ -1599,4 +1599,77 @@ mod v0425_node_lock_tests {
         let builtin = manual("DIRECT");
         assert!(should_auto_select_node(&builtin, &nodes(&["DIRECT"])));
     }
+
+    #[test]
+    fn test_should_override_dead_manual_node() {
+        use super::should_override_dead_manual_node;
+
+        let dead_manual = manual("新加坡-1");
+        let delays_dead = vec![
+            ("新加坡-1".to_string(), 0),
+            ("日本-2".to_string(), 65),
+        ];
+        assert!(
+            should_override_dead_manual_node(&dead_manual, &delays_dead),
+            "手动节点实测 0ms 且存在其他存活节点时必须允许容灾切换"
+        );
+
+        let delays_alive = vec![
+            ("新加坡-1".to_string(), 80),
+            ("日本-2".to_string(), 65),
+        ];
+        assert!(
+            !should_override_dead_manual_node(&dead_manual, &delays_alive),
+            "手动节点存活时不得覆盖"
+        );
+
+        let delays_all_dead = vec![("新加坡-1".to_string(), 0), ("日本-2".to_string(), 0)];
+        assert!(
+            !should_override_dead_manual_node(&dead_manual, &delays_all_dead),
+            "全员不可用时保持原选择"
+        );
+
+        let auto_settings = UserSettings {
+            selected_node: Some("新加坡-1".to_string()),
+            user_manually_selected_node: false,
+            ..Default::default()
+        };
+        assert!(!should_override_dead_manual_node(&auto_settings, &delays_dead));
+    }
+
+    #[test]
+    fn test_pick_initial_alive_default() {
+        use super::pick_initial_alive_default;
+        use std::collections::HashMap;
+
+        let mut delays = HashMap::new();
+        delays.insert("死节点".to_string(), 0);
+        delays.insert("快节点".to_string(), 42);
+        delays.insert("AIM解锁节点".to_string(), 75);
+
+        let dead_sel = UserSettings {
+            selected_node: Some("死节点".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_initial_alive_default(&dead_sel, &delays, Some("AIM解锁节点"), true).as_deref(),
+            Some("AIM解锁节点"),
+            "Pro+AIM 开启且默认节点已知死亡时优先选存活 AIM 推荐节点"
+        );
+        assert_eq!(
+            pick_initial_alive_default(&dead_sel, &delays, Some("AIM解锁节点"), false).as_deref(),
+            Some("快节点"),
+            "非 AIM 模式下默认节点已知死亡时选缓存最低延迟存活节点"
+        );
+
+        let alive_sel = UserSettings {
+            selected_node: Some("快节点".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_initial_alive_default(&alive_sel, &delays, Some("AIM解锁节点"), true),
+            None,
+            "当前默认节点在缓存中仍存活时不提前改写"
+        );
+    }
 }

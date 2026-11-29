@@ -191,13 +191,14 @@ export default function Settings() {
   const goLanConfigured = goLanCfg ? isGoLanConfigured(goLanCfg) : false;
 
   useEffect(() => {
+    if (!proUnlocked) return;
     getGoLanSettings()
       .then((s) => {
         // 回写全局 store，保持后续切页首帧为最新值
         useCoreStore.getState().setGoLanSettings(s);
       })
       .catch((e) => console.error("get go lan settings failed:", e));
-  }, []);
+  }, [proUnlocked]);
 
   // 【APP-9 任务1.3】开启「允许局域网连接」后动态获取本机局域网 IP，
   // 在设置行副标题中展示完整代理地址，方便其他设备一键对照填写

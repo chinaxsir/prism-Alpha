@@ -312,7 +312,9 @@ pub fn apply_runtime(
         // 【APC8 任务4】买断超出版本范围：基础功能与 VPN 继续可用，
         // 但 Pro 高级功能受限（关闭 Pro 专属开关），并按主版本一次性弹升级引导。
         // 绝不剥夺授权，也不停止内核。
+        let had_pro_kernel = has_active_pro_kernel_features(state);
         disable_pro_switches(state);
+        spawn_reload_to_strip_pro_if_needed(app, state, had_pro_kernel);
         emit_buyout_upgrade(app, runtime);
     }
 
@@ -341,8 +343,10 @@ pub fn apply_runtime(
         license::mark_expired(data_dir).unwrap_or_else(EntitlementStatus::inactive)
     };
 
+    let had_pro_kernel = has_active_pro_kernel_features(state);
     state.apply_entitlement(entitlement.clone());
     disable_pro_switches(state);
+    spawn_reload_to_strip_pro_if_needed(app, state, had_pro_kernel);
     emit_revoked(app, reason, zh, en, Some(&entitlement));
 
     if *state.status.read() == CoreStatus::Running {
@@ -541,6 +545,31 @@ pub(crate) fn merge_runtime_seats(
     }
 }
 
+/// 检测当前运行中的内核是否已挂载 Pro 专属路由/隧道/桌面 TUN。
+fn has_active_pro_kernel_features(state: &AppState) -> bool {
+    let lan_on = state.go_lan.read().enabled;
+    let cus_on = state.go_cus.read().enabled;
+    let has_rules = !super::store::load_custom_rules(&state.data_dir).is_empty();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let desktop_tun = *state.mode.read() == super::state::RunMode::Tun;
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let desktop_tun = false;
+    lan_on || cus_on || has_rules || desktop_tun
+}
+
+/// 若内核运行中且已挂载 Pro 专属功能，异步重载剥离 Pro 路由/隧道，保留基础免费 VPN。
+fn spawn_reload_to_strip_pro_if_needed(app: &AppHandle, state: &AppState, had_pro_kernel: bool) {
+    if had_pro_kernel && *state.status.read() == CoreStatus::Running {
+        let app_reload = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app_reload.state::<AppState>();
+            if let Err(e) = crate::ipc::commands::reload_running_core(&app_reload, &st).await {
+                warn!("[runtime] 授权降级后热重载剥离 Pro 配置失败: {e}");
+            }
+        });
+    }
+}
+
 /// 关闭所有 Pro 专属开关（Go AIM / Go Lan / Go Cus）并持久化，
 /// 保证解绑/到期后重启不会被磁盘上的旧开关重新打开。
 pub(crate) fn disable_pro_switches(state: &AppState) {
@@ -597,10 +626,12 @@ pub(crate) fn emit_license_revoked(
 /// （管控级阻断仍只由 `allowed=false` 触发，二者不可混用）。
 async fn revoke_on_control_denied(app: &AppHandle, state: &AppState) {
     tracing::warn!("app-control denied (401/403): clearing local license");
+    let had_pro_kernel = has_active_pro_kernel_features(state);
     license::clear_cache(&state.data_dir);
-    disable_pro_switches(state);
     let ent = EntitlementStatus::inactive();
     state.apply_entitlement(ent.clone());
+    disable_pro_switches(state);
+    spawn_reload_to_strip_pro_if_needed(app, state, had_pro_kernel);
     emit_license_revoked(app, "unauthorized", Some(&ent));
 }
 

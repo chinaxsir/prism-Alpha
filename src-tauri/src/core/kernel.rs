@@ -1590,7 +1590,7 @@ async fn test_fastest(
 /// 订阅缓存解析出真实出口地址。
 /// 【APP37 任务3】全平台可用：go_aim 快筛与整组测速的 Clash API
 /// 失败回退（TcpStream::connect 握手）在桌面端同样需要。
-#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn collect_node_endpoints(
     data_dir: &std::path::Path,
 ) -> std::collections::HashMap<String, (String, u16)> {
@@ -1697,6 +1697,7 @@ pub(crate) async fn tcp_handshake_delay_ms(
 /// 【APP37 任务3.1】严禁节点数量截断：全部有效节点滚动并发测速
 /// （并发 8、单点超时 1500ms）。返回握手延迟最低者；全部失败返回 None。
 #[cfg(any(target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 pub(crate) async fn tcp_select_fastest(
     nodes: &[String],
     endpoints: &std::collections::HashMap<String, (String, u16)>,

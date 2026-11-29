@@ -7126,4 +7126,83 @@ rules:
         assert_eq!(out[3], json!({ "domain_suffix": ["d.com"], "network": "tcp", "outbound": "Proxy" }));
         assert_eq!(out[4], json!({ "ip_cidr": ["1.1.1.1/32", "2.2.2.2/32"], "outbound": "direct" }));
     }
+
+    #[test]
+    fn go_lan_ddns_hostname_emits_domain_rule_and_never_invalid_ip_cidr() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism_golan_ddns_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let work = dir.join("work");
+        let _ = std::fs::create_dir_all(&work);
+        let profile = (
+            "https://sub.example.com".to_string(),
+            "Sub".to_string(),
+            "proxies:\n  - {name: HK1, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: pw}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [HK1]}\nrules:\n  - MATCH,Proxy\n".to_string(),
+        );
+        let mut go_lan = crate::core::go_lan::GoLanSettings::default();
+        go_lan.enabled = true;
+        go_lan.lan_cidrs = vec!["192.168.10.0/24".to_string()];
+        go_lan.wg_config = Some(crate::core::go_lan::WgManualConfig {
+            server: "ishow.indevs.in".to_string(),
+            server_port: 51821,
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            peer_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".to_string(),
+            pre_shared_key: None,
+            local_ip: "10.196.0.2/24".to_string(),
+            mtu: 1420,
+        });
+
+        let built = build(
+            &[profile],
+            &[],
+            RunMode::Tun,
+            &UserSettings::default(),
+            &dir,
+            &work,
+            "127.0.0.1:9090",
+            "",
+            &go_lan,
+            &crate::core::go_cus::GoCusSettings::default(),
+        )
+        .expect("DDNS Go Lan 构建不应失败");
+
+        let rules = built.config["route"]["rules"].as_array().unwrap();
+        // 严禁任何 ip_cidr 中出现非 IP 域名（根治 netip.ParsePrefix("ishow.indevs.in/32") 崩溃）
+        for rule in rules {
+            if let Some(cidrs) = rule.get("ip_cidr").and_then(|v| v.as_array()) {
+                for cidr in cidrs {
+                    let s = cidr.as_str().unwrap_or("");
+                    assert!(
+                        !s.contains("ishow.indevs.in"),
+                        "绝不能把 DDNS 域名塞入 ip_cidr: {rule:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            rules.iter().any(|r| {
+                r["outbound"] == "direct"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|d| d == "ishow.indevs.in"))
+            }),
+            "未解析的 Go Lan DDNS 域名必须生成 domain → direct 豁免规则"
+        );
+        let dns_rules = built.config["dns"]["rules"].as_array().unwrap();
+        assert!(
+            dns_rules.iter().any(|r| {
+                r["server"] == "dns-direct"
+                    && r["domain"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|d| d == "ishow.indevs.in"))
+            }),
+            "未解析的 Go Lan DDNS 域名必须走 dns-direct 解析"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

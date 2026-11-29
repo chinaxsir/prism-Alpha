@@ -2891,6 +2891,20 @@ async fn read_bounded_body_lossy(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// 各平台有界正文读取上限：
+/// YouTube Premium 与 TikTok Explore 的首屏 HTML 头部含大量内联样式与脚本，
+/// `ytInitialData` / `__UNIVERSAL_DATA_FOR_REHYDRATION__` 往往位于 80KB~320KB 之间；
+/// 统一截断在 64KB 会让所有真实解锁节点恒被误降级为 ACCESSIBLE（实机日志验证）。
+/// 这里仅对 YT/TK 放宽至 384KB（NF/Disney+ 96KB，其余保持 64KB），
+/// 依然严格有界且随响应返回立即释放，对 iOS 50MB Jetsam 内存预算影响 < 0.8MB。
+fn max_body_bytes_for_service(service: &str) -> usize {
+    match service {
+        "YT" | "TK" => 393_216,
+        "NF" | "Disney+" => 98_304,
+        _ => 65_536,
+    }
+}
+
 /// 读取响应状态码、响应头与正文；正文读取失败统一归为 BODY_PARSE_ERROR。
 async fn read_body(
     resp: reqwest::Response,
@@ -2898,7 +2912,8 @@ async fn read_body(
 ) -> Result<(u16, reqwest::header::HeaderMap, String), ServiceProbeResult> {
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
-    match read_bounded_body_lossy(resp, 65536).await {
+    let max_bytes = max_body_bytes_for_service(service);
+    match read_bounded_body_lossy(resp, max_bytes).await {
         Ok(body) => Ok((status, headers, body)),
         Err(e) => Err(svc_unknown_status(
             service,
@@ -4334,6 +4349,21 @@ async fn probe_node(
                 r.verdict.label()
             ),
         );
+        if r.retry_count > 0 {
+            run.log(
+                16,
+                "WARN",
+                AimLogMeta::default()
+                    .node(name)
+                    .slot(slot)
+                    .service(&r.service),
+                format!(
+                    "平台探测异常触发补测 {} 次: {}",
+                    r.retry_count,
+                    r.failure_reason.as_deref().unwrap_or("无明确原因")
+                ),
+            );
+        }
         run.log(
             15,
             "INFO",
@@ -4401,21 +4431,6 @@ async fn probe_node(
                     } else {
                         &r.verdict_basis
                     }
-                ),
-            );
-        }
-        if r.retry_count > 0 {
-            run.log(
-                16,
-                "WARN",
-                AimLogMeta::default()
-                    .node(name)
-                    .slot(slot)
-                    .service(&r.service),
-                format!(
-                    "平台探测异常触发补测 {} 次: {}",
-                    r.retry_count,
-                    r.failure_reason.as_deref().unwrap_or("无明确原因")
                 ),
             );
         }
@@ -4786,11 +4801,9 @@ where
     F: Fn() -> Fut + Send,
     Fut: std::future::Future<Output = ServiceProbeResult> + Send,
 {
-    match tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
-        probe_with_retry(f),
-    )
-    .await
+    let started = std::time::Instant::now();
+    let hard_budget = std::time::Duration::from_millis(timeout_ms);
+    match tokio::time::timeout(hard_budget, probe_with_retry_budget(service, hard_budget, f)).await
     {
         Ok(result) => result,
         Err(_) => {
@@ -4800,6 +4813,7 @@ where
                 format!("平台探测硬超时({timeout_ms}ms)"),
                 AimErrorKind::TaskTimeout,
             );
+            result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             result.verdict_basis = "TASK_TIMEOUT: 超过平台级硬超时上限".to_string();
             result
         }
@@ -4808,21 +4822,48 @@ where
 
 /// 【APP76 任务2.2】严格收敛补测触发条件：只有首次探测结果为 Unknown 且
 /// status_code.is_none()（即底层网络/TLS 瞬断、完全没收到 HTTP 响应）时
-/// 才重试 1 次。任何已收到 HTTP 状态码（哪怕是 403 / 429 / 5xx）的场景、
-/// 以及 VERIFIED/PARTIAL/BLOCKED/ACCESSIBLE 一律不重试，防止无故触发二次补测。
-async fn probe_with_retry<F, Fut>(f: F) -> ServiceProbeResult
+/// 才重试 1 次；单次尝试受 `min(PROBE_TIMEOUT_MS, 剩余硬预算)` 约束，
+/// 仅当剩余预算 ≥ 1200ms 时才补测，杜绝 NF 两次 8s 超时拖成 17s 并饿死 Disney+。
+async fn probe_with_retry_budget<F, Fut>(
+    service: &'static str,
+    hard_budget: std::time::Duration,
+    f: F,
+) -> ServiceProbeResult
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = ServiceProbeResult>,
 {
     let started = std::time::Instant::now();
-    let mut result = f().await;
+    let deadline = started + hard_budget;
+    let first_cap = hard_budget.min(std::time::Duration::from_millis(PROBE_TIMEOUT_MS));
+    let mut result = match tokio::time::timeout(first_cap, f()).await {
+        Ok(r) => r,
+        Err(_) => svc_unknown_status(
+            service,
+            None,
+            format!("单次请求超过 {}ms 超时上限", first_cap.as_millis()),
+            AimErrorKind::ConnectTimeout,
+        ),
+    };
     let mut retry_count = 0u32;
     let first_verdict = result.verdict;
     let first_status = result.status_code;
-    if matches!(first_verdict, ProbeVerdict::Unknown) && first_status.is_none() {
+    if matches!(first_verdict, ProbeVerdict::Unknown)
+        && first_status.is_none()
+        && let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+        && remaining >= std::time::Duration::from_millis(1200)
+    {
         retry_count = 1;
-        result = f().await;
+        let second_cap = remaining.min(std::time::Duration::from_millis(PROBE_TIMEOUT_MS));
+        result = match tokio::time::timeout(second_cap, f()).await {
+            Ok(r) => r,
+            Err(_) => svc_unknown_status(
+                service,
+                None,
+                format!("补测超过 {}ms 超时上限", second_cap.as_millis()),
+                AimErrorKind::ConnectTimeout,
+            ),
+        };
     }
     result.retry_count = retry_count;
     result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
@@ -4837,6 +4878,21 @@ where
         };
     }
     result
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+async fn probe_with_retry<F, Fut>(f: F) -> ServiceProbeResult
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ServiceProbeResult>,
+{
+    probe_with_retry_budget(
+        "TEST",
+        std::time::Duration::from_millis(PROBE_PLATFORM_HARD_TIMEOUT_MS),
+        f,
+    )
+    .await
 }
 
 // 【APP66 任务1.1】已删除 `preview_tags`：任何「按节点名称/地区关键词推断
@@ -6889,5 +6945,34 @@ mod tests {
         assert_eq!(proxy_health_from_ok_count(1), ProxyHealthStatus::ProxyOk);
         assert_eq!(proxy_health_from_ok_count(2), ProxyHealthStatus::ProxyOk);
         assert_eq!(proxy_health_from_ok_count(3), ProxyHealthStatus::ProxyOk);
+    }
+
+    #[test]
+    fn test_yt_tk_body_cap_prevents_64kb_truncation() {
+        assert!(
+            max_body_bytes_for_service("YT") >= 327_680,
+            "YT 正文读取上限必须覆盖 ytInitialData 所在区段，避免 64KB 截断误判 ACCESSIBLE"
+        );
+        assert!(
+            max_body_bytes_for_service("TK") >= 327_680,
+            "TK 正文读取上限必须覆盖 __UNIVERSAL_DATA_FOR_REHYDRATION__，避免 64KB 截断误判 ACCESSIBLE"
+        );
+        assert_eq!(max_body_bytes_for_service("GPT"), 65_536);
+    }
+
+    #[tokio::test]
+    async fn test_platform_timeout_records_elapsed_and_caps_retry() {
+        let res = probe_platform_timeout("Disney+", 80, || async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            svc_verified("Disney+", 200, "late")
+        })
+        .await;
+        assert_eq!(res.verdict, ProbeVerdict::Unknown);
+        assert_eq!(res.error_kind, Some(AimErrorKind::TaskTimeout));
+        assert!(
+            res.elapsed_ms.is_some_and(|ms| ms >= 50),
+            "TASK_TIMEOUT 必须记录真实耗时，严禁显示 elapsed=0ms: {:?}",
+            res.elapsed_ms
+        );
     }
 }
