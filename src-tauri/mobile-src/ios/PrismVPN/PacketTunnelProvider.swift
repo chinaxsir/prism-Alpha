@@ -1875,7 +1875,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     Darwin.sendto(
                         fd,
                         qBase,
-                        query.count,
+                        qBuf.count,
                         0,
                         saPtr,
                         socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -1888,7 +1888,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var resp = [UInt8](repeating: 0, count: 512)
         let n: ssize_t = resp.withUnsafeMutableBytes { rBuf in
             guard let rBase = rBuf.baseAddress else { return -1 }
-            return Darwin.recvfrom(fd, rBase, resp.count, 0, nil, nil)
+            return Darwin.recvfrom(fd, rBase, rBuf.count, 0, nil, nil)
         }
         if n < 12 { return nil }
         let totalLen = Int(n)

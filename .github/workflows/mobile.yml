@@ -86,6 +86,72 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
+      # 通过全局 init.d 脚本把 Google 官方 Maven Central 镜像置于仓库首位，
+      # 并重写所有直连 repo.maven.apache.org 的仓库（同时覆盖 :buildSrc 与主工程）。
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
+
+          def applyMirror = { RepositoryHandler repos ->
+              repos.all { ArtifactRepository repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.startsWith("https://repo.maven.apache.org/maven2")
+                              || u.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.setUrl(GOOGLE_MAVEN_CENTRAL)
+                      }
+                  }
+              }
+              def existing = repos.findByName("GoogleMavenCentralMirror")
+              if (existing == null) {
+                  existing = repos.maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = uri(GOOGLE_MAVEN_CENTRAL)
+                  }
+              }
+              repos.remove(existing)
+              repos.addFirst(existing)
+          }
+
+          gradle.beforeSettings { settings ->
+              applyMirror(settings.pluginManagement.repositories)
+              applyMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.settingsEvaluated { settings ->
+              applyMirror(settings.pluginManagement.repositories)
+              applyMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.allprojects { proj ->
+              applyMirror(proj.buildscript.repositories)
+              try {
+                  applyMirror(proj.repositories)
+              } catch (Throwable ignored) {
+                  // FAIL_ON_PROJECT_REPOS mode: already handled in settings above
+              }
+          }
+          EOF
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          org.gradle.workers.max=4
+          EOF
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -326,8 +392,23 @@ jobs:
           exit 1
 
       # 开启详细日志，以便定位移动端编译具体报错；APK-3：--target aarch64 单架构
+      # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动
       - name: Build APK
-        run: npx tauri android build --apk --target aarch64 --verbose
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            echo "=== Building Android APK (attempt $attempt/3) ==="
+            if npx tauri android build --apk --target aarch64 --verbose; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Android APK build failed after 3 attempts"
+              exit 1
+            fi
+            wait_sec=$((attempt * 15))
+            echo "Build attempt $attempt failed, retrying in ${wait_sec}s..."
+            sleep "$wait_sec"
+          done
 
       # release 未配置 signingConfig，Gradle 产出 *-unsigned.apk，无法安装。
       # CI 内生成一把自签证书（仅用于内测分发，不可上架），zipalign 后

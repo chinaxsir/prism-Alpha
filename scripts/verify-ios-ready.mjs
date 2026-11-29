@@ -507,6 +507,31 @@ try {
   }
   // 全部通过的话给一个 summary pass
   if (!failed) pass('两 Swift 文件均无非可选 API 条件绑定 ✓');
+
+  // ---- 7.5 Swift 独占访问（Law of Exclusivity）静态扫描 ----
+  // 实证：resp.withUnsafeMutableBytes { rBuf in recvfrom(fd, rBase, resp.count, ...) }
+  // 会通过 swiftc -typecheck 但在 xcodebuild -O -enforce-exclusivity=checked 时报错
+  // "overlapping accesses to 'resp', but modification requires exclusive access"。
+  // 闭包内必须使用闭包参数 rBuf.count，绝不可再次读取外层被可变借用的变量。
+  const exclRe = /\b([a-zA-Z_][\w]*)\s*\.\s*withUnsafeMutable(?:Bytes|BufferPointer)\s*\{([^}]*)\}/gs;
+  let exclHit = false;
+  for (const [fname, src] of SWIFT_PAIRS) {
+    exclRe.lastIndex = 0;
+    let em;
+    while ((em = exclRe.exec(src)) !== null) {
+      const varName = em[1];
+      const body = em[2];
+      if (new RegExp(`\\b${varName}\\b`).test(body)) {
+        const line = src.slice(0, em.index).split('\n').length;
+        fail(
+          `${fname} 第 ${line} 行：\`${varName}.withUnsafeMutableBytes { ... }\` 闭包内再次访问 \`${varName}\`，` +
+            `会触发 Swift 独占访问编译错误（overlapping accesses），请改用闭包参数（如 rBuf.count）！`
+        );
+        exclHit = true;
+      }
+    }
+  }
+  if (!exclHit) pass('Swift withUnsafeMutableBytes 闭包无重叠独占访问 ✓');
 } catch (e) {
   fail(`读取 PacketTunnelProvider.swift 失败：${e.message}`);
 }
