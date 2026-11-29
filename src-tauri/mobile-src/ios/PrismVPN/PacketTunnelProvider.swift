@@ -1785,27 +1785,205 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - WireGuard 域名预解析（APP-8 任务3）
 
-    /// 基于 iOS 系统原生 getaddrinfo 的域名预解析。
-    /// 内核 post-start 阶段对 wireguard 出站必须同步解析 server 域名，
-    /// 若 dns-direct(-bak) 解析被 RST 会中断整个 VPN 启动。提前在扩展侧
-    /// 把 server 域名替换为 IP，post-start 零 DNS 请求、瞬时启动。
-    /// 优先返回 IPv4，无 IPv4 时返回第一个 IPv6；解析失败返回 nil。
-    /// 【APP81 任务1.1】限时 0.6 秒：getaddrinfo 在弱网/无网下可能阻塞
-    /// 数秒，拖垮 startTunnel 触发 code=12。超时按解析失败处理（保留
-    /// 原域名交给内核解析），绝不卡住启动流程；已是 IP 字面量时调用方
-    /// 经 isIPLiteral 守卫直接跳过本函数，0ms 通过。
-    private func resolveHostToIP(_ host: String) -> String? {
+    /// 判断 IPv4 字符串是否为可路由公网/有效地址（拒绝 0/8、127/8、169.254/16、
+    /// Prism TUN 172.19/16 与 FakeIP 198.18/15）
+    private func isRoutableIPv4String(_ ip: String) -> Bool {
+        guard isValidIPv4Literal(ip) else { return false }
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              let b0 = Int(parts[0]),
+              let b1 = Int(parts[1])
+        else { return false }
+        if b0 == 0 || b0 == 127 { return false }
+        if b0 == 169 && b1 == 254 { return false }
+        if b0 == 172 && b1 == 19 { return false }
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false }
+        return true
+    }
+
+    /// 跳过 DNS 报文中从 start 开始的域名字段（支持 0xC0 压缩指针），
+    /// 返回域名后的字节偏移；报文非法返回 -1。
+    private func skipDnsWireName(_ buf: [UInt8], _ totalLen: Int, _ start: Int) -> Int {
+        var idx = start
+        var steps = 0
+        while idx < totalLen && steps < 64 {
+            let b = buf[idx]
+            if b == 0 {
+                return idx + 1
+            }
+            if (b & 0xC0) == 0xC0 {
+                return (idx + 2 <= totalLen) ? (idx + 2) : -1
+            }
+            if (b & 0xC0) != 0 {
+                return -1
+            }
+            idx += 1 + Int(b)
+            steps += 1
+        }
+        return -1
+    }
+
+    /// 直连公共 DNS（UDP 53）解析 A 记录：223.5.5.5 / 119.29.29.29 已写入
+    /// excludedRoutes，软重启 PrismVPNStop() 关闭 172.19.0.2 后依然可直接
+    /// 经物理网卡直出解析 DDNS，彻底根除软重启期 getaddrinfo 超时。
+    private func queryDirectUdpDnsA(_ host: String, server: String, timeoutMs: Int32) -> String? {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: true)
+        if labels.isEmpty { return nil }
+        let txId = UInt16.random(in: 1...65534)
+        let txHi = UInt8((txId >> 8) & 0xFF)
+        let txLo = UInt8(txId & 0xFF)
+        var query: [UInt8] = [
+            txHi, txLo, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        ]
+        for label in labels {
+            let utf8 = Array(label.utf8)
+            if utf8.isEmpty || utf8.count > 63 { return nil }
+            query.append(UInt8(utf8.count))
+            query.append(contentsOf: utf8)
+        }
+        query.append(0x00)
+        query.append(contentsOf: [0x00, 0x01, 0x00, 0x01]) // QTYPE=A, QCLASS=IN
+
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        if fd < 0 { return nil }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(
+            tv_sec: Int(timeoutMs / 1000),
+            tv_usec: __darwin_suseconds_t((timeoutMs % 1000) * 1000)
+        )
+        let tvLen = socklen_t(MemoryLayout<timeval>.size)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, tvLen)
+        }
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, tvLen)
+        }
+
+        var dest = sockaddr_in()
+        dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_port = UInt16(53).bigEndian
+        if inet_pton(AF_INET, server, &dest.sin_addr) != 1 { return nil }
+
+        let sent: ssize_t = query.withUnsafeBytes { qBuf in
+            guard let qBase = qBuf.baseAddress else { return -1 }
+            return withUnsafePointer(to: &dest) { dPtr in
+                dPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.sendto(
+                        fd,
+                        qBase,
+                        query.count,
+                        0,
+                        saPtr,
+                        socklen_t(MemoryLayout<sockaddr_in>.size)
+                    )
+                }
+            }
+        }
+        if sent != query.count { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 512)
+        let n: ssize_t = resp.withUnsafeMutableBytes { rBuf in
+            guard let rBase = rBuf.baseAddress else { return -1 }
+            return Darwin.recvfrom(fd, rBase, resp.count, 0, nil, nil)
+        }
+        if n < 12 { return nil }
+        let totalLen = Int(n)
+        if resp[0] != txHi || resp[1] != txLo { return nil }
+        if (resp[2] & 0x80) == 0 || (resp[3] & 0x0F) != 0 { return nil }
+
+        let qdCount = (Int(resp[4]) << 8) | Int(resp[5])
+        let anCount = (Int(resp[6]) << 8) | Int(resp[7])
+        if anCount <= 0 { return nil }
+
+        var offset = 12
+        for _ in 0..<qdCount {
+            offset = skipDnsWireName(resp, totalLen, offset)
+            if offset < 0 || offset + 4 > totalLen { return nil }
+            offset += 4
+        }
+        for _ in 0..<anCount {
+            offset = skipDnsWireName(resp, totalLen, offset)
+            if offset < 0 || offset + 10 > totalLen { return nil }
+            let rType = (Int(resp[offset]) << 8) | Int(resp[offset + 1])
+            let rClass = (Int(resp[offset + 2]) << 8) | Int(resp[offset + 3])
+            let rdLen = (Int(resp[offset + 8]) << 8) | Int(resp[offset + 9])
+            offset += 10
+            if offset + rdLen > totalLen { return nil }
+            if rType == 1 && rClass == 1 && rdLen == 4 {
+                let ip = "\(resp[offset]).\(resp[offset + 1]).\(resp[offset + 2]).\(resp[offset + 3])"
+                if isRoutableIPv4String(ip) {
+                    return ip
+                }
+            }
+            offset += rdLen
+        }
+        return nil
+    }
+
+    private func loadCachedDdnsIP(_ host: String, workDir: URL) -> String? {
+        let key = host.lowercased()
+        let url = workDir.appendingPathComponent("golan_ddns_cache.json")
+        guard let data = try? Data(contentsOf: url),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+              let ip = dict[key],
+              isRoutableIPv4String(ip)
+        else { return nil }
+        return ip
+    }
+
+    private func saveCachedDdnsIP(_ host: String, ip: String, workDir: URL) {
+        guard isRoutableIPv4String(ip) else { return }
+        let key = host.lowercased()
+        let url = workDir.appendingPathComponent("golan_ddns_cache.json")
+        var dict: [String: String] = [:]
+        if let data = try? Data(contentsOf: url),
+           let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
+            dict = existing
+        }
+        if dict[key] == ip { return }
+        dict[key] = ip
+        if let out = try? JSONSerialization.data(withJSONObject: dict) {
+            try? out.write(to: url, options: .atomic)
+        }
+    }
+
+    /// 域名预解析（三层容错）：
+    /// 1. 直连公共 UDP 53（223.5.5.5 → 119.29.29.29，绕开 utun，软重启停核期间照常可用）；
+    /// 2. 回退系统 getaddrinfo（限时 0.5s，避免弱网阻塞触发 code=12）；
+    /// 3. 实时解析成功后落盘 golan_ddns_cache.json；双路均失败时复用最近一次有效 IPv4，
+    ///    杜绝软重启/短暂断网时 DDNS 退化为空导致启动异常。
+    private func resolveHostToIP(_ host: String, workDir: URL? = nil) -> String? {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
+        if let directIP = queryDirectUdpDnsA(trimmed, server: "223.5.5.5", timeoutMs: 400)
+            ?? queryDirectUdpDnsA(trimmed, server: "119.29.29.29", timeoutMs: 400) {
+            if let dir = workDir {
+                saveCachedDdnsIP(trimmed, ip: directIP, workDir: dir)
+            }
+            return directIP
+        }
         let sem = DispatchSemaphore(value: 0)
         let box = ResolveResultBox()
         DispatchQueue.global(qos: .userInitiated).async {
             box.value = self.resolveHostToIPInner(trimmed)
             sem.signal()
         }
-        let waitRet = sem.wait(timeout: .now() + 0.6)
-        if waitRet == .timedOut { return nil }
-        return box.value
+        let waitRet = sem.wait(timeout: .now() + 0.5)
+        if waitRet != .timedOut, let resolved = box.value, !resolved.isEmpty {
+            if let dir = workDir, isRoutableIPv4String(resolved) {
+                saveCachedDdnsIP(trimmed, ip: resolved, workDir: dir)
+            }
+            return resolved
+        }
+        if let dir = workDir, let cached = loadCachedDdnsIP(trimmed, workDir: dir) {
+            writeExtLog("INFO", "[GoLan-Ext] DDNS 实时解析超时，复用上次有效 IP: \(trimmed) -> \(cached)")
+            return cached
+        }
+        return nil
     }
 
     private func resolveHostToIPInner(_ host: String) -> String? {
@@ -2176,6 +2354,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 【APP40 任务2】多路内网档案：所有 go-lan-* 出站共用同一套
         // WireGuard 顶层单节点加固 / 物理网卡绑定逻辑
         var wgServerIPs: [String] = []
+        // 未解析成 IPv4 字面量的 DDNS 域名单独走 domain 直连 + dns-direct，
+        // 严禁拼进 ip_cidr ("host/32") 导致 sing-box netip.ParsePrefix 崩溃！
+        var wgServerDomains: [String] = []
         // 【APP34】go-lan-* 出站是否存在 / 每路档案的本地地址（如 10.196.0.2/24）
         var hasGoLanOutbound = false
         var goLanLocalAddrs: [String: String] = [:]
@@ -2451,23 +2632,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let cleanedSrv = cleanVisibleASCII(srv)
                     if cleanedSrv != srv { outbounds[i]["server"] = cleanedSrv }
                     if !cleanedSrv.isEmpty, !isIPLiteral(cleanedSrv) {
-                        if let ip = resolveHostToIP(cleanedSrv) {
+                        if let ip = resolveHostToIP(cleanedSrv, workDir: workDir) {
                             outbounds[i]["server"] = ip
                         }
                     }
                 }
                 // 【APP31 任务1 / APP40 任务2】记录全部 go-lan-* 出站的
-                // 服务端公网 IPv4（如 14.105.65.122），供 route.rules 顶部
-                // 豁免规则与 ipv4Settings.excludedRoutes 使用；同时标记
-                // 回家出站存在性并收集每路档案的本地地址。
+                // 服务端公网 IPv4（严格校验 isValidIPv4Literal），绝不允许把
+                // DDNS 域名拼成 "<host>/32" 写入 ip_cidr（根治 ParsePrefix FATAL）；
+                // 仍为域名的条目单独收入 wgServerDomains 走 domain 直连与 dns-direct。
                 if tag.hasPrefix("go-lan") {
                     hasGoLanOutbound = true
                     if !goLanTags.contains(tag) {
                         goLanTags.append(tag)
                     }
-                    if let s = outbounds[i]["server"] as? String, !s.isEmpty,
-                       !wgServerIPs.contains(s) {
-                        wgServerIPs.append(s)
+                    if let s = outbounds[i]["server"] as? String, !s.isEmpty {
+                        if isValidIPv4Literal(s), !s.hasPrefix("127.") {
+                            if !wgServerIPs.contains(s) {
+                                wgServerIPs.append(s)
+                            }
+                        } else if !isIPLiteral(s) {
+                            if !wgServerDomains.contains(s) {
+                                wgServerDomains.append(s)
+                            }
+                        }
                     }
                     if let la = outbounds[i]["local_address"] as? [String],
                        let first = la.first,
@@ -2754,6 +2942,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // IN A 记录建立连接，完全不影响 HTTP/3 与普通 HTTPS。
         dnsRules.insert(["domain": ["_dns.resolver.arpa"], "action": "reject"], at: 0)
         dnsRules.insert(["query_type": ["HTTPS", "SVCB"], "action": "reject"], at: 1)
+        if !wgServerDomains.isEmpty {
+            dnsRules.insert(["domain": wgServerDomains, "server": "dns-direct"], at: 2)
+        }
         // 【APP70 任务2.2】dns.rules 严格顺序（与 config_builder.rs 一致）：
         // 1. outbound:any → dns-direct（节点自身域名解析直连）
         // 2. clash_mode:direct → dns-direct（直连模式 100% 走国内 DNS）
@@ -3033,9 +3224,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "outbound": tag
             ])
         }
-        for serverIP in wgServerIPs where !serverIP.hasPrefix("127.") {
+        for serverIP in wgServerIPs where isValidIPv4Literal(serverIP) && !serverIP.hasPrefix("127.") {
             finalHead.append([
                 "ip_cidr": ["\(serverIP)/32"],
+                "outbound": "direct"
+            ])
+        }
+        if !wgServerDomains.isEmpty {
+            finalHead.append([
+                "domain": wgServerDomains,
                 "outbound": "direct"
             ])
         }

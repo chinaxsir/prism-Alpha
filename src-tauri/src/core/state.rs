@@ -201,6 +201,80 @@ pub(crate) fn should_auto_select_node(settings: &UserSettings, available_nodes: 
     !available_nodes.iter().any(|n| n.trim() == node)
 }
 
+/// 启动/重启后死节点容灾判定（纯函数）：
+/// 即便用户此前手动选中了某节点，若本轮实测表明该节点已完全不可用（延迟为 0
+/// 或未出现在存活集合中）且存在至少一个其他可用节点，则允许自动切换至最优可用
+/// 节点，避免启动/重启后直接挂死在失效节点上持续报错。
+pub(crate) fn should_override_dead_manual_node(
+    settings: &UserSettings,
+    delays: &[(String, u32)],
+) -> bool {
+    if !settings.user_manually_selected_node {
+        return false;
+    }
+    let Some(node) = settings
+        .selected_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
+        return false;
+    };
+    let has_any_alive = delays.iter().any(|(_, d)| *d >= 5);
+    if !has_any_alive {
+        return false;
+    }
+    let selected_alive = delays
+        .iter()
+        .any(|(name, d)| name.trim() == node && *d >= 5);
+    !selected_alive
+}
+
+/// 配置构建前的初始节点兜底选择（纯函数）：
+/// 当上次保存的 `selected_node` 缺失，或在上次实测缓存中已被记为不可用（delay == 0）时，
+/// 优先选用缓存中确认存活的节点（开启 Pro + Go AIM 时优先 `aim_best_node`，否则选最低延迟）
+/// 作为 sing-box 启动初始 `Proxy.default`，避免启动瞬间先走死节点报错再切换。
+/// 返回 `None` 表示沿用当前 `settings.selected_node`。
+pub(crate) fn pick_initial_alive_default(
+    settings: &UserSettings,
+    delays: &HashMap<String, u32>,
+    aim_best: Option<&str>,
+    pro_aim_active: bool,
+) -> Option<String> {
+    let current = settings
+        .selected_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .filter(|n| {
+            !is_placeholder_node_name(n)
+                && !super::config_builder::is_builtin_non_proxy_tag(n)
+                && !super::config_builder::is_info_or_ad_node_name(n)
+        });
+    let current_known_dead = match current {
+        None => true,
+        Some(name) => delays.get(name).copied() == Some(0),
+    };
+    if !current_known_dead {
+        return None;
+    }
+    if pro_aim_active
+        && let Some(best) = aim_best.map(str::trim).filter(|n| !n.is_empty())
+        && delays.get(best).copied().unwrap_or(0) >= 5
+    {
+        return Some(best.to_string());
+    }
+    delays
+        .iter()
+        .filter(|(name, delay)| {
+            **delay >= 5
+                && !super::config_builder::is_builtin_non_proxy_tag(name)
+                && !super::config_builder::is_info_or_ad_node_name(name)
+        })
+        .min_by_key(|(_, delay)| **delay)
+        .map(|(name, _)| name.clone())
+}
+
 /// 尚未真正选中代理时 `selected_node` 可能写入的占位文案。
 fn is_placeholder_node_name(name: &str) -> bool {
     matches!(

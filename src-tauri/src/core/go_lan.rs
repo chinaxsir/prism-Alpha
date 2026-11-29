@@ -1807,6 +1807,7 @@ fn doh_resolve_node_hosts_ipv4_with_wait(
         });
     });
     let deadline = std::time::Instant::now() + max_wait;
+    let mut resolved_any = false;
     loop {
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
@@ -1830,8 +1831,11 @@ fn doh_resolve_node_hosts_ipv4_with_wait(
         if let Ok(mut c) = node_host_cache().lock() {
             c.insert(host.clone(), (ip.clone(), crate::core::license::now_secs()));
         }
-        persist_node_dns_cache();
+        resolved_any = true;
         out.insert(host, ip);
+    }
+    if resolved_any {
+        persist_node_dns_cache();
     }
     out
 }

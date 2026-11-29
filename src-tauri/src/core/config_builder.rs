@@ -1297,16 +1297,53 @@ pub fn build(
     // WireGuard 服务端公网 IP 的外层 UDP / 握手包 100% 强制走 direct，
     // 绝不进入海外 VLESS-WebSocket 节点（log9.txt 第 37~42 行
     // `ws closed: 1005` 的根因）。多档案时逐一出站收集。
+    // 若服务端填写的是 DDNS 域名：优先用主进程 UDP53/DoH 缓存预解析为公网 IPv4，
+    // 仍未解析成功的域名单独记入 wg_server_domains 走 domain → direct + dns-direct，
+    // 绝不把域名拼进 ip_cidr ("host/32") 触发内核 ParsePrefix 崩溃。
     let mut wg_server_ips: Vec<String> = Vec::new();
+    let mut wg_server_domains: Vec<String> = Vec::new();
     if !lan_outbounds.is_empty() {
         let archive_count = lan_outbounds.len();
-        for outbound in lan_outbounds {
-            if let Some(ip) = outbound["server"].as_str() {
-                if ip.parse::<std::net::Ipv4Addr>().is_ok()
-                    && !ip.starts_with("127.")
-                    && !wg_server_ips.iter().any(|x| x == ip)
+        let lan_hosts: Vec<String> = lan_outbounds
+            .iter()
+            .filter_map(|o| o["server"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_err())
+            .map(str::to_string)
+            .collect();
+        let lan_ip_map = if lan_hosts.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let mut m = crate::core::go_lan::doh_resolve_node_hosts_ipv4(&lan_hosts);
+            m.retain(|_, ip| {
+                ip.parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(is_valid_public_server_ipv4)
+            });
+            m
+        };
+        for mut outbound in lan_outbounds {
+            if let Some(raw_srv) = outbound["server"].as_str().map(str::trim).map(str::to_string) {
+                let resolved_srv = if raw_srv.parse::<std::net::IpAddr>().is_err() {
+                    if let Some(ip) = lan_ip_map.get(&raw_srv.to_ascii_lowercase()) {
+                        outbound["server"] = json!(ip);
+                        ip.clone()
+                    } else {
+                        raw_srv
+                    }
+                } else {
+                    raw_srv
+                };
+                if resolved_srv.parse::<std::net::Ipv4Addr>().is_ok()
+                    && !resolved_srv.starts_with("127.")
                 {
-                    wg_server_ips.push(ip.to_string());
+                    if !wg_server_ips.iter().any(|x| x == &resolved_srv) {
+                        wg_server_ips.push(resolved_srv);
+                    }
+                } else if !resolved_srv.is_empty()
+                    && resolved_srv.parse::<std::net::IpAddr>().is_err()
+                    && !wg_server_domains.iter().any(|x| x == &resolved_srv)
+                {
+                    wg_server_domains.push(resolved_srv);
                 }
             }
             outbounds.push(outbound);
@@ -2014,6 +2051,13 @@ pub fn build(
     if let Some(rule) = lan_dns_rule {
         dns_rules.push(rule);
     }
+    // Go Lan 未预解析的 DDNS 域名走 dns-direct 直连解析，避免回环
+    if !wg_server_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain": wg_server_domains,
+            "server": "dns-direct"
+        }));
+    }
     // 【APP70 任务2.2】dns.rules 严格顺序（1→4）：
     // 1. outbound: any → dns-direct（节点自身域名解析直连）
     // 2. clash_mode: direct → dns-direct（直连模式下 100% 走国内 DNS）
@@ -2243,6 +2287,12 @@ pub fn build(
     for ip in &wg_server_ips {
         final_rules.push(json!({
             "ip_cidr": [format!("{ip}/32")],
+            "outbound": "direct"
+        }));
+    }
+    if !wg_server_domains.is_empty() {
+        final_rules.push(json!({
+            "domain": wg_server_domains,
             "outbound": "direct"
         }));
     }

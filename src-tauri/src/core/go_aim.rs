@@ -5123,8 +5123,19 @@ async fn lock_node(
     let switching = current != best.node_name;
     // 【v0.4.25 任务4】手动指定绝对锁：目标节点与用户当前指定不同时，
     // 若判定禁止自动选点则绝不 select_proxy / 改 selected_node，仅落日志。
+    // 注意：只把「本轮确认存活且基础代理正常」的节点计入 available——若用户手动
+    // 指定的节点已经死掉/不可达（delay_ms == 0 或 ProxyFailed），必须放行切换至最优
+    // 存活节点，绝不允许把流量锁死在已失效节点上。
     if switching {
-        let available: Vec<String> = state.aim_results.read().keys().cloned().collect();
+        let available: Vec<String> = state
+            .aim_results
+            .read()
+            .iter()
+            .filter(|(_, r)| {
+                r.delay_ms >= 5 && !matches!(r.proxy_health, ProxyHealthStatus::ProxyFailed)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         if !should_auto_select_node(&settings, &available) {
             crate::core::logger::info(
                 crate::core::logger::MOD_GO_AIM,

@@ -297,18 +297,15 @@ impl KernelHandle {
         }
 
         // 5. 订阅内核 WebSocket 数据流（traffic / connections / memory）
-        // （移动端会追加故障转移/掉线监控任务，桌面端不会 push，故条件允许）
-        #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(unused_mut))]
         let mut stream_tasks =
             super::events::spawn_all(&config.api_addr, &config.api_secret, app_handle.clone());
 
-        // 5.5 移动端（iOS/Android）：内核就绪后按三级规则自动选点
-        // （用户可随后在 UI 手动指定）；桌面平台不自动选点
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        // 5.5 全平台运行期被动故障转移（与事件流同生命周期，stop 时 abort）：
+        // 启动/重启/热重载的即时最优节点选择统一由 commands.rs 的
+        // spawn_post_start_node_optimization / spawn_post_reload_node_optimization
+        // 调度（消除 0ms 抢跑、原始 TCP 假阳性与重复 Go AIM 探测）；此处仅负责
+        // 运行中当前节点突发失效时的低功耗自动切换。
         {
-            // 主选择组 = route.final 直指 selector（与 resolve_main_selector
-            // 顶层语义一致，build 159）：不再取字母序第一个 selector——
-            // 那可能是只含少量节点的地区子分组
             let final_group = config
                 .runtime_config
                 .get("route")
@@ -316,16 +313,6 @@ impl KernelHandle {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let auto_api = api.clone();
-            let auto_group = final_group.clone();
-            let auto_app = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = auto_select_best_proxy(&auto_api, &auto_group, auto_app).await {
-                    tracing::warn!("自动选择节点失败: {e:#}");
-                }
-            });
-
-            // 【APP-4.3】运行期被动故障转移：与事件流同生命周期（stop 时 abort）
             let failover_api = api.clone();
             let failover_app = app_handle.clone();
             stream_tasks.push(tokio::spawn(async move {
@@ -1238,19 +1225,21 @@ impl KernelApi {
 /// 回退第一个 Selector）→ 并发测延迟（排除内置出站与嵌套策略组，3 秒超时）→
 /// 选最低者 select_proxy（同步 GLOBAL）→ 清理旧连接 → 发射 proxies://changed。
 /// 全部超时则放弃并保持默认选择，不影响启动流程。
-#[cfg(any(target_os = "ios", target_os = "android"))]
-async fn auto_select_best_proxy(
+/// 运行期故障转移与快速最优节点恢复（全平台统一，基于真实 Clash API 204 测速）。
+///
+/// 与旧版 `tcp_select_fastest` 的核心区别：
+/// - 原始 TCP 握手无法识别 WS 返 HTTP 200 / TLS 失败 / 上游 name error 的假活节点；
+/// - 这里严格按分波有界并发（iOS 6 路 / 桌面 8 路）走内核真实代理隧道测速，
+///   在保障 Jetsam 内存红线的前提下 1–2 秒内找出真正能通的最低延迟节点；
+/// - 若 `go_aim_pinned_node` 已失效，绝不再将其重新锁回，自动切到最优存活节点并落盘。
+pub(crate) async fn auto_select_best_proxy(
     api: &KernelApi,
     final_group: &str,
     app_handle: AppHandle,
 ) -> Result<()> {
-    const TEST_URL: &str = "http://www.gstatic.com/generate_204";
-    const TEST_TIMEOUT_MS: u32 = 3000;
-    // 【APP-10 任务2】内置出站与不可选择项统一由
-    // config_builder::is_builtin_non_proxy_tag 判定（大小写不敏感 +
-    // 中文"直连" + GO-AIM-PROBE 探测组），替代局部 EXCLUDED 名单——
-    // 订阅里 direct 可能被当成最低延迟节点（延迟 1ms），一旦漏过滤
-    // 就会选到 direct 变成"假翻墙真直连"。
+    const PRIMARY_URL: &str = "http://cp.cloudflare.com/generate_204";
+    const FALLBACK_URL: &str = "http://www.gstatic.com/generate_204";
+    const TEST_TIMEOUT_MS: u32 = 2400;
 
     let proxies = api.get_proxies().await?;
     let map = proxies
@@ -1258,8 +1247,6 @@ async fn auto_select_best_proxy(
         .and_then(|p| p.as_object())
         .context("clash api 返回缺少 proxies 字段")?;
 
-    // 主选择组：final 直指的 selector（build 159，与 resolve_main_selector
-    // 一致）；缺失/类型不符时回退第一个 Selector
     let (group, members) = {
         let is_selector = |name: &str| {
             map.get(name)
@@ -1295,10 +1282,10 @@ async fn auto_select_best_proxy(
         (name, all)
     };
 
-    // 只对真实节点测速：排除内置出站 + 嵌套策略组（含 all 成员列表的项）
     let nodes: Vec<String> = members
         .into_iter()
         .filter(|m| !crate::core::config_builder::is_builtin_non_proxy_tag(m))
+        .filter(|m| !crate::core::config_builder::is_info_or_ad_node_name(m))
         .filter(|m| {
             map.get(m)
                 .map(|info| info.get("all").is_none())
@@ -1307,110 +1294,120 @@ async fn auto_select_best_proxy(
         .collect();
     anyhow::ensure!(!nodes.is_empty(), "策略组 '{group}' 无可用节点");
 
-    // ---- 三级规则：确定候选优先级池 + 是否需要触发 Go AIM 探测 ----
     let state = app_handle.state::<crate::core::state::AppState>();
     let pro_unlocked = state.is_pro_active();
     let go_aim_enabled = pro_unlocked && state.settings.read().go_aim_enabled;
 
-    // APP-5 任务3 最高守卫：用户手动指定了节点（go_aim_pinned_node）时，
-    // 无论 VPN 启动自动选点、后台 failover、还是重测，**一律严格锁定**用户
-    // 手动选择的节点，绝不再自动回跳延迟最低的节点——除非用户主动
-    // 「恢复自动」清除 pinned（clear_go_aim_pinned_node 命令）。
-    // 与 go_aim.rs apply_selection 中的 pinned 检查完全对齐，两条链路一致。
+    // 手动指定节点只有「此刻真实测速仍存活」才保持锁定；已失效时必须放行故障转移
     let pinned = state.settings.read().go_aim_pinned_node.clone();
     if let Some(pinned_node) = pinned
         && go_aim_enabled
         && nodes.iter().any(|n| n == &pinned_node)
     {
-        tracing::info!(
-            "[auto_select] 命中 go_aim_pinned_node={pinned_node}，跳过自动测速，严格锁定用户手动指定"
+        let alive = api
+            .test_delay(&pinned_node, PRIMARY_URL, TEST_TIMEOUT_MS)
+            .await
+            .filter(|d| *d >= 5)
+            .is_some();
+        if alive {
+            tracing::info!(
+                "[auto_select] go_aim_pinned_node={pinned_node} 实测存活，保持用户手动指定"
+            );
+            let _ = api.select_proxy(&group, &pinned_node).await;
+            let _ = api.select_proxy("GLOBAL", &pinned_node).await;
+            let _ = app_handle.emit("proxies://changed", serde_json::json!({}));
+            return Ok(());
+        }
+        tracing::warn!(
+            "[auto_select] go_aim_pinned_node={pinned_node} 已不可用，解除死锁并自动切优"
         );
-        let _ = api.select_proxy(&group, &pinned_node).await;
-        let _ = api.select_proxy("GLOBAL", &pinned_node).await;
-        if state.settings.read().close_connections_on_switch {
-            let _ = api.close_all_connections().await;
-        }
-        let _ = app_handle.emit("proxies://changed", serde_json::json!({}));
-        return Ok(());
     }
 
-    // C：Go AIM 已解锁节点优先池（探测结果异步写入，启动瞬间可能为空）
-    let mut priority: Vec<String> = Vec::new();
-    if go_aim_enabled {
-        let results = state.aim_results.read();
-        for node in &nodes {
-            if results
-                .get(node)
-                .is_some_and(|r| r.ai_unlocked || r.media_unlocked)
-            {
-                priority.push(node.clone());
-            }
-        }
-    }
-
-    // 优先在解锁池内选最低延迟；池为空或全部失败则回退
-    let mut best: Option<(String, u64)> = if priority.is_empty() {
-        None
+    // 按优先级排序候选池：AIM 解锁节点 → 历史缓存存活低延迟节点 → 其余节点
+    let cached_delays = state.node_metrics.read().delays.clone();
+    let aim_results = if go_aim_enabled {
+        state.aim_results.read().clone()
     } else {
-        test_fastest(api, &priority, TEST_URL, TEST_TIMEOUT_MS).await
+        std::collections::HashMap::new()
     };
-    if best.is_none() {
-        if !priority.is_empty() {
-            tracing::info!("Go AIM 优先池测速全部失败，回退全量节点");
-        }
-        // APP34：严禁对全量 148 个节点逐个调用 Clash API 延迟测速——上百个
-        // 并发探测会瞬间把 iOS 扩展进程内存推过 50MB Jetsam 红线，导致
-        // 「启动一会儿自动停止」。改为主进程 TCP 握手轻量测速：
-        // 前 20 个有效节点 / 并发 6 / 单点超时 1000ms，选出最低延迟后由
-        // 下方仅发送 1 次 PUT 切换。
-        let endpoints = collect_node_endpoints(&state.data_dir);
-        best = tcp_select_fastest(&nodes, &endpoints).await;
-    }
+    let mut ordered = nodes.clone();
+    ordered.sort_by_key(|n| {
+        let aim_rank = if go_aim_enabled {
+            match aim_results.get(n) {
+                Some(r) if r.probed && (r.ai_unlocked || r.media_unlocked) && r.delay_ms >= 5 => {
+                    (0u8, u32::MAX.saturating_sub(r.score))
+                }
+                _ => (1u8, u32::MAX),
+            }
+        } else {
+            (1u8, u32::MAX)
+        };
+        let delay_rank = match cached_delays.get(n).copied() {
+            Some(d) if d >= 5 => (0u8, d),
+            None => (1u8, u32::MAX),
+            Some(_) => (2u8, u32::MAX),
+        };
+        (aim_rank, delay_rank)
+    });
 
-    // 后台静默跑一次 Go AIM 解锁探测；延迟数秒触发以等待内核状态迁移到
-    // Running（start_probe 要求内核运行中）。
-    // 【APP25 任务3】重启内核（保存回家配置 / 网络切换热重载）后必须
-    // 无条件重跑一次探测：旧逻辑仅在「AIM 未开启」或「优先池为空」时触发，
-    // 导致用户已有评级结果且开启 AIM 时，重启后仍沿用旧缓存锁定旧线路。
-    // 【APP34】但必须严格跟随 Go AIM 开关：关闭时绝不触发全量探测，
-    // 否则 148 节点真实 HTTP 探测会撑爆扩展进程内存。
-    let trigger_probe = go_aim_enabled;
-    if trigger_probe {
-        let probe_app = app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            crate::core::go_aim::start_probe(probe_app);
-        });
-    }
+    let best = test_fastest_bounded(api, &ordered, PRIMARY_URL, FALLBACK_URL, TEST_TIMEOUT_MS).await;
+    let (node, delay) = best.context("所有节点真实测速均超时，保持当前选择")?;
 
-    let (node, delay) = best.context("所有节点测速均超时，保持默认选择")?;
+    // 同步主组、GLOBAL 与全部其他非内置 Selector，防止规则走子分组回退死节点
     api.select_proxy(&group, &node).await?;
-    // GLOBAL 组同步选择：与手动 select_proxy 行为一致，全局模式
-    // （clash_mode global → GLOBAL 组）也走本次测速选出的最优节点
-    if let Err(e) = api.select_proxy("GLOBAL", &node).await {
-        tracing::debug!("GLOBAL 组同步选择失败（组不存在时忽略）: {e}");
+    let _ = api.select_proxy("GLOBAL", &node).await;
+    for (sel_name, info) in map {
+        if sel_name == &group
+            || sel_name == "GLOBAL"
+            || crate::core::config_builder::is_builtin_non_proxy_tag(sel_name)
+        {
+            continue;
+        }
+        if info
+            .get("type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("selector"))
+        {
+            let _ = api.select_proxy(sel_name, &node).await;
+        }
     }
-    // 按「切换策略时关闭连接」设置决定是否清理旧连接
     if state.settings.read().close_connections_on_switch {
         if let Err(e) = api.close_all_connections().await {
             tracing::warn!("自动选节点后清理旧连接失败: {e}");
         }
     }
-    // 通知节点页刷新当前选中项（前端依赖该事件对齐当前节点）
+    // 持久化新节点并刷新前端状态，避免重启或仪表盘仍显示已失效的旧节点
+    *state.user_manually_selected_node.write() = false;
+    *state.aim_locked_node.write() = None;
+    {
+        let mut settings = state.settings.read().clone();
+        settings.selected_node = Some(node.clone());
+        settings.user_manually_selected_node = false;
+        settings.go_aim_pinned_node = None;
+        if let Err(e) = state.save_settings(settings) {
+            tracing::warn!("故障转移保存 selected_node 失败: {e}");
+        }
+    }
+    state.record_node_delays([(node.clone(), delay as u32)]);
     let _ = app_handle.emit("proxies://changed", serde_json::json!({}));
-    tracing::info!("自动选择节点: {node}（{delay}ms，组: {group}）");
+    let _ = app_handle.emit(
+        "settings://updated",
+        serde_json::to_value(state.settings.read().clone()).unwrap_or_default(),
+    );
+    crate::core::logger::info(
+        crate::core::logger::MOD_NODE,
+        &format!("[自动切优] 已切换至最优可用节点「{node}」（{delay}ms，组: {group}）"),
+    );
     Ok(())
 }
 
-/// 【APP-4.3】运行期节点被动故障转移。
-/// 每 45s 用真实的 generate_204 探测主组当前节点；连续 2 次超时/失败
-/// （排除偶发抖动）才重新选点——复用 auto_select_best_proxy 的三级规则，
-/// 开启 Go AIM 时自然优先切到次低延迟的解锁节点。探测与选点均在后台
-/// 异步执行，不阻塞 UI 与事件流；用户手动切节点后下次探测以新节点为准。
-#[cfg(any(target_os = "ios", target_os = "android"))]
+/// 【APP-4.3】运行期节点被动故障转移（全平台自适应低功耗）。
+/// 前台每 45s 探测一次当前活跃节点（退后台延长至 90s，无流量静默 180s 跳过蜂窝唤醒）；
+/// 连续 2 次真实 204 探测失败时立即通过 `auto_select_best_proxy` 切换至最优存活节点。
 async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppHandle) {
-    const TEST_URL: &str = "http://www.gstatic.com/generate_204";
-    const TEST_TIMEOUT_MS: u32 = 3000;
+    const PRIMARY_URL: &str = "http://cp.cloudflare.com/generate_204";
+    const FALLBACK_URL: &str = "http://www.gstatic.com/generate_204";
+    const TEST_TIMEOUT_MS: u32 = 2800;
     const FAIL_THRESHOLD: u8 = 2;
 
     let mut consecutive_failures: u8 = 0;
@@ -1461,16 +1458,22 @@ async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppH
         let Some(current) = current else { continue };
         // 策略组/内置出站不参与探测（组名或内置出口不可测速）
         if current == final_group
-            || ["DIRECT", "REJECT", "PASS", "COMPATIBLE"].contains(&current.as_str())
+            || crate::core::config_builder::is_builtin_non_proxy_tag(&current)
         {
             continue;
         }
 
-        if api
-            .test_delay(&current, TEST_URL, TEST_TIMEOUT_MS)
+        let alive = api
+            .test_delay(&current, PRIMARY_URL, TEST_TIMEOUT_MS)
             .await
+            .filter(|d| *d >= 5)
             .is_some()
-        {
+            || api
+                .test_delay(&current, FALLBACK_URL, TEST_TIMEOUT_MS)
+                .await
+                .filter(|d| *d >= 5)
+                .is_some();
+        if alive {
             if consecutive_failures > 0 {
                 tracing::info!("节点 {current} 恢复可用，重置故障计数");
             }
@@ -1490,15 +1493,67 @@ async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppH
                     "failover://switched",
                     serde_json::json!({ "from": current }),
                 );
-                tracing::warn!("故障转移：{current} 不可用，已按三级规则重新选点");
+                tracing::warn!("故障转移：{current} 不可用，已自动切换至最优存活节点");
             }
             Err(e) => tracing::warn!("故障转移自动选点失败: {e:#}"),
         }
     }
 }
 
-/// 并发测速给定节点列表，返回延迟最低者（全部失败返回 None）
+/// 分波有界并发真实代理测速（Clash API `/proxies/{tag}/delay`）：
+/// - iOS 限制每波 6 路并发（守住 50MB Jetsam 红线），其余平台 8 路；
+/// - 只要某一波测出 ≥1 个真实可用节点（delay >= 5ms），即返回该波延迟最低者，
+///   在 1–2 秒内完成死节点应急恢复，不浪费电量空等全量上百个节点。
+pub(crate) async fn test_fastest_bounded(
+    api: &KernelApi,
+    nodes: &[String],
+    primary_url: &str,
+    fallback_url: &str,
+    timeout_ms: u32,
+) -> Option<(String, u64)> {
+    #[cfg(target_os = "ios")]
+    const WAVE_SIZE: usize = 6;
+    #[cfg(not(target_os = "ios"))]
+    const WAVE_SIZE: usize = 8;
+
+    for wave in nodes.chunks(WAVE_SIZE) {
+        let mut set = tokio::task::JoinSet::new();
+        for node in wave {
+            let api = api.clone();
+            let node = node.clone();
+            let p_url = primary_url.to_string();
+            let f_url = fallback_url.to_string();
+            set.spawn(async move {
+                if let Some(d) = api
+                    .test_delay(&node, &p_url, timeout_ms)
+                    .await
+                    .filter(|d| *d >= 5)
+                {
+                    return Some((node, d));
+                }
+                api.test_delay(&node, &f_url, timeout_ms)
+                    .await
+                    .filter(|d| *d >= 5)
+                    .map(|d| (node, d))
+            });
+        }
+        let mut wave_best: Option<(String, u64)> = None;
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some((name, delay))) = res
+                && wave_best.as_ref().is_none_or(|(_, best)| delay < *best)
+            {
+                wave_best = Some((name, delay));
+            }
+        }
+        if wave_best.is_some() {
+            return wave_best;
+        }
+    }
+    None
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 async fn test_fastest(
     api: &KernelApi,
     nodes: &[String],
