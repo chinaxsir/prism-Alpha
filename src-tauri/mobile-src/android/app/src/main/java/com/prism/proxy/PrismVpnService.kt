@@ -5,12 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
 
 // Prism 系统 VPN 服务：建立 TUN 并把文件描述符交给 Go libbox。
 // 参考 sing-box 官方 Android 实现 VPNService.kt。
@@ -43,6 +45,10 @@ class PrismVpnService : VpnService() {
         val builder = Builder()
             .setSession("Prism")
             .setMtu(options.optInt("mtu", 9000))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // 标记非计费 VPN，避免 Android 10+ 在 Wi-Fi 环境下对前台/后台连接限速
+            builder.setMetered(false)
+        }
 
         val v4 = options.optJSONArray("inet4_address") ?: JSONArray()
         for (i in 0 until v4.length()) {
@@ -108,10 +114,28 @@ class PrismVpnService : VpnService() {
     }
 
     private fun addExcludedRoutes(builder: Builder, routes: JSONArray?) {
-        // Android VpnService.Builder 无排除路由 API（系统 VPN 只支持全量路由），
-        // 排除由内核 strict_route / 路由规则在数据面处理
-        if (routes != null && routes.length() > 0) {
-            Log.i(TAG, "exclude routes ignored at platform layer (${routes.length()})")
+        if (routes == null || routes.length() == 0) return
+        // Android 13 (API 33 / TIRAMISU) 起原生支持 VpnService.Builder.excludeRoute(IpPrefix)：
+        // 将国内直连网段与直连 DNS 在 L3 系统路由层直接旁路 TUN，零用户态拷贝、大幅降低转发延迟与耗电；
+        // Android 12 及以下系统自动回退由内核路由规则在数据面处理。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            var applied = 0
+            for (i in 0 until routes.length()) {
+                try {
+                    val p = routes.getJSONObject(i)
+                    val addr = p.getString("address")
+                    val prefix = p.getInt("prefix")
+                    if (addr.isNotEmpty() && prefix > 0) {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix))
+                        applied++
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "skip invalid exclude route at #$i: ${e.message}")
+                }
+            }
+            Log.i(TAG, "exclude routes applied at L3 ($applied/${routes.length()})")
+        } else {
+            Log.i(TAG, "exclude routes delegated to kernel on API ${Build.VERSION.SDK_INT} (${routes.length()})")
         }
     }
 

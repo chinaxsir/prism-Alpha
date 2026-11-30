@@ -77,7 +77,7 @@ private let cnDirectDomainSuffixes: [String] = [
     "zjcdn.com", "gifshow.com", "jcloudcs.com", "jdpay.com", "pddpic.com",
     "sankuai.com", "xiaomi.net", "honor.com", "oppo.com", "vivo.com",
     "coloros.com", "acgvideo.com", "bilivideo.cn", "71.am", "cainiao.com",
-    "fliggy.com", "nga.cn", "v2ex.com", "music.163.com", "ydstatic.com",
+    "fliggy.com", "nga.cn", "music.163.com", "ydstatic.com",
     "ccb.com", "abchina.com", "cmbchina.com", "bankcomm.com", "psbc.com",
     "95516.com", "apple-cloudkit.com",
     // 【APP79 任务3.3】补齐政务 / 教育 / 民生 / 银行高频后缀
@@ -117,6 +117,16 @@ private let cnDirectDomainSuffixes: [String] = [
     "douyinmusic.com", "bodianmusic.com", "taihe.com", "91q.com",
     "qianqian.com", "qingting.fm", "qtfm.cn", "lizhi.fm", "lizhicdn.com",
     "missevan.com", "maoer.com", "lrts.me", "changba.com",
+    // 高频大陆 App / CDN / 国产 AI 与生活服务补全（与 Rust CN_DIRECT_DOMAIN_SUFFIXES 100% 同步）
+    "qcloudcdn.com", "myapp.com", "sogou.com",
+    "bytedns.com", "bytetos.com", "bytegoofy.com", "zijieapi.com",
+    "toutiaocdn.com", "toutiaoimg.com", "iesdouyin.com", "douyinliving.com",
+    "taobaocdn.com", "alicloud.com",
+    "360buy.com", "jcloudimg.com", "xhscdn.net",
+    "kuaishouzt.com", "kwimgs.com", "ksapisrv.com",
+    "biligame.com", "biliimg.com",
+    "deepseek.com", "doubao.com", "baichuan-ai.com",
+    "kuaidi100.com", "yundaex.com", "chaoxing.com", "miyoushe.com",
     "local", "lan"
 ]
 
@@ -162,7 +172,21 @@ private let proxyDomainSuffixes: [String] = [
     "twitter.com", "x.com", "twimg.com", "facebook.com", "instagram.com",
     "whatsapp.net", "telegram.org", "t.me", "github.com", "githubusercontent.com",
     "figma.com", "notion.so", "dropbox.com", "spotify.com", "soundcloud.com",
-    "twitch.tv", "reddit.com", "wikipedia.org"
+    "twitch.tv", "reddit.com", "wikipedia.org",
+    // 补全高频海外/受阻站点、AI 与社交/开发依赖域（与 Rust PROXY_DOMAIN_SUFFIXES 100% 同步）
+    "v2ex.com", "youtu.be", "g.co", "gmail.com", "gvt1.com", "gvt2.com",
+    "android.com", "chromium.org", "ai.google.dev", "deepmind.com",
+    "perplexity.ai", "x.ai", "grok.com", "poe.com", "huggingface.co",
+    "cursor.sh", "cursor.com",
+    "fbcdn.net", "cdninstagram.com", "whatsapp.com", "wa.me",
+    "discord.com", "discord.gg", "discordapp.com", "discordapp.net",
+    "telegram.me", "tdesktop.com", "telegra.ph", "telesco.pe",
+    "line.me", "line-scdn.net",
+    "redd.it", "redditstatic.com", "redditmedia.com",
+    "medium.com", "quora.com", "pixiv.net", "pximg.net",
+    "scdn.co", "spotifycdn.com", "ttvnw.net", "jtvnw.net",
+    "wikimedia.org", "duckduckgo.com", "gitlab.com", "stackoverflow.com",
+    "npmjs.org", "pypi.org", "crates.io"
 ]
 
 /// 【APP72 任务3.2】海外站点关键词兜底：仅用于 DNS 走 dns-remote。
@@ -2861,6 +2885,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 去广告/改写模块的域名级 DNS 规则在扩展清洗时丢失。
         var preservedDnsServers: [[String: Any]] = []
         var preservedDnsRules: [[String: Any]] = []
+        var preservedCustomDnsRules: [[String: Any]] = []
         if let oldDns = root["dns"] as? [String: Any] {
             if let servers = oldDns["servers"] as? [[String: Any]] {
                 for s in servers {
@@ -2881,20 +2906,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let oldRules = oldDns["rules"] as? [[String: Any]] {
                 for r in oldRules {
                     let server = (r["server"] as? String) ?? ""
-                    // 保留 Go Lan 家庭 DNS 规则
+                    let action = (r["action"] as? String) ?? ""
+                    // 保留 Go Lan 家庭 DNS 规则（位于最前）
                     if server == "dns-home" {
                         preservedDnsRules.append(r)
                         continue
                     }
                     // 保留 Go Cus 自定义域名 DNS 规则（domain_suffix → dns-local），
-                    // 但排除内置的 .cn 兜底与 geosite cn 规则（下方重建覆盖）
+                    // 排除内置 .cn 兜底与 .in-addr.arpa 局域网反向解析规则（下方重建覆盖）
                     if server == "dns-local",
                        r["domain_suffix"] != nil,
                        r["geosite"] == nil {
                         let suffixes = (r["domain_suffix"] as? [String]) ?? []
                         let isDefaultCn = suffixes.count == 1 && suffixes[0] == ".cn"
-                        if !isDefaultCn {
+                        let isBuiltinLan = suffixes.contains(".in-addr.arpa")
+                        if !isDefaultCn && !isBuiltinLan {
                             preservedDnsRules.append(r)
+                        }
+                        continue
+                    }
+                    // 保留 Rust config_builder 下发的用户自定义域名 DNS 对齐规则
+                    //（direct→dns-direct / block→action:reject / proxy→dns-remote），
+                    // 排除系统内置规则（_dns.resolver.arpa、内置 CN/Proxy 列表、WG 域名）
+                    let hasDomainMatcher = r["domain"] != nil
+                        || r["domain_suffix"] != nil
+                        || r["domain_keyword"] != nil
+                    let isSimpleDomainRule = hasDomainMatcher
+                        && r["geosite"] == nil
+                        && r["outbound"] == nil
+                        && r["clash_mode"] == nil
+                        && r["query_type"] == nil
+                    if isSimpleDomainRule
+                        && (server == "dns-direct" || server == "dns-remote" || action == "reject")
+                    {
+                        let domains = (r["domain"] as? [String]) ?? []
+                        let suffixes = (r["domain_suffix"] as? [String]) ?? []
+                        let keywords = (r["domain_keyword"] as? [String]) ?? []
+                        let isResolverArpa = domains.contains("_dns.resolver.arpa")
+                        let isBuiltinCn = suffixes.contains("taobao.com") && suffixes.contains("alicdn.com")
+                        let isBuiltinProxySuffix = suffixes.contains("openai.com") && suffixes.contains("googleapis.com")
+                        let isBuiltinProxyKw = keywords.contains("openai") && keywords.contains("anthropic")
+                        let isWgDomain = !wgServerDomains.isEmpty
+                            && !domains.isEmpty
+                            && domains.allSatisfy { wgServerDomains.contains($0) }
+                        if !isResolverArpa && !isBuiltinCn && !isBuiltinProxySuffix && !isBuiltinProxyKw && !isWgDomain {
+                            preservedCustomDnsRules.append(r)
                         }
                     }
                 }
@@ -2964,7 +3020,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             [
                 "clash_mode": "direct",
                 "server": "dns-direct"
-            ],
+            ]
+        ])
+        if !preservedCustomDnsRules.isEmpty {
+            dnsRules.append(contentsOf: preservedCustomDnsRules)
+        }
+        dnsRules.append(contentsOf: [
             [
                 // 【APP70 任务2.2】内置大陆核心域名后缀：iOS 扩展剥离
                 // geosite: cn 后，国内域名（淘宝/微信/B站/百度…）仍由本地
@@ -3006,7 +3067,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "strategy": dnsStrategyValue,
             // 【APP60 任务3.1】独立缓存：各 DNS 服务器的应答分开缓存，避免
             // dns-local / dns-remote 结果互相污染导致 IPv4 策略被旁路
-            "independent_cache": true
+            "independent_cache": true,
+            // 与 Rust config_builder 对齐：启用反向 IP→域名映射提升无 SNI 连接分流命中率，
+            // 缓存容量控制为 1024 兼顾命中率与 50MB Jetsam 红线
+            "reverse_mapping": true,
+            "cache_capacity": 1024
         ]
 
         // 4. 修正 route

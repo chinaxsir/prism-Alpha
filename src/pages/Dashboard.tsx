@@ -41,6 +41,18 @@ import { useTranslation, translateBackendMessage } from "@/i18n";
 import { useAppVisible } from "@/hooks/useAppVisible";
 import { formatBytes, formatSpeed, formatUptime } from "@/utils/format";
 import { delayClass, delayText } from "@/utils/latency";
+import {
+  WAVE_BOTTOM_Y,
+  WAVE_RIGHT_PAD,
+  WAVE_TOP_PAD,
+  WAVE_VIEWBOX_H,
+  WAVE_VIEWBOX_W,
+  buildMonotoneWavePath,
+  buildWaveAreaPath,
+  computeWaveDynamicMax,
+  seedWaveSeries,
+  speedToWaveY,
+} from "@/utils/trafficWave";
 import { toast } from "@/components/ui/Toast";
 import OutboundModeSwitch from "@/components/OutboundModeSwitch";
 import GoLanModal from "@/components/GoLanModal";
@@ -128,14 +140,26 @@ export default function Dashboard() {
   const smoothDown = useSmoothSpeed(downSpeed, status === "running" && appVisible);
   const smoothUp = useSmoothSpeed(upSpeed, status === "running" && appVisible);
   // 【v0.4.19 任务2.1】双轨流量波形图：36 点滑动窗口 + latestSpeedRef
-  // 采样。ref 保证 650ms 定时器永远读到最新网速（不再被 stale closure
-  // 冻结在初值 0，从根本上修复波形空白）。后端每来一帧非零速率也会
-  // 立即入队，无需干等定时器周期。
+  // 采样；挂载时从全局 store 60s 历史缓冲回填，切页回仪表盘立即呈现完整双轨曲线。
   const WAVE_POINTS = 36;
-  const [downSeries, setDownSeries] = useState<number[]>(() => new Array(WAVE_POINTS).fill(0));
-  const [upSeries, setUpSeries] = useState<number[]>(() => new Array(WAVE_POINTS).fill(0));
-  const [peakDown, setPeakDown] = useState(0);
-  const [peakUp, setPeakUp] = useState(0);
+  const initialWave = useMemo(
+    () =>
+      status === "running"
+        ? seedWaveSeries(useCoreStore.getState().traffic, WAVE_POINTS)
+        : {
+            downSeries: new Array<number>(WAVE_POINTS).fill(0),
+            upSeries: new Array<number>(WAVE_POINTS).fill(0),
+            peakDown: 0,
+            peakUp: 0,
+          },
+    // 仅首次挂载回填，后续由增量推送与滚动窗口维护
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const [downSeries, setDownSeries] = useState<number[]>(() => initialWave.downSeries);
+  const [upSeries, setUpSeries] = useState<number[]>(() => initialWave.upSeries);
+  const [peakDown, setPeakDown] = useState(() => initialWave.peakDown);
+  const [peakUp, setPeakUp] = useState(() => initialWave.peakUp);
   const latestSpeedRef = useRef({ down: 0, up: 0, running: false });
 
   useEffect(() => {
@@ -638,7 +662,8 @@ export default function Dashboard() {
     // 【APC5 任务1】全视口自适应：外层 justify-between + min-h-full 消除底部留白；
     // 顶部标题/模式栏/A卡/B卡 shrink-0，波形卡 flex-1 吸收剩余高度，
     // 底部三联卡由 justify-between 推到底部导航栏上沿。
-    <div className="flex-1 flex flex-col justify-between gap-3 md:gap-4 min-h-full pb-2 md:pb-3">
+    // 移动端 gap-2.5 释放 10px 纵向余量，确保 6.1" iPhone/Android 单屏完整呈现双轨波形零裁剪。
+    <div className="flex-1 flex flex-col justify-between gap-2.5 md:gap-4 min-h-full pb-2 md:pb-3">
       {/* 第一层：标题 + 出站模式分段控制器 */}
       <h1 className="text-[22px] font-bold tracking-tight shrink-0 pt-1">{t("dashboard.title")}</h1>
       <div className="shrink-0">
@@ -775,8 +800,9 @@ export default function Dashboard() {
       )}
 
       {/* 第三层：实时速率监控 + 双轨流量波形图大卡片
-          【APC5】flex-1 让它弹性吸收中部所有剩余高度 */}
-      <div className="flex-1 min-h-[148px] md:min-h-[210px]">
+          【APC5】flex-1 flex-col 弹性吸收中部剩余高度；min-h 保底大于「指标头+内边距+画布最小高度」，
+          彻底杜绝 .card-sheen overflow-hidden 在 iPhone/Android 小屏上切掉底部基线与上传波形 */}
+      <div className="flex-1 flex flex-col min-h-[176px] md:min-h-[216px]">
         <TrafficWaveformCard
           down={smoothDown}
           up={smoothUp}
@@ -785,6 +811,7 @@ export default function Dashboard() {
           peakDown={peakDown}
           peakUp={peakUp}
           running={running}
+          appVisible={appVisible}
           t={t}
         />
       </div>
@@ -1008,40 +1035,13 @@ function EngineCard({
   );
 }
 
-/// 【v0.4.19 任务2.1】三次贝塞尔曲线插值：把离散速率点连成平滑连续的
-/// SVG 路径（360×76 像素坐标系）。零流量贴底，非零值至少抬升 3px，
-/// 保证几 KB/s 的轻量流量也能画出肉眼可见的波峰。
-function buildSmoothSvgPath(points: number[], maxVal: number): string {
-  const n = points.length;
-  if (n === 0) return "";
-  const W = 360;
-  const bottomY = 72;
-  const topPad = 8;
-  const stepX = W / Math.max(1, n - 1);
-  const safeMax = Math.max(maxVal, 1);
-  const coords = points.map((v, i) => {
-    const ratio = Math.min(1, v / safeMax);
-    const y = v > 0 ? Math.min(bottomY - 3, bottomY - ratio * (bottomY - topPad)) : bottomY;
-    return { x: i * stepX, y };
-  });
-  let d = `M ${coords[0].x.toFixed(2)} ${coords[0].y.toFixed(2)}`;
-  for (let i = 0; i < coords.length - 1; i++) {
-    const p0 = coords[Math.max(0, i - 1)];
-    const p1 = coords[i];
-    const p2 = coords[i + 1];
-    const p3 = coords[Math.min(coords.length - 1, i + 2)];
-    const cp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
-    const cp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
-    d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
-  }
-  return d;
-}
-
-/// 【v0.4.19 任务2.1】实时速率监控 + 双轨流量波形图：
-/// 自适应 Y 轴（最小保底 4 KB/s）+ 高对比度渐变，任何真实流量都能
-/// 呈现饱满波峰；零流量/未连接时隐藏峰值与发光点。
+/// 实时速率监控 + 双轨流量波形图（iPhone / Android / iPadOS / macOS 全端适配）：
+/// 1. 共享对数压缩 Y 轴（单调保序：下载 > 上传时绿线恒高于蓝线），解决下载远大于上传
+///    （如 55 KB/s vs 1.5 KB/s、20 MB/s vs 50 KB/s）时上传波形贴底不可见的问题；
+/// 2. Fritsch-Carlson 单调三次样条：彻底消除普通 Catmull-Rom 在归零段的下陷越界；
+/// 3. 画布 SVG 采用 absolute inset-0 + non-scaling-stroke，实时脉冲圆点改用 CSS 定位，
+///    既避免 .card-sheen 裁切底边，也杜绝宽屏（iPadOS/macOS）圆点被拉伸成椭圆；
+/// 4. 退后台（!appVisible）自动停止脉冲动画，保持低功耗铁律。
 function TrafficWaveformCard({
   down,
   up,
@@ -1050,6 +1050,7 @@ function TrafficWaveformCard({
   peakDown,
   peakUp,
   running,
+  appVisible,
   t,
 }: {
   down: number;
@@ -1059,34 +1060,34 @@ function TrafficWaveformCard({
   peakDown: number;
   peakUp: number;
   running: boolean;
+  appVisible: boolean;
   t: (k: string) => string;
 }) {
-  const W = 360;
-  const H = 76;
-  const bottomY = 72;
-  // 【v0.4.19 任务2.1】动态自适应量程：不再锁死 100 KB/s，否则几 KB/s
-  // 的轻量流量只有不到 8% 高度贴在底部几乎看不见。最小保底仅 4 KB/s。
-  const maxInWindow = Math.max(...downSeries, ...upSeries, 1);
-  const dynamicMax = Math.max(maxInWindow * 1.25, 4096);
-  const downPath = buildSmoothSvgPath(downSeries, dynamicMax);
-  const upPath = buildSmoothSvgPath(upSeries, dynamicMax);
-  const downArea = downPath ? `${downPath} L ${W} ${bottomY} L 0 ${bottomY} Z` : "";
-  const upArea = upPath ? `${upPath} L ${W} ${bottomY} L 0 ${bottomY} Z` : "";
+  const W = WAVE_VIEWBOX_W;
+  const H = WAVE_VIEWBOX_H;
+  const bottomY = WAVE_BOTTOM_Y;
+  const topPad = WAVE_TOP_PAD;
+
+  const dynamicMax = computeWaveDynamicMax(downSeries, upSeries);
+  const downPath = buildMonotoneWavePath(downSeries, dynamicMax);
+  const upPath = buildMonotoneWavePath(upSeries, dynamicMax);
+  const hasDownSignal = downSeries.some((v) => v > 0);
+  const hasUpSignal = upSeries.some((v) => v > 0);
+  const downArea = hasDownSignal ? buildWaveAreaPath(downPath, downSeries) : "";
+  const upArea = hasUpSignal ? buildWaveAreaPath(upPath, upSeries) : "";
+
   const lastDown = downSeries[downSeries.length - 1] ?? 0;
   const lastUp = upSeries[upSeries.length - 1] ?? 0;
-  const lastDownY = lastDown > 0
-    ? Math.min(bottomY - 3, bottomY - Math.min(1, lastDown / dynamicMax) * (bottomY - 8))
-    : bottomY;
-  const lastUpY = lastUp > 0
-    ? Math.min(bottomY - 3, bottomY - Math.min(1, lastUp / dynamicMax) * (bottomY - 8))
-    : bottomY;
-  const lastX = 356;
-  const showPulse = running && (lastDown > 0 || lastUp > 0);
+  const lastDownY = speedToWaveY(lastDown, dynamicMax);
+  const lastUpY = speedToWaveY(lastUp, dynamicMax);
+  const showDownDot = running && lastDown > 0;
+  const showUpDot = running && lastUp > 0;
+  const gridYs = [0.25, 0.5, 0.75].map((r) => topPad + (bottomY - topPad) * r);
 
   return (
-    <div className="card-sheen h-full flex flex-col justify-between rounded-2xl p-3 md:p-4 border border-border bg-surface-card">
+    <div className="card-sheen flex-1 flex flex-col justify-between rounded-2xl p-2.5 md:p-4 border border-border bg-surface-card">
       {/* 顶部：左右严格对称 2 等分网格，中间细分隔线 */}
-      <div className="grid grid-cols-2 gap-3 pb-2.5 md:pb-3 border-b border-border">
+      <div className="grid grid-cols-2 gap-3 pb-2 md:pb-3 border-b border-border shrink-0">
         {/* 左栏：下载 */}
         <div className="flex min-w-0 flex-col justify-between overflow-hidden">
           {/* 【ACP7 任务1】移动端三层纵向堆叠（名称 / 速率 / 峰值），
@@ -1105,7 +1106,7 @@ function TrafficWaveformCard({
               </span>
             )}
           </div>
-          <div className="mt-1 min-w-0 overflow-hidden truncate text-xl md:mt-1.5 md:text-2xl font-bold font-mono text-emerald-500 tracking-tight tabular-nums">
+          <div className="mt-0.5 min-w-0 overflow-hidden truncate text-xl md:mt-1.5 md:text-2xl font-bold font-mono text-emerald-500 tracking-tight tabular-nums">
             {formatSpeed(down)}
           </div>
           {running && peakDown > 0 && (
@@ -1130,7 +1131,7 @@ function TrafficWaveformCard({
               </span>
             )}
           </div>
-          <div className="mt-1 min-w-0 overflow-hidden truncate text-xl md:mt-1.5 md:text-2xl font-bold font-mono text-blue-500 tracking-tight tabular-nums">
+          <div className="mt-0.5 min-w-0 overflow-hidden truncate text-xl md:mt-1.5 md:text-2xl font-bold font-mono text-blue-500 tracking-tight tabular-nums">
             {formatSpeed(up)}
           </div>
           {running && peakUp > 0 && (
@@ -1141,77 +1142,105 @@ function TrafficWaveformCard({
         </div>
       </div>
 
-      {/* 下部：波形画布（360×76 像素坐标系，preserveAspectRatio=none 拉伸铺满）
-          【APC5】flex-1 吸收卡片剩余高度，min-h 保底防极端窗口过小 */}
-      <div className="relative flex-1 min-h-[76px] md:min-h-[120px] mt-2.5 w-full overflow-hidden rounded-xl bg-surface/40">
+      {/* 下部：双轨波形画布（absolute inset-0 保证 SVG 严格贴合容器四边零裁切） */}
+      <div className="relative flex-1 min-h-[78px] md:min-h-[116px] mt-2 md:mt-2.5 w-full overflow-hidden rounded-xl bg-surface/40">
         <svg
           viewBox={`0 0 ${W} ${H}`}
           preserveAspectRatio="none"
-          className="w-full h-full block overflow-visible"
+          className="absolute inset-0 w-full h-full block"
         >
           <defs>
             <linearGradient id="downGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#10B981" stopOpacity="0.38" />
-              <stop offset="100%" stopColor="#10B981" stopOpacity="0.04" />
+              <stop offset="0%" stopColor="#10B981" stopOpacity="0.34" />
+              <stop offset="100%" stopColor="#10B981" stopOpacity="0.03" />
             </linearGradient>
             <linearGradient id="upGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#3B82F6" stopOpacity="0.30" />
-              <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.02" />
+              <stop offset="0%" stopColor="#3B82F6" stopOpacity="0.34" />
+              <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.04" />
             </linearGradient>
           </defs>
-          {/* 3 条水平参考虚线 */}
-          {[0.25, 0.5, 0.75].map((r) => (
+          {/* 3 条水平参考虚线 + 底部零基线 */}
+          {gridYs.map((gy) => (
             <line
-              key={r}
+              key={gy}
               x1="0"
-              y1={bottomY * r}
+              y1={gy}
               x2={W}
-              y2={bottomY * r}
+              y2={gy}
               stroke="currentColor"
               strokeOpacity="0.08"
               strokeWidth="1"
               strokeDasharray="4 4"
+              vectorEffect="non-scaling-stroke"
               className="text-gray-400"
             />
           ))}
-          {/* 下载波形层 */}
+          <line
+            x1="0"
+            y1={bottomY}
+            x2={W}
+            y2={bottomY}
+            stroke="currentColor"
+            strokeOpacity="0.10"
+            strokeWidth="1"
+            vectorEffect="non-scaling-stroke"
+            className="text-gray-400"
+          />
+          {/* 下载波形层（绿色） */}
           {downArea && <path d={downArea} fill="url(#downGrad)" />}
           {downPath && (
             <path
               d={downPath}
               fill="none"
               stroke="#10B981"
-              strokeWidth="2.2"
+              strokeWidth="2.1"
               strokeLinecap="round"
               strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              strokeOpacity={hasDownSignal ? 1 : 0.35}
             />
           )}
-          {/* 上传波形层 */}
+          {/* 上传波形层（蓝色，叠于下载层之上保证清晰辨识） */}
           {upArea && <path d={upArea} fill="url(#upGrad)" />}
           {upPath && (
             <path
               d={upPath}
               fill="none"
               stroke="#3B82F6"
-              strokeWidth="2"
+              strokeWidth="2.1"
               strokeLinecap="round"
               strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              strokeOpacity={hasUpSignal ? 1 : 0.35}
             />
           )}
-          {/* 最新数据点发光圆点（仅运行且有真实流量时显示） */}
-          {showPulse && (
-            <>
-              <circle cx={lastX} cy={lastDownY} r="3.5" fill="#10B981">
-                <animate attributeName="r" values="3.5;5.5;3.5" dur="1.4s" repeatCount="indefinite" />
-                <animate attributeName="opacity" values="1;0.55;1" dur="1.4s" repeatCount="indefinite" />
-              </circle>
-              <circle cx={lastX} cy={lastUpY} r="3.5" fill="#3B82F6">
-                <animate attributeName="r" values="3.5;5.5;3.5" dur="1.4s" repeatCount="indefinite" />
-                <animate attributeName="opacity" values="1;0.55;1" dur="1.4s" repeatCount="indefinite" />
-              </circle>
-            </>
-          )}
         </svg>
+
+        {/* 最新采样点指示圆点（CSS 正圆百分比锚定末点坐标：iPhone/Android/iPadOS/macOS 全比例精准对齐且不畸变，后台零动画） */}
+        {showDownDot && (
+          <span
+            className={clsx(
+              "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-emerald-500/30",
+              appVisible && "animate-pulse",
+            )}
+            style={{
+              left: `${((W - WAVE_RIGHT_PAD) / W) * 100}%`,
+              top: `${(lastDownY / H) * 100}%`,
+            }}
+          />
+        )}
+        {showUpDot && (
+          <span
+            className={clsx(
+              "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-blue-500 ring-2 ring-blue-500/30",
+              appVisible && "animate-pulse",
+            )}
+            style={{
+              left: `${((W - WAVE_RIGHT_PAD) / W) * 100}%`,
+              top: `${(lastUpY / H) * 100}%`,
+            }}
+          />
+        )}
       </div>
     </div>
   );

@@ -366,7 +366,6 @@ pub(crate) const CN_DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
     "cainiao.com",
     "fliggy.com",
     "nga.cn",
-    "v2ex.com",
     "music.163.com",
     "ydstatic.com",
     "ccb.com",
@@ -502,6 +501,35 @@ pub(crate) const CN_DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
     "maoer.com",
     "lrts.me",
     "changba.com",
+    // 高频大陆 App / CDN / 国产 AI 与生活服务补全（与 Swift cnDirectDomainSuffixes 100% 同步）
+    "qcloudcdn.com",
+    "myapp.com",
+    "sogou.com",
+    "bytedns.com",
+    "bytetos.com",
+    "bytegoofy.com",
+    "zijieapi.com",
+    "toutiaocdn.com",
+    "toutiaoimg.com",
+    "iesdouyin.com",
+    "douyinliving.com",
+    "taobaocdn.com",
+    "alicloud.com",
+    "360buy.com",
+    "jcloudimg.com",
+    "xhscdn.net",
+    "kuaishouzt.com",
+    "kwimgs.com",
+    "ksapisrv.com",
+    "biligame.com",
+    "biliimg.com",
+    "deepseek.com",
+    "doubao.com",
+    "baichuan-ai.com",
+    "kuaidi100.com",
+    "yundaex.com",
+    "chaoxing.com",
+    "miyoushe.com",
     "local",
     "lan",
 ];
@@ -655,6 +683,56 @@ pub(crate) const PROXY_DOMAIN_SUFFIXES: &[&str] = &[
     "twitch.tv",
     "reddit.com",
     "wikipedia.org",
+    // 补全高频海外/受阻站点、AI 与社交/开发依赖域（与 Swift proxyDomainSuffixes 100% 同步）
+    "v2ex.com",
+    "youtu.be",
+    "g.co",
+    "gmail.com",
+    "gvt1.com",
+    "gvt2.com",
+    "android.com",
+    "chromium.org",
+    "ai.google.dev",
+    "deepmind.com",
+    "perplexity.ai",
+    "x.ai",
+    "grok.com",
+    "poe.com",
+    "huggingface.co",
+    "cursor.sh",
+    "cursor.com",
+    "fbcdn.net",
+    "cdninstagram.com",
+    "whatsapp.com",
+    "wa.me",
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "telegram.me",
+    "tdesktop.com",
+    "telegra.ph",
+    "telesco.pe",
+    "line.me",
+    "line-scdn.net",
+    "redd.it",
+    "redditstatic.com",
+    "redditmedia.com",
+    "medium.com",
+    "quora.com",
+    "pixiv.net",
+    "pximg.net",
+    "scdn.co",
+    "spotifycdn.com",
+    "ttvnw.net",
+    "jtvnw.net",
+    "wikimedia.org",
+    "duckduckgo.com",
+    "gitlab.com",
+    "stackoverflow.com",
+    "npmjs.org",
+    "pypi.org",
+    "crates.io",
 ];
 
 /// 【APP72 任务3.2】海外站点关键词（后缀未覆盖时的兜底），仅用于 DNS 走远端。
@@ -1268,7 +1346,11 @@ pub fn build(
         });
     }
 
-    // 自定义规则：优先级最高，插在所有订阅规则之前；策略名走全局改名
+    // 自定义规则：优先级最高，插在所有订阅规则之前；策略名走全局改名。
+    // 同时提取纯域名类自定义规则生成对应 DNS 规则（direct→dns-direct、
+    // block→DNS reject、代理→dns-remote），消除“路由走直连却被远端 DoH 解析”或
+    // “路由走代理却被本地 DNS 污染”的分裂问题。
+    let mut custom_dns_rules: Vec<Value> = Vec::new();
     let custom_apply = |name: &str| -> String {
         let mapped = map_ref(name);
         global_rename.get(&mapped).cloned().unwrap_or(mapped)
@@ -1279,6 +1361,9 @@ pub fn build(
             final_tag = parsed.final_target;
         }
         if let Some(rule) = parsed.rule {
+            if let Some(dns_rule) = custom_route_rule_to_dns_rule(&rule) {
+                custom_dns_rules.push(dns_rule);
+            }
             route_rules.push(rule);
         }
     }
@@ -1322,7 +1407,11 @@ pub fn build(
             m
         };
         for mut outbound in lan_outbounds {
-            if let Some(raw_srv) = outbound["server"].as_str().map(str::trim).map(str::to_string) {
+            if let Some(raw_srv) = outbound["server"]
+                .as_str()
+                .map(str::trim)
+                .map(str::to_string)
+            {
                 let resolved_srv = if raw_srv.parse::<std::net::IpAddr>().is_err() {
                     if let Some(ip) = lan_ip_map.get(&raw_srv.to_ascii_lowercase()) {
                         outbound["server"] = json!(ip);
@@ -2065,6 +2154,11 @@ pub fn build(
     // 4. clash_mode: global → dns-remote（全局模式走海外 DNS）
     dns_rules.push(json!({ "outbound": "any", "server": "dns-direct" }));
     dns_rules.push(json!({ "clash_mode": "direct", "server": "dns-direct" }));
+    // 用户自定义域名规则的 DNS 对齐：位于 clash_mode: direct 之后、内置大陆后缀之前，
+    // 确保直连模式全走国内 DNS，规则模式下用户自定义规则的 DNS 与路由判定完全一致。
+    if !custom_dns_rules.is_empty() {
+        dns_rules.extend(compact_adjacent_dns_rules(custom_dns_rules));
+    }
     dns_rules.push(json!({
         "domain_suffix": CN_DIRECT_DOMAIN_SUFFIXES,
         "server": "dns-direct"
@@ -2200,6 +2294,7 @@ pub fn build(
     if let Some(server) = lan_dns_server {
         dns_servers.push(server);
     }
+    let dns_cache_capacity: u32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
     let dns = json!({
         "servers": dns_servers,
         "rules": dns_rules,
@@ -2209,6 +2304,11 @@ pub fn build(
         // 【APP60 任务3.1】独立缓存：各 DNS 服务器的应答分开缓存，避免
         // dns-local / dns-remote 结果互相污染导致 IPv4 策略被旁路
         "independent_cache": true,
+        // 反向 IP→域名映射：无 SNI 的 UDP/游戏/原生协议连接按 DNS 应答自动恢复域名，
+        // 显著提高域名分流规则命中率与分析页域名归属准确度
+        "reverse_mapping": true,
+        // 提高 DNS 缓存容量减少重复 DoH/UDP53 往返（iOS 控制在 1024 兼顾 Jetsam 预算）
+        "cache_capacity": dns_cache_capacity,
         "strategy": if settings.ipv6 { "prefer_ipv4" } else { "ipv4_only" }
     });
 
@@ -2422,6 +2522,33 @@ pub fn build(
             "outbound": main_tag,
         }));
     }
+    // —— 9.5 路由出站闭环兜底：防止用户自定义规则或残缺订阅引用已被剔除/不存在的
+    // 策略组或节点标签，导致 sing-box 启动期报 `outbound not found` 失败 ——
+    {
+        let valid_outbounds: HashSet<String> = outbounds
+            .iter()
+            .filter_map(|o| o["tag"].as_str().map(String::from))
+            .collect();
+        let fallback_outbound = if valid_outbounds.contains(&main_proxy_target) {
+            main_proxy_target.clone()
+        } else {
+            "direct".to_string()
+        };
+        let mut repaired = 0usize;
+        for rule in final_rules.iter_mut() {
+            if let Some(target) = rule.get("outbound").and_then(Value::as_str)
+                && !valid_outbounds.contains(target)
+            {
+                rule["outbound"] = json!(fallback_outbound.clone());
+                repaired += 1;
+            }
+        }
+        if repaired > 0 {
+            warnings.push(format!(
+                "已修复 {repaired} 条指向无效出站标签的路由规则（回落至 {fallback_outbound}）"
+            ));
+        }
+    }
     // —— 10. route.final 兜底（见上方 final_tag） ——
     let final_route_rules: Vec<serde_json::Value> = final_rules;
 
@@ -2580,23 +2707,101 @@ pub fn build(
 
 // ---------------- 构建小助手 ----------------
 
-/// 合并严格相邻的同类型单一匹配器规则（仅当规则只含 `{matcher_key: [...], "outbound": "..."}`
-/// 两个字段且 `matcher_key` 与 `outbound` 均相同时才合并），100% 保持原规则先后顺序与语义。
-fn compact_adjacent_route_rules(rules: Vec<Value>) -> Vec<Value> {
-    const MERGEABLE_KEYS: [&str; 4] = ["domain", "domain_suffix", "domain_keyword", "ip_cidr"];
+/// 判断域名 `host` 是否已被 `suffix_set` 中的某条后缀覆盖。
+/// - `include_self = true` 用于裁剪 `domain`（精确域名自身等于某后缀时也被该后缀覆盖）；
+/// - `include_self = false` 用于裁剪 `domain_suffix` 内部（只检查严格祖先后缀）。
+fn domain_covered_by_suffixes(
+    host: &str,
+    suffix_set: &HashSet<String>,
+    include_self: bool,
+) -> bool {
+    let clean = host.trim_start_matches('.').trim_end_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    if include_self && suffix_set.contains(clean) {
+        return true;
+    }
+    let mut rest = clean;
+    while let Some(dot) = rest.find('.') {
+        rest = &rest[dot + 1..];
+        if rest.is_empty() {
+            break;
+        }
+        if suffix_set.contains(rest) {
+            return true;
+        }
+    }
+    false
+}
 
-    fn extract_mergeable(rule: &Value) -> Option<(&'static str, &str)> {
+/// 将用户自定义纯域名路由规则映射为对齐的 DNS 规则：
+/// - `direct` → `dns-direct`（确保自定义直连域名走国内/本地 DNS，不绕远端 DoH）
+/// - `block` → `action: reject`（仅精确/后缀域名，0ms DNS 级拦截降功耗，且保护官网不被误拦）
+/// - 其他代理出站 → `dns-remote`（确保自定义代理域名防污染解析）
+fn custom_route_rule_to_dns_rule(rule: &Value) -> Option<Value> {
+    let obj = rule.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let outbound = obj.get("outbound")?.as_str()?;
+    let stealth = crate::obf!("prism.sarl");
+    for key in ["domain", "domain_suffix", "domain_keyword"] {
+        let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        let items: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        return match outbound {
+            "direct" => Some(json!({ key: items, "server": "dns-direct" })),
+            "block" => {
+                if key == "domain_keyword" {
+                    return None;
+                }
+                let safe: Vec<String> = items
+                    .into_iter()
+                    .filter(|d| {
+                        !d.eq_ignore_ascii_case(&stealth) && !d.ends_with(&format!(".{stealth}"))
+                    })
+                    .collect();
+                if safe.is_empty() {
+                    None
+                } else {
+                    Some(json!({ key: safe, "action": "reject" }))
+                }
+            }
+            _ => Some(json!({ key: items, "server": "dns-remote" })),
+        };
+    }
+    None
+}
+
+/// 合并相邻同目标、同匹配器类型的 DNS 规则，减少 DNS 路由线性扫描次数。
+fn compact_adjacent_dns_rules(rules: Vec<Value>) -> Vec<Value> {
+    fn extract(rule: &Value) -> Option<(&'static str, String, String)> {
         let obj = rule.as_object()?;
         if obj.len() != 2 {
             return None;
         }
-        let outbound = obj.get("outbound")?.as_str()?;
-        for key in MERGEABLE_KEYS {
+        let target_key = if let Some(s) = obj.get("server").and_then(Value::as_str) {
+            ("server", s.to_string())
+        } else if let Some(a) = obj.get("action").and_then(Value::as_str) {
+            ("action", a.to_string())
+        } else {
+            return None;
+        };
+        for key in ["domain", "domain_suffix", "domain_keyword"] {
             if let Some(arr) = obj.get(key).and_then(Value::as_array)
                 && !arr.is_empty()
                 && arr.iter().all(|v| v.is_string())
             {
-                return Some((key, outbound));
+                return Some((key, target_key.0.to_string(), target_key.1));
             }
         }
         None
@@ -2604,41 +2809,313 @@ fn compact_adjacent_route_rules(rules: Vec<Value>) -> Vec<Value> {
 
     let mut out: Vec<Value> = Vec::with_capacity(rules.len());
     for rule in rules {
-        let merged = if let (Some(prev), Some((k_cur, ob_cur))) =
-            (out.last_mut(), extract_mergeable(&rule))
-        {
-            if let Some((k_prev, ob_prev)) = extract_mergeable(prev)
-                && k_prev == k_cur
-                && ob_prev == ob_cur
-            {
-                let mut seen: HashSet<String> = prev[k_prev]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                if let (Some(dst), Some(src)) = (
-                    prev.get_mut(k_prev).and_then(Value::as_array_mut),
-                    rule.get(k_cur).and_then(Value::as_array),
-                ) {
-                    for item in src {
-                        if let Some(s) = item.as_str()
-                            && seen.insert(s.to_string())
-                        {
-                            dst.push(Value::String(s.to_string()));
+        let merged =
+            if let (Some(prev), Some((k_cur, tk_cur, tv_cur))) = (out.last_mut(), extract(&rule)) {
+                if let Some((k_prev, tk_prev, tv_prev)) = extract(prev)
+                    && k_prev == k_cur
+                    && tk_prev == tk_cur
+                    && tv_prev == tv_cur
+                {
+                    let mut seen: HashSet<String> = prev[k_prev]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    if let (Some(dst), Some(src)) = (
+                        prev.get_mut(k_prev).and_then(Value::as_array_mut),
+                        rule.get(k_cur).and_then(Value::as_array),
+                    ) {
+                        for item in src {
+                            if let Some(s) = item.as_str()
+                                && seen.insert(s.to_string())
+                            {
+                                dst.push(Value::String(s.to_string()));
+                            }
                         }
                     }
+                    true
+                } else {
+                    false
                 }
-                true
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
         if !merged {
             out.push(rule);
         }
+    }
+    out
+}
+
+/// 合并连续同出站的单一匹配器规则块并裁剪冗余子节点/子后缀，100% 保持跨出站与
+/// 复合规则（如含 `network` 限制）的优先级屏障不变。
+///
+/// 性能与准确率收益：
+/// 1. 同一出站连续块内按「零 DNS 域名匹配 → 端口匹配 → IP/GeoIP 匹配」重排并合并，
+///    sing-box 将每类规则编译为单棵 O(L) 前缀/后缀树或 O(log N) IPSet Radix Trie，
+///    将千条订阅规则压缩为个位数高效规则对象；
+/// 2. 域名类规则提前于同出站的 `ip_cidr` / `geoip`，命中域名即直接转发，避免无谓的
+///    同步 DNS 解析延迟；
+/// 3. 同出站块内自动裁剪已被父后缀覆盖的子后缀与精确域名（如 `www.a.com` 已被 `a.com` 覆盖），
+///    降低内存占用与 Trie 节点规模。
+fn compact_adjacent_route_rules(rules: Vec<Value>) -> Vec<Value> {
+    #[derive(Default)]
+    struct SameOutboundBucket {
+        outbound: String,
+        domains: Vec<String>,
+        domain_seen: HashSet<String>,
+        suffixes: Vec<String>,
+        suffix_seen: HashSet<String>,
+        geosites: Vec<String>,
+        geosite_seen: HashSet<String>,
+        keywords: Vec<String>,
+        keyword_seen: HashSet<String>,
+        regexes: Vec<String>,
+        regex_seen: HashSet<String>,
+        ports: Vec<u64>,
+        port_seen: HashSet<u64>,
+        port_ranges: Vec<String>,
+        port_range_seen: HashSet<String>,
+        ip_cidrs: Vec<String>,
+        ip_cidr_seen: HashSet<String>,
+        geoips: Vec<String>,
+        geoip_seen: HashSet<String>,
+    }
+
+    impl SameOutboundBucket {
+        fn new(outbound: String) -> Self {
+            Self {
+                outbound,
+                ..Default::default()
+            }
+        }
+
+        fn push_strs(dst: &mut Vec<String>, seen: &mut HashSet<String>, src: &[String]) {
+            for s in src {
+                if !s.is_empty() && seen.insert(s.clone()) {
+                    dst.push(s.clone());
+                }
+            }
+        }
+
+        fn flush(mut self, out: &mut Vec<Value>) {
+            // 1. 裁剪被同块父后缀覆盖的冗余子后缀（如 a.google.com 已被 google.com 覆盖）
+            if self.suffixes.len() > 1 {
+                let all_suffixes = self.suffix_seen.clone();
+                self.suffixes
+                    .retain(|s| !domain_covered_by_suffixes(s, &all_suffixes, false));
+                self.suffix_seen = self.suffixes.iter().cloned().collect();
+            }
+            // 2. 裁剪已被同块 domain_suffix 覆盖的精确 domain
+            if !self.domains.is_empty() && !self.suffix_seen.is_empty() {
+                let suffix_set = &self.suffix_seen;
+                self.domains
+                    .retain(|d| !domain_covered_by_suffixes(d, suffix_set, true));
+            }
+            // 3. 裁剪已被同块更短关键词覆盖的冗余长关键词（限定规模保 O(N) 线性构建耗时）
+            if self.keywords.len() > 1 && self.keywords.len() <= 256 {
+                let snapshot = self.keywords.clone();
+                self.keywords.retain(|kw| {
+                    !snapshot
+                        .iter()
+                        .any(|other| other.len() < kw.len() && kw.contains(other.as_str()))
+                });
+            }
+
+            let ob = &self.outbound;
+            if !self.domains.is_empty() {
+                out.push(json!({ "domain": self.domains, "outbound": ob }));
+            }
+            if !self.suffixes.is_empty() {
+                out.push(json!({ "domain_suffix": self.suffixes, "outbound": ob }));
+            }
+            if !self.geosites.is_empty() {
+                if self.geosites.len() == 1 {
+                    out.push(json!({ "geosite": self.geosites[0], "outbound": ob }));
+                } else {
+                    out.push(json!({ "geosite": self.geosites, "outbound": ob }));
+                }
+            }
+            if !self.keywords.is_empty() {
+                out.push(json!({ "domain_keyword": self.keywords, "outbound": ob }));
+            }
+            if !self.regexes.is_empty() {
+                out.push(json!({ "domain_regex": self.regexes, "outbound": ob }));
+            }
+            if !self.ports.is_empty() {
+                out.push(json!({ "port": self.ports, "outbound": ob }));
+            }
+            if !self.port_ranges.is_empty() {
+                out.push(json!({ "port_range": self.port_ranges, "outbound": ob }));
+            }
+            if !self.ip_cidrs.is_empty() {
+                out.push(json!({ "ip_cidr": self.ip_cidrs, "outbound": ob }));
+            }
+            if !self.geoips.is_empty() {
+                if self.geoips.len() == 1 {
+                    out.push(json!({ "geoip": self.geoips[0], "outbound": ob }));
+                } else {
+                    out.push(json!({ "geoip": self.geoips, "outbound": ob }));
+                }
+            }
+        }
+    }
+
+    enum MergeableRule {
+        Strings {
+            key: &'static str,
+            outbound: String,
+            items: Vec<String>,
+        },
+        Ports {
+            outbound: String,
+            items: Vec<u64>,
+        },
+    }
+
+    fn extract_mergeable(rule: &Value) -> Option<MergeableRule> {
+        let obj = rule.as_object()?;
+        if obj.len() != 2 {
+            return None;
+        }
+        let outbound = obj.get("outbound")?.as_str()?.to_string();
+        for key in [
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "port_range",
+            "ip_cidr",
+        ] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array)
+                && !arr.is_empty()
+                && arr.iter().all(|v| v.is_string())
+            {
+                let items = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                return Some(MergeableRule::Strings {
+                    key,
+                    outbound,
+                    items,
+                });
+            }
+        }
+        for key in ["geosite", "geoip"] {
+            if let Some(val) = obj.get(key) {
+                if let Some(s) = val.as_str()
+                    && !s.is_empty()
+                {
+                    return Some(MergeableRule::Strings {
+                        key,
+                        outbound,
+                        items: vec![s.to_string()],
+                    });
+                }
+                if let Some(arr) = val.as_array()
+                    && !arr.is_empty()
+                    && arr.iter().all(|v| v.is_string())
+                {
+                    let items = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    return Some(MergeableRule::Strings {
+                        key,
+                        outbound,
+                        items,
+                    });
+                }
+            }
+        }
+        if let Some(arr) = obj.get("port").and_then(Value::as_array)
+            && !arr.is_empty()
+            && arr.iter().all(|v| v.as_u64().is_some())
+        {
+            let items = arr.iter().filter_map(Value::as_u64).collect();
+            return Some(MergeableRule::Ports { outbound, items });
+        }
+        None
+    }
+
+    let mut out: Vec<Value> = Vec::with_capacity(rules.len());
+    let mut active: Option<SameOutboundBucket> = None;
+
+    for rule in rules {
+        let Some(parsed) = extract_mergeable(&rule) else {
+            if let Some(bucket) = active.take() {
+                bucket.flush(&mut out);
+            }
+            out.push(rule);
+            continue;
+        };
+        let cur_ob = match &parsed {
+            MergeableRule::Strings { outbound, .. } => outbound.as_str(),
+            MergeableRule::Ports { outbound, .. } => outbound.as_str(),
+        };
+        if active.as_ref().is_some_and(|b| b.outbound != cur_ob)
+            && let Some(bucket) = active.take()
+        {
+            bucket.flush(&mut out);
+        }
+        let bucket = active.get_or_insert_with(|| SameOutboundBucket::new(cur_ob.to_string()));
+        match parsed {
+            MergeableRule::Strings { key, items, .. } => match key {
+                "domain" => SameOutboundBucket::push_strs(
+                    &mut bucket.domains,
+                    &mut bucket.domain_seen,
+                    &items,
+                ),
+                "domain_suffix" => SameOutboundBucket::push_strs(
+                    &mut bucket.suffixes,
+                    &mut bucket.suffix_seen,
+                    &items,
+                ),
+                "geosite" => SameOutboundBucket::push_strs(
+                    &mut bucket.geosites,
+                    &mut bucket.geosite_seen,
+                    &items,
+                ),
+                "domain_keyword" => SameOutboundBucket::push_strs(
+                    &mut bucket.keywords,
+                    &mut bucket.keyword_seen,
+                    &items,
+                ),
+                "domain_regex" => SameOutboundBucket::push_strs(
+                    &mut bucket.regexes,
+                    &mut bucket.regex_seen,
+                    &items,
+                ),
+                "port_range" => SameOutboundBucket::push_strs(
+                    &mut bucket.port_ranges,
+                    &mut bucket.port_range_seen,
+                    &items,
+                ),
+                "ip_cidr" => SameOutboundBucket::push_strs(
+                    &mut bucket.ip_cidrs,
+                    &mut bucket.ip_cidr_seen,
+                    &items,
+                ),
+                "geoip" => SameOutboundBucket::push_strs(
+                    &mut bucket.geoips,
+                    &mut bucket.geoip_seen,
+                    &items,
+                ),
+                _ => {}
+            },
+            MergeableRule::Ports { items, .. } => {
+                for p in items {
+                    if p > 0 && p <= 65535 && bucket.port_seen.insert(p) {
+                        bucket.ports.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(bucket) = active.take() {
+        bucket.flush(&mut out);
     }
     out
 }
@@ -2810,6 +3287,68 @@ struct ParsedLine {
     final_target: Option<String>,
 }
 
+/// 规范化域名匹配载荷：去空白/尾部点并转小写；`strip_leading_dot` 为 true 时
+/// 同步剥离 Clash/Surge 通配前缀（`+.` / `.`），保证 sing-box `domain_suffix` 同时命中根域与子域。
+fn normalize_domain_token(raw: &str, strip_leading_dot: bool) -> Option<String> {
+    let mut s = raw.trim();
+    if strip_leading_dot {
+        while let Some(rest) = s.strip_prefix("+.").or_else(|| s.strip_prefix('.')) {
+            s = rest;
+        }
+    }
+    let s = s.trim_end_matches('.').trim().to_ascii_lowercase();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// 规范化并严格校验 IP/CIDR 字符串（清理零宽字符，裸 IP 自动补 `/32` 或 `/128`），
+/// 杜绝非法 CIDR 导致 sing-box `netip.ParsePrefix` 启动失败。
+fn normalize_valid_cidr(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/'))
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = cleaned.split_once('/') {
+        let prefix: u8 = prefix_part.parse().ok()?;
+        if let Ok(v4) = ip_part.parse::<std::net::Ipv4Addr>() {
+            return (prefix <= 32).then(|| format!("{v4}/{prefix}"));
+        }
+        if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+            return (prefix <= 128).then(|| format!("{v6}/{prefix}"));
+        }
+        None
+    } else if let Ok(v4) = cleaned.parse::<std::net::Ipv4Addr>() {
+        Some(format!("{v4}/32"))
+    } else if let Ok(v6) = cleaned.parse::<std::net::Ipv6Addr>() {
+        Some(format!("{v6}/128"))
+    } else {
+        None
+    }
+}
+
+enum ParsedPortSpec {
+    Single(u16),
+    Range(u16, u16),
+}
+
+/// 解析单端口（`443`）或端口区间（`8000-8080` / `8000:8080`），拒绝 0 端口与非法区间。
+fn parse_port_spec(raw: &str) -> Option<ParsedPortSpec> {
+    let s = raw.trim();
+    if let Ok(p) = s.parse::<u16>() {
+        return (p > 0).then_some(ParsedPortSpec::Single(p));
+    }
+    let (a, b) = s.split_once('-').or_else(|| s.split_once(':'))?;
+    let start: u16 = a.trim().parse().ok()?;
+    let end: u16 = b.trim().parse().ok()?;
+    if start > 0 && end >= start {
+        Some(ParsedPortSpec::Range(start, end))
+    } else {
+        None
+    }
+}
+
 /// 解析一条 Clash 规则行；apply 负责策略名映射（内置 tag 转换 + 多订阅冲突改名）
 fn parse_rule_line(
     line: &str,
@@ -2820,7 +3359,15 @@ fn parse_rule_line(
         rule: None,
         final_target: None,
     };
-    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    let trimmed_line = line.trim();
+    if trimmed_line.is_empty()
+        || trimmed_line.starts_with('#')
+        || trimmed_line.starts_with("//")
+        || trimmed_line.starts_with(';')
+    {
+        return NONE;
+    }
+    let parts: Vec<&str> = trimmed_line.split(',').map(str::trim).collect();
     if parts.is_empty() || parts[0].is_empty() {
         return NONE;
     }
@@ -2843,22 +3390,89 @@ fn parse_rule_line(
     let outbound = apply(policy);
 
     let rule = match kind.as_str() {
-        "DOMAIN" => Some(json!({ "domain": [payload], "outbound": outbound })),
-        "DOMAIN-SUFFIX" => Some(json!({ "domain_suffix": [payload], "outbound": outbound })),
-        "DOMAIN-KEYWORD" => Some(json!({ "domain_keyword": [payload], "outbound": outbound })),
-        "IP-CIDR" | "IP-CIDR6" => Some(json!({ "ip_cidr": [payload], "outbound": outbound })),
-        "GEOIP" => Some(json!({ "geoip": payload, "outbound": outbound })),
-        "GEOSITE" => Some(json!({ "geosite": payload, "outbound": outbound })),
-        "PROCESS-NAME" => Some(json!({ "process_name": [payload], "outbound": outbound })),
-        "PROCESS-PATH" => Some(json!({ "process_path": [payload], "outbound": outbound })),
-        "SRC-IP-CIDR" => Some(json!({ "source_ip_cidr": [payload], "outbound": outbound })),
-        "SRC-PORT" => Some(
-            json!({ "source_port": [payload.parse::<u32>().unwrap_or(0)], "outbound": outbound }),
-        ),
-        "DST-PORT" => {
-            Some(json!({ "port": [payload.parse::<u32>().unwrap_or(0)], "outbound": outbound }))
+        "DOMAIN" => normalize_domain_token(payload, false)
+            .map(|d| json!({ "domain": [d], "outbound": outbound })),
+        "DOMAIN-SUFFIX" => normalize_domain_token(payload, true)
+            .map(|d| json!({ "domain_suffix": [d], "outbound": outbound })),
+        "DOMAIN-KEYWORD" => {
+            let kw = payload.trim().to_ascii_lowercase();
+            (!kw.is_empty()).then(|| json!({ "domain_keyword": [kw], "outbound": outbound }))
         }
-        "NETWORK" => Some(json!({ "network": payload, "outbound": outbound })),
+        "DOMAIN-REGEX" => {
+            let pat = payload.trim();
+            if pat.is_empty() || regex::Regex::new(pat).is_err() {
+                warnings.push(format!("无效 DOMAIN-REGEX 正则，已跳过：{}", line));
+                None
+            } else {
+                Some(json!({ "domain_regex": [pat], "outbound": outbound }))
+            }
+        }
+        "IP-CIDR" | "IP-CIDR6" => match normalize_valid_cidr(payload) {
+            Some(cidr) => Some(json!({ "ip_cidr": [cidr], "outbound": outbound })),
+            None => {
+                warnings.push(format!("无效 CIDR 规则，已跳过：{}", line));
+                None
+            }
+        },
+        "GEOIP" => {
+            let code = payload.trim().to_ascii_lowercase();
+            match code.as_str() {
+                "" => None,
+                // Clash 的 GEOIP,LAN / GEOIP,PRIVATE 在 sing-box 转为零 DB 开销的 ip_is_private，
+                // 全平台（含剥离 geoip.db 的 iOS 扩展）100% 精准命中
+                "lan" | "private" => Some(json!({ "ip_is_private": true, "outbound": outbound })),
+                _ => Some(json!({ "geoip": code, "outbound": outbound })),
+            }
+        }
+        "GEOSITE" => {
+            let tag = payload.trim().to_ascii_lowercase();
+            (!tag.is_empty()).then(|| json!({ "geosite": tag, "outbound": outbound }))
+        }
+        "PROCESS-NAME" => {
+            let name = payload.trim();
+            (!name.is_empty()).then(|| json!({ "process_name": [name], "outbound": outbound }))
+        }
+        "PROCESS-PATH" => {
+            let p = payload.trim();
+            (!p.is_empty()).then(|| json!({ "process_path": [p], "outbound": outbound }))
+        }
+        "SRC-IP-CIDR" => match normalize_valid_cidr(payload) {
+            Some(cidr) => Some(json!({ "source_ip_cidr": [cidr], "outbound": outbound })),
+            None => {
+                warnings.push(format!("无效源 CIDR 规则，已跳过：{}", line));
+                None
+            }
+        },
+        "SRC-PORT" => match parse_port_spec(payload) {
+            Some(ParsedPortSpec::Single(p)) => {
+                Some(json!({ "source_port": [p], "outbound": outbound }))
+            }
+            Some(ParsedPortSpec::Range(a, b)) => {
+                Some(json!({ "source_port_range": [format!("{a}:{b}")], "outbound": outbound }))
+            }
+            None => {
+                warnings.push(format!("无效源端口规则，已跳过：{}", line));
+                None
+            }
+        },
+        "DST-PORT" => match parse_port_spec(payload) {
+            Some(ParsedPortSpec::Single(p)) => Some(json!({ "port": [p], "outbound": outbound })),
+            Some(ParsedPortSpec::Range(a, b)) => {
+                Some(json!({ "port_range": [format!("{a}:{b}")], "outbound": outbound }))
+            }
+            None => {
+                warnings.push(format!("无效目标端口规则，已跳过：{}", line));
+                None
+            }
+        },
+        "NETWORK" => match payload.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Some(json!({ "network": "tcp", "outbound": outbound })),
+            "udp" => Some(json!({ "network": "udp", "outbound": outbound })),
+            _ => {
+                warnings.push(format!("未知传输层协议，已跳过：{}", line));
+                None
+            }
+        },
         // RULE-SET 依赖 rule-providers 元信息，无法从纯 Clash 配置无损转换
         "RULE-SET" => {
             warnings.push(format!(
@@ -7120,11 +7734,26 @@ rules:
         ];
         let out = compact_adjacent_route_rules(input);
         assert_eq!(out.len(), 5);
-        assert_eq!(out[0], json!({ "domain_suffix": ["a.com", "b.com"], "outbound": "Proxy" }));
-        assert_eq!(out[1], json!({ "domain_suffix": ["cn.com"], "outbound": "direct" }));
-        assert_eq!(out[2], json!({ "domain_suffix": ["c.com"], "outbound": "Proxy" }));
-        assert_eq!(out[3], json!({ "domain_suffix": ["d.com"], "network": "tcp", "outbound": "Proxy" }));
-        assert_eq!(out[4], json!({ "ip_cidr": ["1.1.1.1/32", "2.2.2.2/32"], "outbound": "direct" }));
+        assert_eq!(
+            out[0],
+            json!({ "domain_suffix": ["a.com", "b.com"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[1],
+            json!({ "domain_suffix": ["cn.com"], "outbound": "direct" })
+        );
+        assert_eq!(
+            out[2],
+            json!({ "domain_suffix": ["c.com"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[3],
+            json!({ "domain_suffix": ["d.com"], "network": "tcp", "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[4],
+            json!({ "ip_cidr": ["1.1.1.1/32", "2.2.2.2/32"], "outbound": "direct" })
+        );
     }
 
     #[test]
@@ -7203,6 +7832,247 @@ rules:
             }),
             "未解析的 Go Lan DDNS 域名必须走 dns-direct 解析"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_same_outbound_merges_interleaved_prunes_redundant_and_orders_domains_before_ip() {
+        let input = vec![
+            json!({ "ip_cidr": ["91.108.4.0/22"], "outbound": "Proxy" }),
+            json!({ "domain": ["www.google.com", "exact.only.dev"], "outbound": "Proxy" }),
+            json!({ "domain_suffix": ["sub.google.com", "google.com"], "outbound": "Proxy" }),
+            json!({ "domain_keyword": ["googleapis", "google"], "outbound": "Proxy" }),
+            json!({ "ip_cidr": ["149.154.160.0/20"], "outbound": "Proxy" }),
+            json!({ "geosite": "openai", "outbound": "Proxy" }),
+            json!({ "geosite": "anthropic", "outbound": "Proxy" }),
+            json!({ "domain_suffix": ["baidu.com"], "outbound": "direct" }),
+            json!({ "domain_suffix": ["after-barrier.com"], "outbound": "Proxy" }),
+        ];
+        let out = compact_adjacent_route_rules(input);
+
+        // Proxy 块合并为 5 条且零 DNS 规则全部先于 ip_cidr；direct 屏障严格隔开后续 Proxy 块
+        assert_eq!(out.len(), 7);
+        assert_eq!(
+            out[0],
+            json!({ "domain": ["exact.only.dev"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[1],
+            json!({ "domain_suffix": ["google.com"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[2],
+            json!({ "geosite": ["openai", "anthropic"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[3],
+            json!({ "domain_keyword": ["google"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[4],
+            json!({ "ip_cidr": ["91.108.4.0/22", "149.154.160.0/20"], "outbound": "Proxy" })
+        );
+        assert_eq!(
+            out[5],
+            json!({ "domain_suffix": ["baidu.com"], "outbound": "direct" })
+        );
+        assert_eq!(
+            out[6],
+            json!({ "domain_suffix": ["after-barrier.com"], "outbound": "Proxy" })
+        );
+    }
+
+    #[test]
+    fn parse_rule_line_normalizes_domains_cidrs_ports_ranges_geoip_lan_and_regex() {
+        let apply = |s: &str| map_ref(s);
+        let mut warnings = Vec::new();
+
+        let r1 = parse_rule_line("DOMAIN-SUFFIX,+.Google.COM.,Proxy", &apply, &mut warnings);
+        assert_eq!(
+            r1.rule,
+            Some(json!({ "domain_suffix": ["google.com"], "outbound": "Proxy" }))
+        );
+
+        let r2 = parse_rule_line("DOMAIN,WWW.Example.Org.,DIRECT", &apply, &mut warnings);
+        assert_eq!(
+            r2.rule,
+            Some(json!({ "domain": ["www.example.org"], "outbound": "direct" }))
+        );
+
+        let r3 = parse_rule_line("DOMAIN-REGEX,^ads\\..*,REJECT", &apply, &mut warnings);
+        assert_eq!(
+            r3.rule,
+            Some(json!({ "domain_regex": ["^ads\\..*"], "outbound": "block" }))
+        );
+
+        let r4 = parse_rule_line("IP-CIDR,1.2.3.4,DIRECT,no-resolve", &apply, &mut warnings);
+        assert_eq!(
+            r4.rule,
+            Some(json!({ "ip_cidr": ["1.2.3.4/32"], "outbound": "direct" }))
+        );
+
+        let r5 = parse_rule_line("GEOIP,LAN,DIRECT", &apply, &mut warnings);
+        assert_eq!(
+            r5.rule,
+            Some(json!({ "ip_is_private": true, "outbound": "direct" }))
+        );
+
+        let r6 = parse_rule_line("GEOIP,CN,DIRECT", &apply, &mut warnings);
+        assert_eq!(
+            r6.rule,
+            Some(json!({ "geoip": "cn", "outbound": "direct" }))
+        );
+
+        let r7 = parse_rule_line("DST-PORT,8000-8080,DIRECT", &apply, &mut warnings);
+        assert_eq!(
+            r7.rule,
+            Some(json!({ "port_range": ["8000:8080"], "outbound": "direct" }))
+        );
+
+        let r8 = parse_rule_line("NETWORK,UDP,DIRECT", &apply, &mut warnings);
+        assert_eq!(
+            r8.rule,
+            Some(json!({ "network": "udp", "outbound": "direct" }))
+        );
+
+        // 注释行静默跳过不产生警告
+        let w_before = warnings.len();
+        assert!(
+            parse_rule_line("# comment line", &apply, &mut warnings)
+                .rule
+                .is_none()
+        );
+        assert_eq!(warnings.len(), w_before);
+
+        // 非法端口 / 非法 CIDR / 非法正则必须拦截并告警，绝不输出损坏规则
+        assert!(
+            parse_rule_line("DST-PORT,0,DIRECT", &apply, &mut warnings)
+                .rule
+                .is_none()
+        );
+        assert!(
+            parse_rule_line("IP-CIDR,bad-cidr,DIRECT", &apply, &mut warnings)
+                .rule
+                .is_none()
+        );
+        assert!(
+            parse_rule_line("DOMAIN-REGEX,[unclosed,REJECT", &apply, &mut warnings)
+                .rule
+                .is_none()
+        );
+        assert_eq!(warnings.len(), w_before + 3);
+    }
+
+    #[test]
+    fn custom_domain_rules_sync_to_dns_dangling_outbound_repaired_and_v2ex_proxied() {
+        assert!(!CN_DIRECT_DOMAIN_SUFFIXES.contains(&"v2ex.com"));
+        assert!(PROXY_DOMAIN_SUFFIXES.contains(&"v2ex.com"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "prism_routing_opt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let work = dir.join("work");
+        let _ = std::fs::create_dir_all(&work);
+        let profile = (
+            "https://sub.example.com".to_string(),
+            "Sub".to_string(),
+            "proxies:\n  - {name: HK1, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-256-gcm, password: pw}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [HK1]}\nrules:\n  - DOMAIN-SUFFIX,orphan.example,NonExistentGroup\n  - MATCH,Proxy\n".to_string(),
+        );
+        let custom = vec![
+            "DOMAIN-SUFFIX,corp.internal.example,DIRECT".to_string(),
+            "DOMAIN-SUFFIX,ads.custom.example,REJECT".to_string(),
+            "DOMAIN-SUFFIX,overseas.custom.example,Proxy".to_string(),
+        ];
+        let built = build(
+            &[profile],
+            &custom,
+            RunMode::Tun,
+            &UserSettings::default(),
+            &dir,
+            &work,
+            "127.0.0.1:9090",
+            "",
+            &crate::core::go_lan::GoLanSettings::default(),
+            &crate::core::go_cus::GoCusSettings::default(),
+        )
+        .expect("build must succeed");
+
+        // 1. DNS reverse_mapping 与 cache_capacity 启用
+        assert_eq!(built.config["dns"]["reverse_mapping"], json!(true));
+        assert!(
+            built.config["dns"]["cache_capacity"].as_u64().unwrap_or(0) >= 1024,
+            "dns.cache_capacity 必须启用且 >= 1024"
+        );
+
+        // 2. 自定义域名规则已同步到 dns.rules（直连→dns-direct、阻断→reject、代理→dns-remote）
+        let dns_rules = built.config["dns"]["rules"].as_array().unwrap();
+        let dirc = dns_rules
+            .iter()
+            .position(|r| r["clash_mode"] == "direct")
+            .unwrap();
+        let cn_dns = dns_rules
+            .iter()
+            .position(|r| {
+                r["server"] == "dns-direct"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "taobao.com"))
+            })
+            .unwrap();
+        let custom_direct_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r["server"] == "dns-direct"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "corp.internal.example"))
+            })
+            .expect("自定义直连域名必须同步至 dns-direct");
+        let custom_block_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r["action"] == "reject"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "ads.custom.example"))
+            })
+            .expect("自定义拦截域名必须同步至 DNS reject");
+        let custom_proxy_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r["server"] == "dns-remote"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "overseas.custom.example"))
+            })
+            .expect("自定义代理域名必须同步至 dns-remote");
+        assert!(dirc < custom_direct_pos && custom_direct_pos < cn_dns);
+        assert!(dirc < custom_block_pos && custom_block_pos < cn_dns);
+        assert!(dirc < custom_proxy_pos && custom_proxy_pos < cn_dns);
+
+        // 3. 悬空出站标签 NonExistentGroup 已被安全修复到 Proxy，杜绝启动崩溃
+        let route_rules = built.config["route"]["rules"].as_array().unwrap();
+        assert!(
+            !route_rules
+                .iter()
+                .any(|r| r["outbound"] == "NonExistentGroup"),
+            "路由规则不得残留无效出站标签"
+        );
+        assert!(
+            route_rules.iter().any(|r| {
+                r["outbound"] == "Proxy"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "orphan.example"))
+            }),
+            "悬空出站规则必须自动回落到 Proxy"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

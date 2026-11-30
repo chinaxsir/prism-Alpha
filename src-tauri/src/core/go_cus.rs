@@ -1015,13 +1015,29 @@ pub(crate) fn compile(settings: &GoCusSettings, proxy_tag: &str) -> CusCompiled 
                 block_domains.extend(safe_domains_from_pattern(target));
                 continue;
             }
+            let normalized_target = match kind.as_str() {
+                "DOMAIN" => target.trim().trim_end_matches('.').to_ascii_lowercase(),
+                "DOMAIN-SUFFIX" => {
+                    let mut s = target.trim();
+                    while let Some(rest) = s.strip_prefix("+.").or_else(|| s.strip_prefix('.')) {
+                        s = rest;
+                    }
+                    s.trim_end_matches('.').to_ascii_lowercase()
+                }
+                "DOMAIN-KEYWORD" => target.trim().to_ascii_lowercase(),
+                "GEOIP" => target.trim().to_ascii_lowercase(),
+                _ => target.trim().to_string(),
+            };
+            if normalized_target.is_empty() {
+                continue;
+            }
             if matches!(kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD")
-                && is_guardrail_host(target)
+                && is_guardrail_host(&normalized_target)
             {
                 logger::warn(
                     MOD_GO_CUS,
                     format!(
-                        "安全护栏：已丢弃规则主机名 {target}（模块 {}）",
+                        "安全护栏：已丢弃规则主机名 {normalized_target}（模块 {}）",
                         module.name
                     ),
                 );
@@ -1029,11 +1045,11 @@ pub(crate) fn compile(settings: &GoCusSettings, proxy_tag: &str) -> CusCompiled 
             }
             if let Some(bucket) = rule_buckets.last_mut() {
                 if &bucket.0 == kind && &bucket.1 == policy {
-                    bucket.2.push(target.clone());
+                    bucket.2.push(normalized_target);
                     continue;
                 }
             }
-            rule_buckets.push((kind.clone(), policy.clone(), vec![target.clone()]));
+            rule_buckets.push((kind.clone(), policy.clone(), vec![normalized_target]));
         }
         // 改写：reject 族阻断域名；302/307/header 域名走边车
         for rw in &parsed.rewrites {
@@ -1173,10 +1189,12 @@ pub(crate) fn compile(settings: &GoCusSettings, proxy_tag: &str) -> CusCompiled 
 
 /// 从 URL 正则中提取可路由的域名（\. → . 后匹配域名形态 token）
 pub(crate) fn extract_domains_from_pattern(pattern: &str) -> Vec<String> {
+    static DOMAIN_RE: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"([A-Za-z0-9-]+\.)+[A-Za-z]{2,}").expect("内置正则必然合法")
+    });
     let unescaped = pattern.replace("\\.", ".");
-    let re = regex::Regex::new(r"([A-Za-z0-9-]+\.)+[A-Za-z]{2,}").expect("内置正则必然合法");
     let mut out: Vec<String> = Vec::new();
-    for m in re.find_iter(&unescaped) {
+    for m in DOMAIN_RE.find_iter(&unescaped) {
         let d = m.as_str().trim_end_matches('.').to_lowercase();
         if d.split('.').count() >= 2 && !out.contains(&d) {
             out.push(d);
@@ -1216,8 +1234,8 @@ fn parse_header_ops(spec: &str) -> Vec<HeaderOp> {
     static RE_DOLLAR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static RE_SURGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let mut ops = Vec::new();
-    let dollar = RE_DOLLAR
-        .get_or_init(|| regex::Regex::new(r"\$\(([^)]*)\)").expect("内置正则必然合法"));
+    let dollar =
+        RE_DOLLAR.get_or_init(|| regex::Regex::new(r"\$\(([^)]*)\)").expect("内置正则必然合法"));
     for cap in dollar.captures_iter(spec) {
         if let Some(op) = parse_header_op_inner(cap.get(1).map(|m| m.as_str()).unwrap_or("")) {
             ops.push(op);
@@ -1408,12 +1426,14 @@ fn match_rules(settings: &GoCusSettings, url: &str) -> MatchOutcome {
                 }
                 "header-request" => {
                     if !rw.header_ops.is_empty() {
-                        out.request_header_rules.push((matched, rw.header_ops.clone()));
+                        out.request_header_rules
+                            .push((matched, rw.header_ops.clone()));
                     }
                 }
                 "header-response" => {
                     if !rw.header_ops.is_empty() {
-                        out.response_header_rules.push((matched, rw.header_ops.clone()));
+                        out.response_header_rules
+                            .push((matched, rw.header_ops.clone()));
                     }
                 }
                 _ => {}
@@ -1828,7 +1848,10 @@ async fn read_request_body<S: AsyncRead + Unpin>(
     let mut chunk = [0u8; 16384];
     while body.len() < len {
         let want = (len - body.len()).min(chunk.len());
-        let n = stream.read(&mut chunk[..want]).await.map_err(|e| e.to_string())?;
+        let n = stream
+            .read(&mut chunk[..want])
+            .await
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -2399,7 +2422,12 @@ struct CaMeta {
 }
 
 fn format_iso_date(dt: time::OffsetDateTime) -> String {
-    format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day())
+    format!(
+        "{:04}-{:02}-{:02}",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day()
+    )
 }
 
 fn read_or_infer_ca_validity(data_dir: &Path) -> (Option<String>, Option<String>) {
@@ -2713,9 +2741,7 @@ a.btn{display:block;text-align:center;text-decoration:none;border-radius:10px;pa
                         return;
                     }
                 };
-                let mut resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
-                );
+                let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n");
                 if let Some(disp) = disposition {
                     resp.push_str(&format!("Content-Disposition: {disp}\r\n"));
                 }
