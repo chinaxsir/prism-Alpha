@@ -789,16 +789,38 @@ pub fn kernel_binary_path(work_dir: &std::path::Path) -> PathBuf {
 
 /// 将子进程的一条输出管道按行写入 kernel.log，同时转发到 tracing
 /// （iOS/Android 内核进程内运行，日志由 Go 侧直接写文件，无管道可接）
+/// 超过 512 KB 时按行滚动保留最新 256 KB，避免桌面端长时间运行后日志无限膨胀。
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn spawn_log_pipe<R>(reader: R, tag: &'static str, log_path: &std::path::Path)
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    const MAX_KERNEL_LOG_BYTES: u64 = 512 * 1024;
+    const KEEP_KERNEL_LOG_BYTES: usize = 256 * 1024;
+
     let log_path = log_path.to_path_buf();
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
+        let mut writes_since_check: u32 = 0;
         while let Ok(Some(line)) = lines.next_line().await {
             tracing::info!(target: "kernel", "[{tag}] {line}");
+            writes_since_check += 1;
+            if writes_since_check >= 100 {
+                writes_since_check = 0;
+                if let Ok(meta) = std::fs::metadata(&log_path)
+                    && meta.len() > MAX_KERNEL_LOG_BYTES
+                    && let Ok(raw) = std::fs::read(&log_path)
+                {
+                    let start = raw.len().saturating_sub(KEEP_KERNEL_LOG_BYTES);
+                    let mut slice = &raw[start..];
+                    if let Some(nl) = slice.iter().position(|&b| b == b'\n')
+                        && nl + 1 < slice.len()
+                    {
+                        slice = &slice[nl + 1..];
+                    }
+                    let _ = std::fs::write(&log_path, slice);
+                }
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1350,7 +1372,8 @@ pub(crate) async fn auto_select_best_proxy(
         (aim_rank, delay_rank)
     });
 
-    let best = test_fastest_bounded(api, &ordered, PRIMARY_URL, FALLBACK_URL, TEST_TIMEOUT_MS).await;
+    let best =
+        test_fastest_bounded(api, &ordered, PRIMARY_URL, FALLBACK_URL, TEST_TIMEOUT_MS).await;
     let (node, delay) = best.context("所有节点真实测速均超时，保持当前选择")?;
 
     // 同步主组、GLOBAL 与全部其他非内置 Selector，防止规则走子分组回退死节点
@@ -1457,8 +1480,7 @@ async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppH
         });
         let Some(current) = current else { continue };
         // 策略组/内置出站不参与探测（组名或内置出口不可测速）
-        if current == final_group
-            || crate::core::config_builder::is_builtin_non_proxy_tag(&current)
+        if current == final_group || crate::core::config_builder::is_builtin_non_proxy_tag(&current)
         {
             continue;
         }

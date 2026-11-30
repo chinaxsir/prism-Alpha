@@ -932,7 +932,7 @@ pub(crate) async fn post_with_fallback(url: &str, body: &Value) -> Result<reqwes
     .await
 }
 
-/// GET 带兜底重试（query: license_key + 可选 device_id）
+/// GET 带兜底重试（query: license_key + 可选 device_id；禁用缓存确保席位实时同步）
 async fn get_with_fallback(
     url: &str,
     license_key: &str,
@@ -942,7 +942,9 @@ async fn get_with_fallback(
         let mut req = c
             .get(url)
             .query(&[("license_key", license_key)])
-            .header("X-Request-Source", REQUEST_SOURCE);
+            .header("X-Request-Source", REQUEST_SOURCE)
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache");
         if let Some(id) = device_id.filter(|s| !s.trim().is_empty()) {
             req = req.query(&[("device_id", id)]);
         }
@@ -961,6 +963,8 @@ struct ActivateResponse {
     plan: String,
     #[serde(default)]
     max_seats: Option<u32>,
+    #[serde(default)]
+    used_seats: Option<u32>,
     /// 到期时间（ISO8601）：试用 = 到期时间；Pro = 当前计费周期结束；买断 = null
     #[serde(default)]
     expires_at: Option<String>,
@@ -1247,11 +1251,12 @@ async fn fetch_status(
                 .map_err(|e| StatusError::Transient(format!("signed envelope json: {e}")))?;
         let device_id_str =
             device_id(data_dir).map_err(|e| StatusError::Transient(format!("device_id: {e}")))?;
+        let install_id_str = get_or_create_install_id(data_dir).unwrap_or_default();
         let now = crate::core::ed25519_verify::unix_now();
         crate::core::ed25519_verify::verify(
             &env,
             &device_id_str,
-            "",
+            &install_id_str,
             Some(&license_ref(license_key)),
             Some("status"),
             now,
@@ -1262,8 +1267,9 @@ async fn fetch_status(
         if let Ok(bytes) = crate::core::ed25519_verify::base64url_no_pad_decode(&env.payload)
             && let Ok(payload) = serde_json::from_slice::<Value>(&bytes)
         {
-            status.max_seats = extract_seat(&payload, MAX_SEAT_KEYS).or(status.max_seats);
-            status.used_seats = extract_seat(&payload, USED_SEAT_KEYS).or(status.used_seats);
+            let (p_max, p_used) = extract_seat_counts(&payload);
+            status.max_seats = p_max.or(status.max_seats);
+            status.used_seats = p_used.or(status.used_seats);
         }
     } else {
         crate::core::logger::info(
@@ -1271,13 +1277,10 @@ async fn fetch_status(
             "GET /api/license/status 返回扁平 JSON（无 signed 信封），直接采信",
         );
     }
-    // 顶层多别名兜底（usedSeats / active_seats / bound_devices…）
-    status.max_seats = status
-        .max_seats
-        .or_else(|| extract_seat(&root, MAX_SEAT_KEYS));
-    status.used_seats = status
-        .used_seats
-        .or_else(|| extract_seat(&root, USED_SEAT_KEYS));
+    // 顶层与嵌套对象多别名 + devices 数组计数兜底
+    let (r_max, r_used) = extract_seat_counts(&root);
+    status.max_seats = status.max_seats.or(r_max);
+    status.used_seats = status.used_seats.or(r_used);
     Ok(status)
 }
 
@@ -1290,23 +1293,67 @@ const MAX_SEAT_KEYS: &[&str] = &[
     "max_devices",
     "maxDevices",
     "device_limit",
+    "deviceLimit",
+    "seats_limit",
+    "seatsLimit",
+    "quota",
+    "max",
 ];
 const USED_SEAT_KEYS: &[&str] = &[
     "used_seats",
     "usedSeats",
     "active_seats",
     "activeSeats",
+    "active_devices",
+    "activeDevices",
+    "activated_devices",
+    "activatedDevices",
     "bound_devices",
     "boundDevices",
     "device_count",
     "deviceCount",
+    "devices_count",
+    "devicesCount",
+    "used_devices",
+    "usedDevices",
+    "seats_used",
+    "seatsUsed",
+    "bound_seats",
+    "boundSeats",
+    "bound_count",
+    "boundCount",
+    "current_seats",
+    "currentSeats",
+    "active_device_count",
+    "activeDeviceCount",
     "used",
+];
+/// 设备数组别名：部分服务端接口直接返回已绑定设备列表而不单独给整数字段
+const DEVICE_LIST_KEYS: &[&str] = &[
+    "devices",
+    "active_devices",
+    "activeDevices",
+    "bound_devices",
+    "boundDevices",
+    "activations",
+];
+/// 嵌套席位容器键名（兼容 `{ data: { ... } }` / `{ seats: { used, max } }` 等包装结构）
+const SEAT_CONTAINER_KEYS: &[&str] = &[
+    "data",
+    "license",
+    "seats",
+    "seat",
+    "quota",
+    "runtime",
+    "summary",
+    "entitlement",
 ];
 
 /// 从 JSON 对象中按别名列表提取非负整数（兼容 number / 数字字符串）
 fn extract_seat(value: &Value, keys: &[&str]) -> Option<u32> {
+    let obj = value.as_object()?;
     for key in keys {
-        let Some(v) = value.get(*key) else { continue };
+        let Some(v) = obj.get(*key) else { continue };
         let parsed = v
             .as_u64()
             .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
@@ -1317,6 +1364,70 @@ fn extract_seat(value: &Value, keys: &[&str]) -> Option<u32> {
         }
     }
     None
+}
+
+/// 若对象包含设备数组（`devices` / `active_devices` 等），统计处于激活/绑定状态的设备数
+fn extract_active_device_list_len(value: &Value) -> Option<u32> {
+    let obj = value.as_object()?;
+    for key in DEVICE_LIST_KEYS {
+        let Some(arr) = obj.get(*key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let count = arr
+            .iter()
+            .filter(|item| {
+                let Some(m) = item.as_object() else {
+                    return true;
+                };
+                if m.get("bound").and_then(|v| v.as_bool()) == Some(false)
+                    || m.get("active").and_then(|v| v.as_bool()) == Some(false)
+                    || m.get("revoked").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return false;
+                }
+                if let Some(st) = m.get("status").and_then(|v| v.as_str()) {
+                    let s = st.trim().to_ascii_lowercase();
+                    if matches!(
+                        s.as_str(),
+                        "unbound" | "revoked" | "inactive" | "deleted" | "disabled"
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .count();
+        return Some(count.min(u32::MAX as usize) as u32);
+    }
+    None
+}
+
+/// 统一提取 `(max_seats, used_seats)`：顶层整数字段 → 顶层设备列表长度 → 嵌套容器递归兜底
+pub(crate) fn extract_seat_counts(value: &Value) -> (Option<u32>, Option<u32>) {
+    let mut max = extract_seat(value, MAX_SEAT_KEYS);
+    let mut used =
+        extract_seat(value, USED_SEAT_KEYS).or_else(|| extract_active_device_list_len(value));
+    if (max.is_none() || used.is_none())
+        && let Some(obj) = value.as_object()
+    {
+        for key in SEAT_CONTAINER_KEYS {
+            if let Some(child) = obj.get(*key)
+                && child.is_object()
+            {
+                if max.is_none() {
+                    max = extract_seat(child, MAX_SEAT_KEYS);
+                }
+                if used.is_none() {
+                    used = extract_seat(child, USED_SEAT_KEYS)
+                        .or_else(|| extract_active_device_list_len(child));
+                }
+                if max.is_some() && used.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    (max, used)
 }
 
 // ---------------- 状态映射 ----------------
@@ -1518,10 +1629,12 @@ pub async fn activate(
         }
         bail!("err_code:{}", machine);
     }
-    let data: ActivateResponse = resp.json().await?;
+    let raw_body: Value = resp.json().await?;
+    let data: ActivateResponse = serde_json::from_value(raw_body.clone())?;
     if !data.ok {
         bail!("激活失败：服务端未确认（ok=false）");
     }
+    let (body_max_seats, body_used_seats) = extract_seat_counts(&raw_body);
 
     // 【110.txt】激活响应签名信封验签（服务端新旧协议兼容：无 token 时记录 warn 继续）
     // 【APC4 任务1.3】验签通过后持久化令牌 issuedAt / tokenExpiresAt，
@@ -1531,12 +1644,15 @@ pub async fn activate(
     // 避免激活满一天后被本地编造的到期时间误清有效授权。
     let mut token_issued_at = now_secs();
     let mut token_expires_at = 0;
+    let mut token_max_seats: Option<u32> = None;
+    let mut token_used_seats: Option<u32> = None;
     if let Some(env) = data.token.as_ref() {
         let now = crate::core::ed25519_verify::unix_now();
+        let install_id_str = get_or_create_install_id(data_dir).unwrap_or_default();
         match crate::core::ed25519_verify::verify(
             env,
             &device_id_str,
-            "",
+            &install_id_str,
             Some(&license_ref(&license_key)),
             Some("activation"),
             now,
@@ -1546,6 +1662,9 @@ pub async fn activate(
                     token_issued_at = iat;
                 }
                 token_expires_at = claims.token_expires_at.unwrap_or(env.token_expires_at);
+                let (t_max, t_used) = extract_seat_counts(&claims.extra);
+                token_max_seats = claims.max_seats.or(t_max);
+                token_used_seats = t_used;
             }
             Err(e) => {
                 crate::core::logger::warn(
@@ -1562,14 +1681,16 @@ pub async fn activate(
         );
     }
 
-    // 优先用激活响应自带的 expires_at；缺失时 best-effort 拉一次状态补全
+    // 优先用激活响应自带的 expires_at 与席位数；缺失时 best-effort 拉一次状态补全
     // （查询失败不影响激活结果，恢复联网后每日同步会修正）
+    let initial_max_seats = data.max_seats.or(token_max_seats).or(body_max_seats);
+    let initial_used_seats = data.used_seats.or(token_used_seats).or(body_used_seats);
     let mut ent = map_entitlement(
         &data.plan,
         "",
         data.expires_at.as_deref().and_then(parse_expires_at),
-        data.max_seats,
-        None,
+        initial_max_seats,
+        initial_used_seats,
         data.sync_available,
         data.alpha,
     );
@@ -1582,8 +1703,8 @@ pub async fn activate(
                 &s.plan,
                 &s.status,
                 s.expires_at.as_deref().and_then(parse_expires_at),
-                s.max_seats,
-                s.used_seats,
+                s.max_seats.or(initial_max_seats),
+                s.used_seats.or(initial_used_seats),
                 s.sync_available,
                 s.alpha,
             );
@@ -1734,8 +1855,8 @@ pub async fn verify_remote(
                 &s.plan,
                 &s.status,
                 s.expires_at.as_deref().and_then(parse_expires_at),
-                s.max_seats,
-                s.used_seats,
+                s.max_seats.or(cache.entitlement.max_seats),
+                s.used_seats.or(cache.entitlement.used_seats),
                 s.sync_available,
                 s.alpha,
             );
@@ -1947,15 +2068,18 @@ pub async fn refresh_token(
         return Err(RefreshError::Transient(format!("HTTP {code}: {msg}")));
     }
 
-    let data: RefreshResponse = resp
+    let raw_body: Value = resp
         .json()
         .await
+        .map_err(|e| RefreshError::Transient(sanitize_license_error(&e.to_string())))?;
+    let data: RefreshResponse = serde_json::from_value(raw_body.clone())
         .map_err(|e| RefreshError::Transient(sanitize_license_error(&e.to_string())))?;
     if !data.ok {
         return Err(RefreshError::Transient(
             "服务端未确认续期（ok=false）".into(),
         ));
     }
+    let (body_max_seats, body_used_seats) = extract_seat_counts(&raw_body);
     let Some(env) = data.token.as_ref() else {
         // 缺令牌说明服务端仍是旧协议：保持现状，绝不清除本地授权
         return Err(RefreshError::Transient("续期响应缺少签名令牌".into()));
@@ -1985,8 +2109,10 @@ pub async fn refresh_token(
 
     let issued_at = claims.issued_at.unwrap_or(now);
     let token_expires_at = claims.token_expires_at.unwrap_or(env.token_expires_at);
+    let (token_max_seats, token_used_seats) = extract_seat_counts(&claims.extra);
 
-    // 只更新令牌与（有则更新）权益，不改 plan 为空的旧缓存态
+    // 只更新令牌与（有则更新）权益，不改 plan 为空的旧缓存态；
+    // 响应未携带席位字段时保留既有缓存，严禁被重置为 1。
     let ent = if data.plan.trim().is_empty() {
         cache.entitlement.clone()
     } else {
@@ -1994,8 +2120,15 @@ pub async fn refresh_token(
             &data.plan,
             "",
             data.expires_at.as_deref().and_then(parse_expires_at),
-            data.max_seats,
-            data.used_seats,
+            data.max_seats
+                .or(claims.max_seats)
+                .or(token_max_seats)
+                .or(body_max_seats)
+                .or(cache.entitlement.max_seats),
+            data.used_seats
+                .or(token_used_seats)
+                .or(body_used_seats)
+                .or(cache.entitlement.used_seats),
             data.sync_available,
             data.alpha,
         )
@@ -2043,7 +2176,13 @@ pub async fn refresh_seats_only(
 ) -> Option<EntitlementStatus> {
     let mut cache = load_cache(data_dir)?;
     let base = api_base(settings);
-    let s = fetch_status(&base, &cache.license, data_dir).await.ok()?;
+    let s = match fetch_status(&base, &cache.license, data_dir).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("refresh_seats_only fetch_status failed: {e:?}");
+            return None;
+        }
+    };
     if !s.valid {
         return None;
     }
@@ -2361,8 +2500,8 @@ pub async fn recheck_online(
         &s.plan,
         &s.status,
         s.expires_at.as_deref().and_then(parse_expires_at),
-        s.max_seats,
-        s.used_seats,
+        s.max_seats.or(cache.entitlement.max_seats),
+        s.used_seats.or(cache.entitlement.used_seats),
         s.sync_available,
         s.alpha,
     );
@@ -2814,5 +2953,34 @@ mod tests {
         let mut alpha = map_entitlement("pro", "active", None, Some(3), Some(2), false, true);
         crate::core::app_control::merge_runtime_seats(&mut alpha, None);
         assert_eq!((alpha.max_seats, alpha.used_seats), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn seat_counts_support_nested_containers_and_device_arrays() {
+        let nested = serde_json::json!({
+            "valid": true,
+            "data": {
+                "seat_limit": 3,
+                "devices": [
+                    { "device_id": "a", "status": "active" },
+                    { "device_id": "b", "bound": true },
+                    { "device_id": "c", "status": "unbound" }
+                ]
+            }
+        });
+        assert_eq!(extract_seat_counts(&nested), (Some(3), Some(2)));
+
+        let active_alias = serde_json::json!({
+            "max_devices": "5",
+            "active_devices": 2
+        });
+        assert_eq!(extract_seat_counts(&active_alias), (Some(5), Some(2)));
+
+        let mut ent = map_entitlement("pro", "active", None, Some(3), Some(1), true, false);
+        crate::core::app_control::merge_runtime_seats_full(&mut ent, Some(3), Some(2));
+        assert_eq!((ent.max_seats, ent.used_seats), (Some(3), Some(2)));
+        // 解绑后服务端同步回 1/3，必须实时回落
+        crate::core::app_control::merge_runtime_seats_full(&mut ent, Some(3), Some(1));
+        assert_eq!((ent.max_seats, ent.used_seats), (Some(3), Some(1)));
     }
 }

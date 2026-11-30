@@ -237,6 +237,29 @@ func vpnWriteLog(message string) {
 		if vpnLogWrites >= 200 {
 			vpnLogWrites = 0
 			if info, err := vpnLogF.Stat(); err == nil && info.Size() > maxVpnLogBytes {
+				// 滚动保留最新 256 KB（对齐到行边界），避免直接 Truncate(0) 丢失刚刚发生的报错现场
+				keepBytes := maxVpnLogBytes / 2
+				start := info.Size() - keepBytes
+				if start < 0 {
+					start = 0
+				}
+				buf := make([]byte, info.Size()-start)
+				if n, readErr := vpnLogF.ReadAt(buf, start); readErr == nil || n > 0 {
+					tail := buf[:n]
+					for i, b := range tail {
+						if b == '\n' && i+1 < len(tail) {
+							tail = tail[i+1:]
+							break
+						}
+					}
+					if _, seekErr := vpnLogF.Seek(0, 0); seekErr == nil {
+						if written, writeErr := vpnLogF.Write(tail); writeErr == nil {
+							_ = vpnLogF.Truncate(int64(written))
+							_, _ = vpnLogF.Seek(int64(written), 0)
+							return
+						}
+					}
+				}
 				_ = vpnLogF.Truncate(0)
 				_, _ = vpnLogF.Seek(0, 0)
 			}

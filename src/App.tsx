@@ -363,15 +363,15 @@ export default function App() {
     };
   }, [t]);
 
-  // 实时速率与内存：内核每秒推送，驱动仪表盘曲线平滑刷新
+  // 实时速率与内存：以 WS traffic://tick 为主通道（1Hz），telemetry://tick 仅同步今日流量
+  // 并在 WS 短暂重连期间（>2.2s 无推送）接管速率，彻底消除双源互相覆盖造成的锯齿波纹
+  const lastWsTrafficAtRef = useRef(0);
   useEffect(() => {
     const traffic = listen<{ up: number; down: number }>("traffic://tick", (e) => {
-      const store = useCoreStore.getState();
-      store.setTrafficRate(e.payload.up, e.payload.down);
-      store.pushTraffic(e.payload.up, e.payload.down);
+      lastWsTrafficAtRef.current = Date.now();
+      useCoreStore.getState().pushTraffic(e.payload.up ?? 0, e.payload.down ?? 0);
     });
-    // 【APP52 任务2】后台遥测常驻广播：600ms 一轮、EMA 平滑后的真实速率，
-    // 切页 / 系统后台 / 停启 VPN 均持续推送，仪表盘速率零延迟刷新不卡死。
+    // 【APP52 任务2】后台遥测常驻广播：同步今日流量并在 WS 未就绪时作为兜底速率源
     const telemetry = listen<{
       up: number;
       down: number;
@@ -380,8 +380,16 @@ export default function App() {
       selectedNode?: string | null;
     }>("telemetry://tick", (e) => {
       const store = useCoreStore.getState();
-      store.setTrafficRate(e.payload.up ?? 0, e.payload.down ?? 0);
       if (typeof e.payload.today === "number") store.setTodayBytes(e.payload.today);
+      if (Date.now() - lastWsTrafficAtRef.current > 2200) {
+        const up = e.payload.up ?? 0;
+        const down = e.payload.down ?? 0;
+        if (e.payload.running === false) {
+          store.setTrafficRate(0, 0);
+        } else {
+          store.pushTraffic(up, down);
+        }
+      }
     });
     const memory = listen<{ inuse: number }>("memory://tick", (e) => {
       useCoreStore.getState().setMemoryUsage(e.payload.inuse);

@@ -180,6 +180,11 @@ struct TrafficStatsCache {
     stats: TrafficStats,
     last_flush_at: std::time::Instant,
     last_flushed_bytes: u64,
+    /// 内核透明软重启（如 iOS Wi-Fi ↔ 蜂窝切网重载）确认缓冲：
+    /// 记录首次观测到的腰斩值 `(first_low_bytes, count)`，连续两帧确认新会话
+    /// 从低位递增后才把上一会话归档至 `today_archived_bytes`，既避免切网时
+    /// 今日流量归零闪烁/卡数值，也杜绝旧 WS 尾帧到达造成双倍计费。
+    pending_reset: Option<(u64, u8)>,
 }
 
 static TRAFFIC_CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<TrafficStatsCache>>> =
@@ -222,6 +227,7 @@ pub fn load_traffic_stats(data_dir: &Path) -> TrafficStats {
         stats: stats.clone(),
         last_flush_at: std::time::Instant::now(),
         last_flushed_bytes: stats.current_session_bytes,
+        pending_reset: None,
     });
     stats
 }
@@ -235,6 +241,7 @@ pub fn save_traffic_stats(data_dir: &Path, stats: &TrafficStats) -> anyhow::Resu
         stats: stats.clone(),
         last_flush_at: std::time::Instant::now(),
         last_flushed_bytes: stats.current_session_bytes,
+        pending_reset: None,
     });
     Ok(())
 }
@@ -285,12 +292,18 @@ pub fn session_bytes(data_dir: &Path) -> u64 {
 
 /// 写入当前会话绝对累计值（内核 /connections 流上报的 uploadTotal+downloadTotal）。
 /// 跨天则把 today_archived_bytes 清零、today_date 重新盖章（上一个会话归属昨日）。
-/// 【低能耗优化】内存即时更新（今日流量零延迟），磁盘落盘按「跨天 / 归零 /
+/// 同日内保证严格单调不回退：
+/// - 切网瞬间空帧（bytes==0）不覆盖当前累计值，杜绝今日流量闪回 0；
+/// - 扩展内核透明软重启（如 iOS Wi-Fi ↔ 蜂窝切网重载）导致计数器归零重算时，
+///   经连续 2 帧低位递增确认后自动把上一会话累计归档至 `today_archived_bytes`，
+///   彻底消除切网后「今日流量卡数值、一闪一闪」及旧尾帧双倍计费。
+/// 【低能耗优化】内存即时更新（今日流量零延迟），磁盘落盘按「跨天 / 归档 /
 /// 增量 >= 256 KiB / 间隔 >= 15s」节流，将每秒 2 次闪存读写压缩 ~98%，
 /// 停止/归档会话仍由 archive_session 立即落盘，绝不丢数据。
 pub fn set_current_session(data_dir: &Path, bytes: u64) -> anyhow::Result<()> {
     const FLUSH_DELTA_BYTES: u64 = 256 * 1024;
     const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    const MIN_SOFT_RESTART_PREV: u64 = 4096;
 
     let today = current_day_stamp();
     let to_flush: Option<TrafficStats> = {
@@ -307,6 +320,7 @@ pub fn set_current_session(data_dir: &Path, bytes: u64) -> anyhow::Result<()> {
                         .checked_sub(FLUSH_INTERVAL)
                         .unwrap_or_else(std::time::Instant::now),
                     last_flushed_bytes: flushed,
+                    pending_reset: None,
                 });
                 guard.as_mut().expect("cache just initialized")
             }
@@ -315,20 +329,48 @@ pub fn set_current_session(data_dir: &Path, bytes: u64) -> anyhow::Result<()> {
         if entry.stats.today_date != today {
             entry.stats.today_date = today;
             entry.stats.today_archived_bytes = 0;
+            entry.stats.current_session_bytes = bytes;
+            entry.pending_reset = None;
             force_flush = true;
+        } else {
+            let prev = entry.stats.current_session_bytes;
+            if bytes == prev {
+                entry.pending_reset = None;
+                return Ok(());
+            } else if bytes > prev {
+                entry.pending_reset = None;
+                entry.stats.current_session_bytes = bytes;
+            } else if bytes == 0 {
+                // 切网或内核重启首帧空快照：保持原累计不跌落、不闪烁
+                return Ok(());
+            } else if prev >= MIN_SOFT_RESTART_PREV && bytes < prev / 2 {
+                // 疑似内核透明软重启（Wi-Fi ↔ 蜂窝切网等）：连续 2 帧确认后自动归档旧会话
+                match entry.pending_reset {
+                    Some((first_low, _)) if bytes >= first_low => {
+                        entry.stats.today_archived_bytes =
+                            entry.stats.today_archived_bytes.saturating_add(prev);
+                        entry.stats.current_session_bytes = bytes;
+                        entry.pending_reset = None;
+                        force_flush = true;
+                    }
+                    _ => {
+                        entry.pending_reset = Some((bytes, 1));
+                        return Ok(());
+                    }
+                }
+            } else {
+                // WS 与 HTTP 并发拉取的轻微乱序旧帧：直接忽略，保持单调不回退
+                return Ok(());
+            }
         }
-        if entry.stats.current_session_bytes == bytes && !force_flush {
-            return Ok(());
-        }
-        entry.stats.current_session_bytes = bytes;
-        let delta = bytes.abs_diff(entry.last_flushed_bytes);
+        let cur = entry.stats.current_session_bytes;
+        let delta = cur.abs_diff(entry.last_flushed_bytes);
         if force_flush
-            || bytes == 0
             || delta >= FLUSH_DELTA_BYTES
             || entry.last_flush_at.elapsed() >= FLUSH_INTERVAL
         {
             entry.last_flush_at = std::time::Instant::now();
-            entry.last_flushed_bytes = bytes;
+            entry.last_flushed_bytes = cur;
             Some(entry.stats.clone())
         } else {
             None
@@ -578,4 +620,50 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wi-Fi ↔ 蜂窝切网时扩展内核透明软重启：
+    /// 1) 切网瞬间空帧（0）与旧流轻微乱序帧绝不让今日流量回退或闪烁；
+    /// 2) 连续两帧低位递增确认软重启后自动归档旧会话，今日流量连续单调累加；
+    /// 3) 单次低位帧后若旧流尾帧仍到达，不发生双倍计费。
+    #[test]
+    fn today_traffic_stays_monotonic_across_network_switch_soft_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("prism-store-soft-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Wi-Fi 阶段累计 31.6 MB
+        let wifi_bytes: u64 = 31_600_000;
+        set_current_session(&dir, wifi_bytes).unwrap();
+        assert_eq!(today_total_bytes(&dir), wifi_bytes);
+
+        // 轻微乱序旧帧（HTTP 晚于 WS 返回）不回退
+        set_current_session(&dir, wifi_bytes - 8_192).unwrap();
+        assert_eq!(today_total_bytes(&dir), wifi_bytes);
+
+        // 切网瞬间内核首帧空快照（0）不闪烁归零
+        set_current_session(&dir, 0).unwrap();
+        assert_eq!(today_total_bytes(&dir), wifi_bytes);
+
+        // 假警报：1 帧低值后旧流尾帧又到 → 不双倍归档
+        set_current_session(&dir, 12_000).unwrap();
+        assert_eq!(today_total_bytes(&dir), wifi_bytes);
+        set_current_session(&dir, wifi_bytes + 50_000).unwrap();
+        assert_eq!(today_total_bytes(&dir), wifi_bytes + 50_000);
+
+        // 真实切网软重启：连续两帧新会话低位递增 → 自动归档上一会话并无缝累加
+        let before_switch = wifi_bytes + 50_000;
+        set_current_session(&dir, 20_000).unwrap();
+        assert_eq!(today_total_bytes(&dir), before_switch);
+        set_current_session(&dir, 80_000).unwrap();
+        assert_eq!(today_total_bytes(&dir), before_switch + 80_000);
+        set_current_session(&dir, 250_000).unwrap();
+        assert_eq!(today_total_bytes(&dir), before_switch + 250_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

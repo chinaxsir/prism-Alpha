@@ -389,14 +389,32 @@ fn push_entry(level: &str, module: &str, message: &str) {
     }
 }
 
-/// 超过 512 KB：截断保留最新一半（按行）
+/// 超过 512 KB：按完整行从尾部保留最新 256 KB（保证末尾带换行，不截断半行、不粘连下一条 JSONL）
 fn truncate_log_file(path: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let keep_from = lines.len() / 2;
-    let kept: String = lines[keep_from..].join("\n");
+    let target_bytes = (MAX_LOG_FILE_BYTES / 2) as usize;
+    let mut kept_rev: Vec<&str> = Vec::new();
+    let mut acc_bytes: usize = 0;
+    for line in text.lines().rev() {
+        let line_bytes = line.len() + 1; // 包含 '\n'
+        if !kept_rev.is_empty() && acc_bytes + line_bytes > target_bytes {
+            break;
+        }
+        kept_rev.push(line);
+        acc_bytes += line_bytes;
+    }
+    kept_rev.reverse();
+    let mut kept = kept_rev.join("\n");
+    if !kept.is_empty() {
+        kept.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    if std::fs::write(&tmp, kept.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::write(path, kept.as_bytes());
 }
 
@@ -440,8 +458,10 @@ pub fn sanitize_aim_log_message(raw: &str) -> String {
         .into_owned();
     // 3) 节点口令 / 认证串
     let re_secret = RE_SECRET.get_or_init(|| {
-        Regex::new(r#"(?i)\b(password|passwd|pwd|auth-str|auth_str|token)\b(\s*[:=]\s*"?)[^\s",}]+"#)
-            .expect("valid secret regex")
+        Regex::new(
+            r#"(?i)\b(password|passwd|pwd|auth-str|auth_str|token)\b(\s*[:=]\s*"?)[^\s",}]+"#,
+        )
+        .expect("valid secret regex")
     });
     out = re_secret
         .replace_all(&out, |caps: &regex::Captures| {
@@ -1266,14 +1286,15 @@ pub fn get_logs(data_dir: &std::path::Path, module_filter: Option<&str>) -> Logs
             }
         }
     }
-    // 估算内存占用（每条 ≈ 时间戳 23 + 级别/模块 10 + 消息 UTF-8 字节）
+    // 估算内存占用（每条 ≈ 时间戳 23 + 级别/模块 10 + 消息 UTF-8 字节）；
+    // 内存条目与 logs_v2.jsonl 为同一份日志的双份视图，取较大值避免重复统计导致显示超 512 KB
     let mem_bytes: usize = mem_entries
         .iter()
         .map(|e| 33 + e.module.len() + e.message.len())
         .sum();
     LogsPayload {
         entries: mem_entries,
-        total_bytes: file_bytes + mem_bytes,
+        total_bytes: file_bytes.max(mem_bytes),
     }
 }
 
@@ -2140,5 +2161,46 @@ mod tests {
         assert!(!out.contains("vip@example.com"), "邮箱必须剔除: {out}");
         assert!(!out.contains("ABCD-1234"), "授权码必须剔除: {out}");
         assert!(out.contains("start failed"), "非敏感上下文必须保留: {out}");
+    }
+
+    #[test]
+    fn test_truncate_log_file_keeps_newest_half_with_trailing_newline() {
+        let dir = std::env::temp_dir().join(format!("prism-log-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs_v2.jsonl");
+
+        // 构造超过 512 KB 的 JSONL 日志文件
+        let mut content = String::new();
+        for i in 0..4500u32 {
+            content.push_str(&format!(
+                "{{\"category\":\"Kernel\",\"level\":\"INFO\",\"timestamp\":\"2026-11-30 15:00:00.000\",\"message\":\"seq-{i:05}-{}\"}}\n",
+                "x".repeat(60)
+            ));
+        }
+        assert!(content.len() as u64 > super::MAX_LOG_FILE_BYTES);
+        std::fs::write(&path, content.as_bytes()).unwrap();
+
+        super::truncate_log_file(&path);
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.len() as u64 <= super::MAX_LOG_FILE_BYTES / 2,
+            "滚动截断后应 <= 256 KB，实际 {} B",
+            after.len()
+        );
+        assert!(
+            after.ends_with('\n'),
+            "截断后必须保留末尾换行，防止后续追加粘连 JSONL"
+        );
+        assert!(after.contains("seq-04499"), "必须保留最新日志条目");
+        assert!(!after.contains("seq-00000"), "应淘汰最旧日志条目");
+        for line in after.lines() {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(line).is_ok(),
+                "保留的每一行必须是合法 JSON: {line}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

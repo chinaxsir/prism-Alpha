@@ -31,6 +31,15 @@ use super::state::{AggStat, AppState, ConnSnapshot, OutboundMode, TrafficSample}
 /// 60 秒实时流量环形队列容量
 const TRAFFIC_HISTORY_CAP: usize = 60;
 
+/// `/traffic` 轻量零分配反序列化结构体（后台录制波形无需构造 serde_json::Value 树）
+#[derive(serde::Deserialize)]
+struct RawTrafficTick {
+    #[serde(default)]
+    up: u64,
+    #[serde(default)]
+    down: u64,
+}
+
 /// 活跃 / 近期连接池容量（超出时优先淘汰最旧的已关闭连接）
 const CONN_POOL_CAP: usize = 300;
 
@@ -130,13 +139,36 @@ fn spawn_stream(
 
                     while let Some(Ok(msg)) = read.next().await {
                         if let Message::Text(text) = msg {
-                            // 前后台感知：后台（锁屏/切 App）时直接跳过 /memory 与 /traffic
-                            // 的 JSON 反序列化和事件推送，主 App 保持近零 CPU 耗电；
-                            // /connections 仍轻量维护累计总流量（store.rs 已做 15s/256KB 落盘节流）。
-                            let foreground = app
-                                .state::<AppState>()
-                                .app_in_foreground
-                                .load(Ordering::Relaxed);
+                            let state = app.state::<AppState>();
+                            let foreground = state.app_in_foreground.load(Ordering::Relaxed);
+                            // 前后台分级功耗策略：
+                            // - /memory：后台完全跳过（零 CPU）；
+                            // - /traffic：前后台均以轻量结构体写入 60s 内存环形队列（~200ns/s、0 磁盘 I/O），
+                            //   确保切后台期间实时流量波形持续输出不断档；仅前台向 WebView 发射事件，
+                            //   避免后台唤醒挂起的 WebView 耗电；
+                            // - /connections：后台仅维护单调累计今日流量（15s/256KB 节流落盘），跳过重聚合。
+                            if path == "/traffic" {
+                                if let Ok(tick) = serde_json::from_str::<RawTrafficTick>(&text) {
+                                    apply_traffic_sample(&state, tick.up, tick.down);
+                                    if foreground
+                                        && app
+                                            .emit(
+                                                event_name,
+                                                serde_json::json!({
+                                                    "up": tick.up,
+                                                    "down": tick.down,
+                                                }),
+                                            )
+                                            .is_err()
+                                    {
+                                        tracing::debug!(
+                                            "emit {} failed (no listeners)",
+                                            event_name
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if !foreground && path != "/connections" {
                                 continue;
                             }
@@ -171,19 +203,32 @@ fn apply_metrics(app: &AppHandle, path: &str, value: &serde_json::Value, foregro
     }
 }
 
-/// /traffic：把本轮 up/down（字节/秒）推入 60 秒环形队列
+/// /traffic：把本轮 up/down（字节/秒）推入 60 秒环形队列，并刷新 WS 活跃时间戳
 fn apply_traffic_update(state: &AppState, value: &serde_json::Value) {
     let up = value.get("up").and_then(|v| v.as_u64()).unwrap_or(0);
     let down = value.get("down").and_then(|v| v.as_u64()).unwrap_or(0);
-    let mut hist = state.traffic_history.write();
-    while hist.len() >= TRAFFIC_HISTORY_CAP {
-        hist.pop_front();
+    apply_traffic_sample(state, up, down);
+}
+
+fn apply_traffic_sample(state: &AppState, up: u64, down: u64) {
+    let now = std::time::Instant::now();
+    *state.last_ws_traffic_at.lock() = Some(now);
+    {
+        let mut hist = state.traffic_history.write();
+        while hist.len() >= TRAFFIC_HISTORY_CAP {
+            hist.pop_front();
+        }
+        hist.push_back(TrafficSample {
+            time: local_hhmmss(),
+            up,
+            down,
+        });
     }
-    hist.push_back(TrafficSample {
-        time: local_hhmmss(),
-        up,
-        down,
-    });
+    // 同步更新速率缓存，WS 短暂断开时 HTTP 兜底平滑衔接不跳变
+    let mut sample = state.last_traffic_sample.lock();
+    if let Some((_, prev_d, prev_u, _, _)) = *sample {
+        *sample = Some((now, prev_d, prev_u, down, up));
+    }
 }
 
 /// /connections：更新当前会话绝对累计值（落盘）、活跃连接快照、按维度聚合分析

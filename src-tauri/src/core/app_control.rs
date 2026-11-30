@@ -51,6 +51,9 @@ pub struct RuntimePerception {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub max_seats: Option<u32>,
+    /// 已用席位数（若服务端 /api/app/check 或 /heartbeat 下发则直接实时同步）
+    #[serde(default)]
+    pub used_seats: Option<u32>,
     /// true=已绑定, false=已被官网解绑, null=请求未传 device_id（旧版）
     pub device_bound: Option<bool>,
 
@@ -70,6 +73,22 @@ pub struct RuntimePerception {
     /// 【APP48 任务6】Alpha 内测授权：true 时按 Pro 放行，但云端同步不可用。
     #[serde(default)]
     pub alpha: bool,
+
+    /// 捕获服务端可能下发的扩展别名字段（如 active_devices / bound_devices / devices 等）
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl RuntimePerception {
+    /// 提取 `(max_seats, used_seats)`：显式字段优先，其余走通用别名与设备列表计数兜底
+    pub(crate) fn extracted_seats(&self) -> (Option<u32>, Option<u32>) {
+        if self.max_seats.is_some() && self.used_seats.is_some() {
+            return (self.max_seats, self.used_seats);
+        }
+        let extra_val = serde_json::Value::Object(self.extra.clone());
+        let (e_max, e_used) = license::extract_seat_counts(&extra_val);
+        (self.max_seats.or(e_max), self.used_seats.or(e_used))
+    }
 }
 
 /// check/heartbeat 响应
@@ -95,7 +114,7 @@ pub struct ControlResponse {
 /// - 数值/布尔字段只从签名 payload 读取；
 /// - `expires_at` 是字符串类型，仅当未签名字段的解析结果与签名里的
 ///   Unix 秒**完全一致**时才透传，否则丢弃（不接受无签名背书的字符串）；
-/// - `device_bound` / `version_in_scope` / `alpha` 只从 payload 的扩展字段读取。
+/// - `device_bound` / `version_in_scope` / `alpha` / `used_seats` 只从签名 payload 读取。
 fn policy_runtime(
     payload: &crate::core::ed25519_verify::TokenPayload,
     unsigned: Option<&RuntimePerception>,
@@ -107,11 +126,13 @@ fn policy_runtime(
             .filter(|s| crate::core::license::parse_expires_at(s) == Some(signed_exp)),
         None => None,
     };
+    let (p_max, p_used) = license::extract_seat_counts(extra);
     RuntimePerception {
         plan: payload.plan.clone(),
         subscription_active: payload.subscription_active,
         expires_at,
-        max_seats: payload.max_seats,
+        max_seats: payload.max_seats.or(p_max),
+        used_seats: p_used,
         device_bound: extra.get("device_bound").and_then(|v| v.as_bool()),
         included_major: payload.included_major,
         current_major: payload.current_major,
@@ -120,6 +141,7 @@ fn policy_runtime(
             .get("alpha")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -494,10 +516,10 @@ fn sync_entitlement_from_runtime(state: &AppState, runtime: &RuntimePerception) 
         }
         .into(),
     );
-    // 【ACP7 任务2】/api/app/check 只负责方案与到期校验，不携带席位数据：
-    // 只在 runtime 明确返回 max_seats 时才覆盖；used_seats 一律保留
-    // /api/license/status 同步下来的实时值，严禁被清空成 None。
-    merge_runtime_seats(&mut ent, runtime.max_seats);
+    // 【ACP7 任务2】runtime 明确返回 max_seats / used_seats 时立即实时更新；
+    // 缺失时保留 /api/license/status 同步下来的实时值，严禁被清空成 None。
+    let (rt_max, rt_used) = runtime.extracted_seats();
+    merge_runtime_seats_full(&mut ent, rt_max, rt_used);
     if let Some(exp_str) = runtime.expires_at.as_deref()
         && let Some(exp) = license::parse_expires_at(exp_str)
     {
@@ -522,12 +544,20 @@ fn sync_entitlement_from_runtime(state: &AppState, runtime: &RuntimePerception) 
 }
 
 /// 【ACP7 任务2】/api/app/check 席位合并规则（纯函数，便于单测）：
-/// - runtime 只在明确返回 max_seats 时才覆盖，None 绝不能清空 status 同步值；
-/// - used_seats 永不覆盖（app/check 不携带该字段）；
+/// - runtime 只在明确返回 max_seats / used_seats 时才覆盖，None 绝不能清空 status 同步值；
 /// - Alpha 内测恒为 1/1；正式授权 max 缺失按 1、used 缺失按 1。
+#[cfg(test)]
 pub(crate) fn merge_runtime_seats(
     ent: &mut crate::core::license::EntitlementStatus,
     runtime_max_seats: Option<u32>,
+) {
+    merge_runtime_seats_full(ent, runtime_max_seats, None);
+}
+
+pub(crate) fn merge_runtime_seats_full(
+    ent: &mut crate::core::license::EntitlementStatus,
+    runtime_max_seats: Option<u32>,
+    runtime_used_seats: Option<u32>,
 ) {
     if let Some(max) = runtime_max_seats {
         ent.max_seats = Some(max);
@@ -539,7 +569,10 @@ pub(crate) fn merge_runtime_seats(
         if ent.max_seats.is_none() {
             ent.max_seats = Some(1);
         }
-        if ent.used_seats.is_none() {
+        if let Some(used) = runtime_used_seats {
+            let clamped = ent.max_seats.map(|m| used.min(m)).unwrap_or(used);
+            ent.used_seats = Some(clamped);
+        } else if ent.used_seats.is_none() {
             ent.used_seats = Some(1);
         }
     }
@@ -959,6 +992,19 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
     };
     if let Some(runtime) = effective_runtime.as_ref() {
         apply_runtime(app, state, &state.data_dir, runtime);
+        // 若 /api/app/check 或 /heartbeat 未携带已用席位，且当前为有效正式授权，
+        // 顺带同步一次 /api/license/status，保证管理后台解绑/新增设备后席位实时一致
+        let (_, rt_used) = runtime.extracted_seats();
+        if rt_used.is_none()
+            && !runtime.alpha
+            && state.entitlement.read().is_unlocked()
+            && let Some(seats) = license::refresh_seats_only(&state.data_dir, &settings).await
+        {
+            let mut cur = state.entitlement.read().clone();
+            cur.max_seats = seats.max_seats.or(cur.max_seats);
+            cur.used_seats = seats.used_seats.or(cur.used_seats);
+            state.apply_entitlement(cur);
+        }
     }
 
     // 2. 管控级阻断（allowed=false）
@@ -1133,10 +1179,27 @@ pub async fn force_runtime_check(
     }
     clear_control_block(app, state, &parsed.reason, &parsed.message);
 
-    // 授权级熔断：与心跳走完全相同的 apply_runtime（含 pro://revoked 广播），
+    // 授权级熔断：与心跳走完全相同的 app_policy 验签 + apply_runtime（含 pro://revoked 广播），
     // 避免「立即校验」与后台心跳出现两套不一致的解绑/到期判定。
+    let effective_runtime: Option<RuntimePerception> = match parsed.signed.as_ref() {
+        Some(env) => match crate::core::ed25519_verify::verify(
+            env,
+            &payload.device_id,
+            &payload.install_id,
+            None,
+            Some("app_policy"),
+            license::now_secs(),
+        ) {
+            Ok(claims) => Some(policy_runtime(&claims, parsed.runtime.as_ref())),
+            Err(e) => {
+                warn!("force_runtime_check app_policy 验签失败，忽略未签名 runtime: {e}");
+                None
+            }
+        },
+        None => parsed.runtime.clone(),
+    };
     let mut revoke_reason: Option<String> = None;
-    if let Some(runtime) = parsed.runtime.as_ref() {
+    if let Some(runtime) = effective_runtime.as_ref() {
         let reason = decide_revoke(runtime);
         if apply_runtime(app, state, &state.data_dir, runtime).is_some() {
             revoke_reason = reason.map(str::to_string);

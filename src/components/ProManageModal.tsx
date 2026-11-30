@@ -12,6 +12,7 @@ import {
 import clsx from "clsx";
 
 import { getDeviceId, type EntitlementState } from "@/api/ipc";
+import { useAppVisible } from "@/hooks/useAppVisible";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
@@ -99,9 +100,11 @@ interface Props {
 
 export default function ProManageModal({ open, onClose }: Props) {
   const { t } = useTranslation();
+  const appVisible = useAppVisible();
   const entitlement = useProStore((s) => s.entitlement);
   const proBusy = useProStore((s) => s.busy);
   const refreshPro = useProStore((s) => s.refresh);
+  const syncSeats = useProStore((s) => s.syncSeats);
   const deactivateDevice = useProStore((s) => s.deactivateDevice);
   const [deviceId, setDeviceId] = useState<string | null>(null);
 
@@ -121,12 +124,32 @@ export default function ProManageModal({ open, onClose }: Props) {
     getDeviceId()
       .then(setDeviceId)
       .catch((e) => console.error("get device id failed:", e));
-    // 【APC5 任务2.2】打开弹窗时静默刷新：确保 used_seats 是服务端最新值，
-    // 彻底消灭 "? / 3" Bug；刷新失败（断网/429）静默忽略，不打扰当前弹窗。
-    // 【APC8 任务6】refreshPro 内部已链式刷新席位，删除重复的 syncSeats()：
-    // 同一时刻两次 /api/license/status 会放大 429 概率并造成席位显示竞争。
+    // 打开弹窗时静默刷新授权与实时席位：先做权威校验，随后再兜底同步席位，
+    // 确保后台新增/解绑设备后设备名额立即与管理后台保持一致。
     void refreshPro().catch(() => undefined);
-  }, [open]);
+  }, [open, refreshPro]);
+
+  // 弹窗打开且处于前台时实时同步设备名额：
+  // 1) 从官网管理后台切回 App（visibilitychange/focus）立即同步一次；
+  // 2) 仅在弹窗打开且可见时每 15 秒轻量刷新席位，关闭或退后台立即清理，保持零闲置耗电。
+  useEffect(() => {
+    if (!open || !appVisible) return;
+    const onWake = () => {
+      if (document.visibilityState === "visible") {
+        void syncSeats();
+      }
+    };
+    const timer = window.setInterval(() => {
+      void syncSeats();
+    }, 15_000);
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [open, appVisible, syncSeats]);
 
   const copyDeviceId = async () => {
     if (!deviceId) return;

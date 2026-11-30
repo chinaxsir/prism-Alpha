@@ -84,4 +84,19 @@ describe("trafficWave 双轨对数波形与单调样条", () => {
     expect(seeded.peakDown).toBe(12000);
     expect(seeded.peakUp).toBe(2500);
   });
+
+  it("后台 60s 连续采样恢复到前台时，截取最新 36 点并保留后台期间双轨峰值", () => {
+    const history60s = Array.from({ length: 60 }, (_, idx) => ({
+      up: (idx + 1) * 512,
+      down: (idx + 1) * 4096,
+    }));
+    const seeded = seedWaveSeries(history60s, 36);
+    expect(seeded.downSeries).toHaveLength(36);
+    expect(seeded.upSeries).toHaveLength(36);
+    expect(seeded.downSeries[0]).toBe(25 * 4096);
+    expect(seeded.downSeries[35]).toBe(60 * 4096);
+    expect(seeded.upSeries[35]).toBe(60 * 512);
+    expect(seeded.peakDown).toBe(60 * 4096);
+    expect(seeded.peakUp).toBe(60 * 512);
+  });
 });

@@ -766,23 +766,57 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// 【APP83 任务4.2】自检压缩：vpn_trace.log 超过 256KB 时只保留末尾
-    /// 128KB，避免扩展长期运行被日志占满内存配额触发 Jetsam。
+    /// 【APP83 任务4.2】自检压缩：
+    /// 1) vpn_trace.log 超过 256KB 时按换行边界保留末尾 128KB（不截断半行或半个 UTF-8 汉字）；
+    /// 2) box.log 超过 512KB 时原地滚动保留最新 256KB（保持同 inode，sing-box 的 O_APPEND fd 持续写入不中断），
+    /// 避免扩展长期运行被日志占满存储或触发 Jetsam。
     private func trimExtLogIfNeeded() {
-        let maxBytes: UInt64 = 256 * 1024
-        let keepBytes: UInt64 = 128 * 1024
+        let maxTraceBytes: UInt64 = 256 * 1024
+        let keepTraceBytes: UInt64 = 128 * 1024
         for dir in sharedDirURLs() {
             let url = dir.appendingPathComponent("vpn_trace.log")
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let size = attrs[.size] as? NSNumber,
-                  size.uint64Value > maxBytes,
+                  size.uint64Value > maxTraceBytes,
                   let handle = try? FileHandle(forReadingFrom: url)
             else { continue }
-            try? handle.seek(toOffset: size.uint64Value - keepBytes)
+            try? handle.seek(toOffset: size.uint64Value - keepTraceBytes)
             let tail = try? handle.readToEnd()
             try? handle.close()
-            guard let data = tail, !data.isEmpty else { continue }
-            try? data.write(to: url, options: .atomic)
+            guard let raw = tail, !raw.isEmpty else { continue }
+            let aligned: Data
+            if let nl = raw.firstIndex(of: 0x0A), nl + 1 < raw.endIndex {
+                aligned = raw.subdata(in: (nl + 1)..<raw.endIndex)
+            } else {
+                aligned = raw
+            }
+            try? aligned.write(to: url, options: .atomic)
+        }
+
+        if let workDir = activeWorkDir {
+            let boxURL = workDir.appendingPathComponent("box.log")
+            let maxBoxBytes: UInt64 = 512 * 1024
+            let keepBoxBytes: UInt64 = 256 * 1024
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: boxURL.path),
+               let size = attrs[.size] as? NSNumber,
+               size.uint64Value > maxBoxBytes,
+               let handle = try? FileHandle(forUpdating: boxURL)
+            {
+                try? handle.seek(toOffset: size.uint64Value - keepBoxBytes)
+                let tail = try? handle.readToEnd()
+                if let raw = tail, !raw.isEmpty {
+                    let aligned: Data
+                    if let nl = raw.firstIndex(of: 0x0A), nl + 1 < raw.endIndex {
+                        aligned = raw.subdata(in: (nl + 1)..<raw.endIndex)
+                    } else {
+                        aligned = raw
+                    }
+                    try? handle.seek(toOffset: 0)
+                    handle.write(aligned)
+                    handle.truncateFile(atOffset: UInt64(aligned.count))
+                }
+                try? handle.close()
+            }
         }
     }
 

@@ -634,6 +634,8 @@ pub struct AppState {
     // ---- 运行时统计（前后台不间断；内核停止/启动时经 reset_runtime_stats 清空）----
     /// 60 秒实时流量环形队列（最新在尾部）
     pub traffic_history: RwLock<VecDeque<TrafficSample>>,
+    /// 最近一次收到内核 WS `/traffic` 帧的时间（用于与 HTTP 轮询协调单源采样，杜绝双源锯齿）
+    pub last_ws_traffic_at: Mutex<Option<Instant>>,
     /// 【APP46 任务4.1 / APP51 任务2】/connections 顶层 downloadTotal/uploadTotal
     /// 差分基准：(采样时刻, 上次下行总量, 上次上行总量, 上次下行速率, 上次上行速率)。
     /// 每次前端拉 runtime_snapshot 时主动 GET /connections（1500ms 超时），
@@ -726,6 +728,7 @@ impl AppState {
             go_lan: RwLock::new(super::go_lan::load(&data_dir)),
             go_cus: RwLock::new(super::go_cus::load(&data_dir)),
             traffic_history: RwLock::new(VecDeque::new()),
+            last_ws_traffic_at: Mutex::new(None),
             last_traffic_sample: Mutex::new(None),
             connections_live: RwLock::new(HashMap::new()),
             analytics: RwLock::new(AnalyticsAgg::default()),
@@ -822,12 +825,21 @@ impl AppState {
     /// 今日流量基数仍由 store::archive_session 负责归档。
     pub fn reset_runtime_stats(&self) {
         self.traffic_history.write().clear();
+        *self.last_ws_traffic_at.lock() = None;
         self.connections_live.write().clear();
         let mut agg = self.analytics.write();
         // 新会话连接 id 从头分配，清空差值基准避免旧会话残留
         agg.last_seen.clear();
         agg.last_total_down = 0;
         agg.last_total_up = 0;
+    }
+
+    /// 内核 WS `/traffic` 流在 `max_age` 内是否持续产出了有效样本
+    pub fn has_fresh_ws_traffic(&self, max_age: std::time::Duration) -> bool {
+        self.last_ws_traffic_at
+            .lock()
+            .map(|t| t.elapsed() <= max_age)
+            .unwrap_or(false)
     }
 
     /// 【APP49 任务4】清空分析聚合（分析页「清空统计」按钮）。
@@ -868,10 +880,11 @@ impl AppState {
     }
 
     /// 构造运行时统计快照（供 get_runtime_snapshot IPC 返回）。
-    /// todayBytes 取「落盘值」与「内存缓存」的较大者，避免落盘滞后导致回退。
+    /// todayBytes 以 store::today_total_bytes 为单一权威（同日严格单调不回退、跨天自动归零），
+    /// 并同步刷新内存缓存，消除切网期间缓存与落盘口径不一致导致的数值闪烁。
     pub fn runtime_snapshot(&self) -> serde_json::Value {
-        let disk_today = super::store::today_total_bytes(&self.data_dir);
-        let today_bytes = disk_today.max(*self.today_bytes_cache.read());
+        let today_bytes = super::store::today_total_bytes(&self.data_dir);
+        *self.today_bytes_cache.write() = today_bytes;
 
         // 60s 流量队列（按时间先后；最新一次同时作为当前速率）
         let history = self.traffic_history.read();
@@ -1605,19 +1618,13 @@ mod v0425_node_lock_tests {
         use super::should_override_dead_manual_node;
 
         let dead_manual = manual("新加坡-1");
-        let delays_dead = vec![
-            ("新加坡-1".to_string(), 0),
-            ("日本-2".to_string(), 65),
-        ];
+        let delays_dead = vec![("新加坡-1".to_string(), 0), ("日本-2".to_string(), 65)];
         assert!(
             should_override_dead_manual_node(&dead_manual, &delays_dead),
             "手动节点实测 0ms 且存在其他存活节点时必须允许容灾切换"
         );
 
-        let delays_alive = vec![
-            ("新加坡-1".to_string(), 80),
-            ("日本-2".to_string(), 65),
-        ];
+        let delays_alive = vec![("新加坡-1".to_string(), 80), ("日本-2".to_string(), 65)];
         assert!(
             !should_override_dead_manual_node(&dead_manual, &delays_alive),
             "手动节点存活时不得覆盖"
@@ -1634,7 +1641,10 @@ mod v0425_node_lock_tests {
             user_manually_selected_node: false,
             ..Default::default()
         };
-        assert!(!should_override_dead_manual_node(&auto_settings, &delays_dead));
+        assert!(!should_override_dead_manual_node(
+            &auto_settings,
+            &delays_dead
+        ));
     }
 
     #[test]

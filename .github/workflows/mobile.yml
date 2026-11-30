@@ -49,13 +49,13 @@ jobs:
             /usr/local/lib/android/sdk/emulator \
             /usr/local/lib/android/sdk/ndk-bundle \
             /usr/local/lib/android/sdk/tools
-          # 多余的 NDK / build-tools / platforms：仅保留本项目所用版本
+          # 多余的 NDK / build-tools / platforms：仅保留本项目与新版本 AGP/Tauri 可能用到的版本
           sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
             ! -name "27.2.12479018" -exec rm -rf {} +
           sudo find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 \
-            ! -name "34.0.0" ! -name "35.0.0" -exec rm -rf {} +
+            ! -name "34.*" ! -name "35.*" ! -name "36.*" ! -name "37.*" -exec rm -rf {} +
           sudo find /usr/local/lib/android/sdk/platforms -mindepth 1 -maxdepth 1 \
-            ! -name "android-34" ! -name "android-35" -exec rm -rf {} +
+            ! -name "android-34*" ! -name "android-35*" ! -name "android-36*" ! -name "android-37*" -exec rm -rf {} +
           sudo apt-get clean
           echo "--- disk after ---"; df -h / | tail -1
 
@@ -92,35 +92,22 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          key: ${{ runner.os }}-gradle-v2-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-
+            ${{ runner.os }}-gradle-v2-
 
       # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
-      # 通过全局 init.d 脚本重写直连 repo.maven.apache.org 的仓库并把 Google 官方
-      # Maven Central 镜像置于首位（同时覆盖 :buildSrc 与主工程）。
-      # 关键：绝不能在 beforeSettings 里往空的 pluginManagement.repositories 注入仓库，
-      # 否则 Gradle 不再自动追加默认的 gradlePluginPortal()，导致 :buildSrc 找不到
-      # org.gradle.kotlin.kotlin-dsl 插件。改为在 settingsEvaluated 里确保保留
-      # gradlePluginPortal() 并把 Google 镜像排在其前（插件标记走 Portal，传递依赖走镜像）。
+      # 通过全局 init.d 脚本把 Google 官方 Maven Central 镜像置于仓库首位，同时**绝不覆写删除**
+      # 原有的 mavenCentral() / google() / gradlePluginPortal()——
+      # 1) 绝大多数构件直接命中 Google 镜像，绕开 Maven Central 429 限流；
+      # 2) :buildSrc 所需的 org.gradle.kotlin.kotlin-dsl 插件从 gradlePluginPortal() 正常解析；
+      # 3) 若某极新构件（如 kotlin-stdlib:2.3.21）在镜像短暂同步延迟，自动平滑回退 mavenCentral()。
       - name: Configure Gradle Maven Central mirror
         shell: bash
         run: |
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
           def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
-
-          def rewriteCentralUrls = { RepositoryHandler repos ->
-              repos.all { ArtifactRepository repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2")
-                              || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.setUrl(GOOGLE_MAVEN_CENTRAL)
-                      }
-                  }
-              }
-          }
 
           def prependGoogleMirror = { RepositoryHandler repos ->
               def existing = repos.find { repo ->
@@ -139,25 +126,42 @@ jobs:
           }
 
           def applyPluginMirror = { RepositoryHandler repos ->
-              rewriteCentralUrls(repos)
               def hasPortal = repos.any { repo ->
                   repo instanceof MavenArtifactRepository && repo.url.toString().contains("plugins.gradle.org")
               }
               if (!hasPortal) {
                   repos.gradlePluginPortal()
               }
+              def hasGoogle = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().contains("dl.google.com")
+              }
+              if (!hasGoogle) {
+                  repos.google()
+              }
+              def hasCentral = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && (
+                      repo.url.toString().startsWith("https://repo.maven.apache.org/maven2") ||
+                      repo.url.toString().startsWith("https://repo1.maven.org/maven2")
+                  )
+              }
+              if (!hasCentral) {
+                  repos.mavenCentral()
+              }
               prependGoogleMirror(repos)
           }
 
           def applyDepMirror = { RepositoryHandler repos, boolean onlyIfNonEmpty ->
-              rewriteCentralUrls(repos)
               if (!onlyIfNonEmpty || !repos.isEmpty()) {
                   prependGoogleMirror(repos)
               }
           }
 
           gradle.settingsEvaluated { settings ->
-              applyPluginMirror(settings.pluginManagement.repositories)
+              try {
+                  applyPluginMirror(settings.pluginManagement.repositories)
+              } catch (Throwable ignored) {
+                  // Plugin repositories finalized
+              }
               try {
                   applyDepMirror(settings.dependencyResolutionManagement.repositories, true)
               } catch (Throwable ignored) {
@@ -165,16 +169,12 @@ jobs:
               }
           }
 
-          gradle.allprojects { proj ->
-              rewriteCentralUrls(proj.buildscript.repositories)
-              try {
-                  rewriteCentralUrls(proj.repositories)
-              } catch (Throwable ignored) {
-                  // FAIL_ON_PROJECT_REPOS mode: already handled in settings above
-              }
-          }
-
           gradle.afterProject { proj ->
+              try {
+                  applyDepMirror(proj.buildscript.repositories, true)
+              } catch (Throwable ignored) {
+                  // Buildscript repositories finalized
+              }
               try {
                   applyDepMirror(proj.repositories, true)
               } catch (Throwable ignored) {
@@ -258,6 +258,35 @@ jobs:
 
       - name: Init Android project
         run: npx tauri android init
+
+      # 动态对齐 tauri android init 实际生成的 compileSdk（如 @tauri-apps/cli 2.12+ 的 compileSdk=37 / AGP 9.3.1）：
+      # 自动补齐对应的 platforms;android-<N>* 与 build-tools;<N>* 并接收全部 SDK 许可，
+      # 彻底避免新 CLI 升级 compileSdk 后因 runner 缺少目标平台/build-tools 而编译失败。
+      - name: Ensure compileSdk platform & build-tools installed
+        shell: bash
+        run: |
+          set -e
+          F=src-tauri/gen/android/app/build.gradle.kts
+          COMPILE_SDK=$(grep -Eo 'compileSdk\s*=\s*[0-9]+' "$F" | grep -Eo '[0-9]+' | head -1)
+          echo "Detected compileSdk=${COMPILE_SDK:-unknown}"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if [ -n "$COMPILE_SDK" ]; then
+            if [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK" ] && [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK.0" ]; then
+              PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "platforms;android-${COMPILE_SDK}(\.[0-9]+)?" | sort -V | tail -1 || true)
+              echo "Installing missing platform package: ${PKG:-platforms;android-$COMPILE_SDK}"
+              yes | sdkmanager "${PKG:-platforms;android-$COMPILE_SDK}"
+            fi
+            if ! ls -d "$ANDROID_HOME/build-tools/${COMPILE_SDK}."* >/dev/null 2>&1; then
+              BT_PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+" | sort -V | tail -1 || true)
+              if [ -n "$BT_PKG" ]; then
+                echo "Installing matching build-tools package: $BT_PKG"
+                yes | sdkmanager "$BT_PKG"
+              fi
+            fi
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          fi
+          echo "--- installed platforms ---"; ls -1 "$ANDROID_HOME/platforms"
+          echo "--- installed build-tools ---"; ls -1 "$ANDROID_HOME/build-tools"
 
       # 注入系统 VPN 原生组件：PrismVpnBridge / PrismVpnService（Kotlin）、
       # MainActivity 桥接与 AndroidManifest 权限/Service 声明（幂等）。
@@ -428,23 +457,37 @@ jobs:
           exit 1
 
       # 开启详细日志，以便定位移动端编译具体报错；APK-3：--target aarch64 单架构
-      # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动
+      # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动，
+      # 同时保留完整日志并在失败时上传 artifact，便于精确排障。
       - name: Build APK
+        id: build_apk
         shell: bash
         run: |
+          set -o pipefail
+          LOGF="src-tauri/android-build.log"
           for attempt in 1 2 3; do
             echo "=== Building Android APK (attempt $attempt/3) ==="
-            if npx tauri android build --apk --target aarch64 --verbose; then
+            if npx tauri android build --apk --target aarch64 --verbose 2>&1 | tee "$LOGF"; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
               echo "::error::Android APK build failed after 3 attempts"
+              echo "--- last 80 lines of $LOGF ---"
+              tail -80 "$LOGF" || true
               exit 1
             fi
             wait_sec=$((attempt * 15))
             echo "Build attempt $attempt failed, retrying in ${wait_sec}s..."
             sleep "$wait_sec"
           done
+
+      - name: Upload Android build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: src-tauri/android-build.log
+          if-no-files-found: ignore
 
       # release 未配置 signingConfig，Gradle 产出 *-unsigned.apk，无法安装。
       # CI 内生成一把自签证书（仅用于内测分发，不可上架），zipalign 后

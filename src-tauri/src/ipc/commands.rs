@@ -578,10 +578,8 @@ async fn run_post_ready_node_optimization(app_handle: AppHandle, reason: &'stati
         return;
     }
     // 800ms–1200ms 内用户可能关闭开关或授权状态发生变化，以执行时状态为准。
-    let route = post_start_optimization_route(
-        state.is_pro_active(),
-        state.settings.read().go_aim_enabled,
-    );
+    let route =
+        post_start_optimization_route(state.is_pro_active(), state.settings.read().go_aim_enabled);
     match route {
         PostStartOptimizationRoute::Aim => {
             crate::core::go_aim::spawn_monitor(app_handle.clone());
@@ -2630,7 +2628,10 @@ async fn hot_reload_mobile_config(app: &AppHandle, state: &AppState) -> Result<(
         let shared = std::path::Path::new(&group).join("prism_config.json");
         crate::core::store::atomic_write(&shared, &bytes)
             .map_err(|e| format!("写入 App Group 热重载配置失败: {e}"))?;
-        tracing::info!("hot reload config atomically written to {}", shared.display());
+        tracing::info!(
+            "hot reload config atomically written to {}",
+            shared.display()
+        );
     }
     if !prepared.built.final_group.is_empty() {
         *state.main_selector.write() = Some(prepared.built.final_group);
@@ -2901,7 +2902,11 @@ fn subscription_real_node_count(text: &str) -> usize {
 fn subscription_has_proxy_providers(text: &str) -> bool {
     serde_yaml::from_str::<serde_yaml::Value>(text)
         .ok()
-        .and_then(|v| v.get("proxy-providers").and_then(|m| m.as_mapping()).map(|m| !m.is_empty()))
+        .and_then(|v| {
+            v.get("proxy-providers")
+                .and_then(|m| m.as_mapping())
+                .map(|m| !m.is_empty())
+        })
         .unwrap_or(false)
 }
 
@@ -2996,7 +3001,8 @@ async fn fetch_remote_text(
                 let client = build_client(force_v4, ua)?;
                 let target = url.clone();
                 let ua: String = (*ua).to_string();
-                attempts.push(async move { (force_v4, ua, try_fetch_text(&client, &target).await) });
+                attempts
+                    .push(async move { (force_v4, ua, try_fetch_text(&client, &target).await) });
             }
         }
         let mut got_clash = false;
@@ -3032,7 +3038,11 @@ async fn fetch_remote_text(
                         let (text, quota, _, _) = best.unwrap();
                         return Ok((text, quota));
                     }
-                    if wave_idx == 0 && got_clash && got_v2ray && best.as_ref().is_some_and(|b| b.2 > 0) {
+                    if wave_idx == 0
+                        && got_clash
+                        && got_v2ray
+                        && best.as_ref().is_some_and(|b| b.2 > 0)
+                    {
                         break;
                     }
                     if wave_idx > 0 && count > 0 {
@@ -3300,10 +3310,7 @@ async fn try_fetch_text(
                 }
             }
         }
-    } else if buf.len() >= 2
-        && buf[0] == 0x78
-        && matches!(buf[1], 0x01 | 0x5e | 0x9c | 0xda)
-    {
+    } else if buf.len() >= 2 && buf[0] == 0x78 && matches!(buf[1], 0x01 | 0x5e | 0x9c | 0xda) {
         use std::io::Read as _;
         let mut decoded = Vec::new();
         if flate2::read::ZlibDecoder::new(&buf[..])
@@ -3997,8 +4004,8 @@ async fn run_all_delays(
     let available: Vec<String> = all.iter().map(|(n, _)| n.clone()).collect();
     let settings_snapshot = state.settings.read().clone();
     let auto_allowed = should_auto_select_node(&settings_snapshot, &available);
-    let dead_manual_override =
-        startup_optimization && crate::core::state::should_override_dead_manual_node(&settings_snapshot, &all);
+    let dead_manual_override = startup_optimization
+        && crate::core::state::should_override_dead_manual_node(&settings_snapshot, &all);
     if let Some((best_name, best_delay)) = best.clone()
         && (auto_allowed || dead_manual_override)
     {
@@ -4813,12 +4820,24 @@ pub async fn refresh_entitlement(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EntitlementStatus, String> {
-    let (mut ent, revoke_msg) = crate::core::app_control::force_runtime_check(&app, &state)
-        .await
-        .map_err(|e| sanitize_err(&e))?;
+    let settings = state.settings.read().clone();
+    let mut ent = match crate::core::app_control::force_runtime_check(&app, &state).await {
+        Ok((ent, _revoke_msg)) => ent,
+        Err(err) => {
+            // 【实时席位容灾】/api/app/check 直连可能因后台心跳占锁或直连超时失败，
+            // 此时不能直接中断导致设备名额长期停留在旧缓存 1/3：改用具备代理/DoH
+            // 四级容灾的 /api/license/status 强制校验并返回最新授权与实时席位。
+            match crate::core::license::verify_remote_forced(&state.data_dir, &settings).await {
+                Ok(fallback_ent) => {
+                    state.apply_entitlement(fallback_ent.clone());
+                    fallback_ent
+                }
+                Err(_) => return Err(sanitize_err(&err)),
+            }
+        }
+    };
     // 【ACP7 任务2】校验按钮同时刷新席位实时值（只改 seats，不动授权状态）
     if ent.is_unlocked() {
-        let settings = state.settings.read().clone();
         // 【APC8 任务2】「立即校验」同时做静默续期（剩余 <6h 才真正请求）
         crate::core::license::ensure_token_fresh(&state.data_dir, &settings).await;
         if let Some(seats) =
@@ -4837,9 +4856,6 @@ pub async fn refresh_entitlement(
             auto_sync_and_refresh_subscriptions(app2).await;
         });
     }
-    // 如果触发了授权剥夺（解绑/过期），force_runtime_check 内部已经 apply_entitlement
-    // 并 emit pro://revoked；这里正常返回 entitlement 给前端显示即可
-    let _ = revoke_msg; // force_runtime_check 内部已 emit 事件
     Ok(ent)
 }
 
@@ -5347,8 +5363,8 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
                 logged_node = None;
                 if !last_emitted_stopped {
                     last_emitted_stopped = true;
-                    let today = crate::core::store::today_total_bytes(&state.data_dir)
-                        .max(*state.today_bytes_cache.read());
+                    let today = crate::core::store::today_total_bytes(&state.data_dir);
+                    *state.today_bytes_cache.write() = today;
                     let selected = state.settings.read().selected_node.clone();
                     let _ = app.emit(
                         "telemetry://tick",
@@ -5367,9 +5383,35 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
             }
             last_emitted_stopped = false;
 
-            let today = crate::core::store::today_total_bytes(&state.data_dir)
-                .max(*state.today_bytes_cache.read());
+            let today = crate::core::store::today_total_bytes(&state.data_dir);
+            *state.today_bytes_cache.write() = today;
             let selected = state.settings.read().selected_node.clone();
+            let ws_fresh = state.has_fresh_ws_traffic(std::time::Duration::from_secs(2));
+            let node_for_log = selected.clone().unwrap_or_else(|| "自动".into());
+            // WS `/traffic` 健康且本节点已记录过首条转发日志时，直接复用单一权威波形样本，
+            // 既避免与 WS 竞态产生锯齿，也省去每秒一次重复的 HTTP `/connections` 请求（更低功耗）
+            if ws_fresh && logged_node.as_deref() == Some(node_for_log.as_str()) {
+                let (up, down) = state
+                    .traffic_history
+                    .read()
+                    .back()
+                    .map(|s| (s.up, s.down))
+                    .unwrap_or((0, 0));
+                let _ = app.emit(
+                    "telemetry://tick",
+                    serde_json::json!({
+                        "down": down,
+                        "up": up,
+                        "today": today,
+                        "running": true,
+                        "selectedNode": selected,
+                    }),
+                );
+                drop(state);
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                continue;
+            }
+
             let api = state.kernel_api();
             let Ok(conn_json) = api.get_connections_with_timeout(1200).await else {
                 // 探测失败：沿用上次速率（不做衰减、绝不归零闪断）
@@ -5398,8 +5440,25 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
                 .get("uploadTotal")
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
                 .unwrap_or(0);
+            // WS `/connections` 重连窗口内同步推进单调今日流量，避免切网瞬间数值停滞
+            let _ = crate::core::store::set_current_session(
+                &state.data_dir,
+                total_down.saturating_add(total_up),
+            );
+            let today = crate::core::store::today_total_bytes(&state.data_dir);
+            *state.today_bytes_cache.write() = today;
 
-            let (down, up) = {
+            let (down, up) = if ws_fresh {
+                let (u, d) = state
+                    .traffic_history
+                    .read()
+                    .back()
+                    .map(|s| (s.up, s.down))
+                    .unwrap_or((0, 0));
+                let now = std::time::Instant::now();
+                *state.last_traffic_sample.lock() = Some((now, total_down, total_up, d, u));
+                (d, u)
+            } else {
                 let now = std::time::Instant::now();
                 let mut sample = state.last_traffic_sample.lock();
                 match *sample {
@@ -5577,7 +5636,9 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
         }
     }
 
+    let ws_fresh = state.has_fresh_ws_traffic(std::time::Duration::from_secs(2));
     let mut display: Option<(u64, u64)> = None;
+    let mut backfill_gap: Option<(usize, u64, u64)> = None;
     if !due_speed {
         // 1 秒内的重复调用：直接复用缓存速率，绝不重复请求、也不做衰减
         display = state
@@ -5587,42 +5648,63 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
     } else if let Some((total_down, total_up)) = telemetry {
         let now = std::time::Instant::now();
         let mut sample = state.last_traffic_sample.lock();
-        let (speed_down, speed_up) = match *sample {
-            Some((prev_t, prev_down, prev_up, last_down, last_up)) => {
-                let dt = now.duration_since(prev_t).as_secs_f64();
-                if dt < 0.15 {
-                    // 高频重复调用：沿用缓存，绝不返回 0,0
-                    (last_down, last_up)
-                } else if dt <= 10.0 && total_down >= prev_down && total_up >= prev_up {
-                    // 【APP52 任务2】与后台遥测一致的 EMA(0.65/0.35) 平滑，
-                    // 避免快照与 telemetry://tick 两路速率互相覆盖造成抖动。
-                    let raw_down = (total_down - prev_down) as f64 / dt;
-                    let raw_up = (total_up - prev_up) as f64 / dt;
-                    let smooth_down = if raw_down == 0.0 && last_down < 1024 {
-                        0.0
+        if ws_fresh {
+            // WS `/traffic` 正在持续以 1Hz 产出样本：只刷新总量基准（供后续后台挂起恢复时回填），
+            // 不再往 traffic_history 叠加第二路 EMA 样本，彻底消除锯齿震荡
+            let (ws_up, ws_down) = state
+                .traffic_history
+                .read()
+                .back()
+                .map(|s| (s.up, s.down))
+                .unwrap_or((0, 0));
+            *sample = Some((now, total_down, total_up, ws_down, ws_up));
+            drop(sample);
+            display = Some((ws_down, ws_up));
+        } else {
+            let (speed_down, speed_up) = match *sample {
+                Some((prev_t, prev_down, prev_up, last_down, last_up)) => {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if dt < 0.15 {
+                        // 高频重复调用：沿用缓存，绝不返回 0,0
+                        (last_down, last_up)
+                    } else if dt <= 10.0 && total_down >= prev_down && total_up >= prev_up {
+                        // 【APP52 任务2】与后台遥测一致的 EMA(0.65/0.35) 平滑
+                        let raw_down = (total_down - prev_down) as f64 / dt;
+                        let raw_up = (total_up - prev_up) as f64 / dt;
+                        let smooth_down = if raw_down == 0.0 && last_down < 1024 {
+                            0.0
+                        } else {
+                            0.65 * last_down as f64 + 0.35 * raw_down
+                        };
+                        let smooth_up = if raw_up == 0.0 && last_up < 1024 {
+                            0.0
+                        } else {
+                            0.65 * last_up as f64 + 0.35 * raw_up
+                        };
+                        (smooth_down as u64, smooth_up as u64)
+                    } else if dt > 10.0 && total_down >= prev_down && total_up >= prev_up {
+                        // 移动端 App 退后台被系统挂起后恢复：按后台期间真实累计字节均值回填波形，
+                        // 既不额外耗电唤醒后台扩展，回前台瞬间波形也连续不断档
+                        let avg_down = ((total_down - prev_down) as f64 / dt) as u64;
+                        let avg_up = ((total_up - prev_up) as f64 / dt) as u64;
+                        let gap_secs = (dt.round() as usize).clamp(1, 36);
+                        backfill_gap = Some((gap_secs, avg_down, avg_up));
+                        (avg_down, avg_up)
+                    } else if dt <= 10.0 {
+                        // 内核重启导致总量归零：本轮真实速率为 0
+                        (0, 0)
                     } else {
-                        0.65 * last_down as f64 + 0.35 * raw_down
-                    };
-                    let smooth_up = if raw_up == 0.0 && last_up < 1024 {
-                        0.0
-                    } else {
-                        0.65 * last_up as f64 + 0.35 * raw_up
-                    };
-                    (smooth_down as u64, smooth_up as u64)
-                } else if dt <= 10.0 {
-                    // 内核重启导致总量归零：本轮真实速率为 0
-                    (0, 0)
-                } else {
-                    // 间隔过长（休眠/挂起）：沿用缓存避免瞬时尖峰
-                    (last_down, last_up)
+                        // 间隔过长且内核已重启：沿用缓存避免瞬时尖峰
+                        (last_down, last_up)
+                    }
                 }
-            }
-            None => (0, 0),
-        };
-        *sample = Some((now, total_down, total_up, speed_down, speed_up));
-        drop(sample);
-        display = Some((speed_down, speed_up));
-    } else {
+                None => (0, 0),
+            };
+            *sample = Some((now, total_down, total_up, speed_down, speed_up));
+            drop(sample);
+            display = Some((speed_down, speed_up));
+        }
+    } else if !ws_fresh {
         // 探测失败：保留上次速率的一半衰减（不归零、不空白）
         let mut sample = state.last_traffic_sample.lock();
         if let Some((t, d, u, last_down, last_up)) = *sample {
@@ -5633,19 +5715,35 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
         }
     }
 
-    // 2. 追加一条 60s 环形队列样本（每秒最多一条，与节流同频）
-    if due_speed && let Some((down, up)) = display {
-        // 不引入 chrono：以 Unix 秒换算 HH:MM:SS（events.rs 同款）
-        let secs = std::time::SystemTime::now()
+    // 2. 仅在 WS `/traffic` 未活跃时由 HTTP 兜底写入 60s 环形队列（避免双源重复塞点导致锯齿）
+    if !ws_fresh && due_speed {
+        let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let day = secs % 86400;
-        let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
-        let mut hist = state.traffic_history.write();
-        hist.push_back(crate::core::state::TrafficSample { time: ts, up, down });
-        while hist.len() > 60 {
-            hist.pop_front();
+        if let Some((gap_secs, avg_down, avg_up)) = backfill_gap {
+            let mut hist = state.traffic_history.write();
+            for offset in (0..gap_secs).rev() {
+                let s = now_secs.saturating_sub(offset as u64);
+                let day = s % 86400;
+                let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
+                hist.push_back(crate::core::state::TrafficSample {
+                    time: ts,
+                    up: avg_up,
+                    down: avg_down,
+                });
+            }
+            while hist.len() > 60 {
+                hist.pop_front();
+            }
+        } else if let Some((down, up)) = display {
+            let day = now_secs % 86400;
+            let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
+            let mut hist = state.traffic_history.write();
+            hist.push_back(crate::core::state::TrafficSample { time: ts, up, down });
+            while hist.len() > 60 {
+                hist.pop_front();
+            }
         }
     }
 
@@ -6817,10 +6915,7 @@ pub async fn get_go_cus_ca_status(
 
 /// 重置 Go Cus 运行期命中统计
 #[tauri::command]
-pub async fn reset_go_cus_hits(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn reset_go_cus_hits(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if !state.is_pro_active() {
         return Err("Go Cus 是 Pro 专属功能，请先激活授权".into());
     }
@@ -7239,8 +7334,8 @@ rules:
     {"type": "direct", "tag": "direct"}
   ]
 }"#;
-        let prepared = prepare_subscription_payload(sb.to_string())
-            .expect("合法 sing-box JSON 应成功归一化");
+        let prepared =
+            prepare_subscription_payload(sb.to_string()).expect("合法 sing-box JSON 应成功归一化");
         assert!(subscription_has_usable_content(&prepared));
         assert_eq!(count_nodes_in_text(sb), 1);
     }

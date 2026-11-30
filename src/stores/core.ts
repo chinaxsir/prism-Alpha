@@ -404,8 +404,13 @@ export const useCoreStore = create<CoreState>((set, get) => ({
     };
     const next = [...get().traffic, point];
     if (next.length > MAX_POINTS) next.shift();
-    // 累计当前会话流量（关闭 APP 后清零）
-    set({ traffic: next, sessionTraffic: get().sessionTraffic + up + down });
+    // 原子同步实时速率与 60s 波形队列，避免双次 set 导致重渲染抖动
+    set({
+      upSpeed: up,
+      downSpeed: down,
+      traffic: next,
+      sessionTraffic: get().sessionTraffic + up + down,
+    });
   },
 
   setTodayBytes: (todayBytes) => set({ todayBytes }),

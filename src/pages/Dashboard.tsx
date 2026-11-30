@@ -139,61 +139,43 @@ export default function Dashboard() {
   // 【APP66 任务3】渲染值走 160ms 缓动插值，数字连续滚动不顿挫；后台或未连接时停止
   const smoothDown = useSmoothSpeed(downSpeed, status === "running" && appVisible);
   const smoothUp = useSmoothSpeed(upSpeed, status === "running" && appVisible);
-  // 【v0.4.19 任务2.1】双轨流量波形图：36 点滑动窗口 + latestSpeedRef
-  // 采样；挂载时从全局 store 60s 历史缓冲回填，切页回仪表盘立即呈现完整双轨曲线。
+  // 双轨流量波形图：直接以全局 store 60s 历史缓冲（前后台持续由后端记录并在唤醒瞬间回填）
+  // 作为单一权威数据源，彻底消除双路写点造成的锯齿震荡，并移除冗余 650ms 定时器降低功耗。
   const WAVE_POINTS = 36;
-  const initialWave = useMemo(
-    () =>
-      status === "running"
-        ? seedWaveSeries(useCoreStore.getState().traffic, WAVE_POINTS)
-        : {
-            downSeries: new Array<number>(WAVE_POINTS).fill(0),
-            upSeries: new Array<number>(WAVE_POINTS).fill(0),
-            peakDown: 0,
-            peakUp: 0,
-          },
-    // 仅首次挂载回填，后续由增量推送与滚动窗口维护
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
-  const [downSeries, setDownSeries] = useState<number[]>(() => initialWave.downSeries);
-  const [upSeries, setUpSeries] = useState<number[]>(() => initialWave.upSeries);
-  const [peakDown, setPeakDown] = useState(() => initialWave.peakDown);
-  const [peakUp, setPeakUp] = useState(() => initialWave.peakUp);
-  const latestSpeedRef = useRef({ down: 0, up: 0, running: false });
-
-  useEffect(() => {
-    const isRun = status === "running";
-    const rawDown = isRun ? Math.max(0, downSpeed) : 0;
-    const rawUp = isRun ? Math.max(0, upSpeed) : 0;
-    latestSpeedRef.current = { down: rawDown, up: rawUp, running: isRun };
-    if (isRun && (rawDown > 0 || rawUp > 0)) {
-      setDownSeries((prev) => [...prev.slice(1), rawDown]);
-      setUpSeries((prev) => [...prev.slice(1), rawUp]);
-      setPeakDown((p) => (rawDown > p ? rawDown : p));
-      setPeakUp((p) => (rawUp > p ? rawUp : p));
+  const trafficHistory = useCoreStore((s) => s.traffic);
+  const { downSeries, upSeries, windowPeakDown, windowPeakUp } = useMemo(() => {
+    if (status !== "running") {
+      return {
+        downSeries: new Array<number>(WAVE_POINTS).fill(0),
+        upSeries: new Array<number>(WAVE_POINTS).fill(0),
+        windowPeakDown: 0,
+        windowPeakUp: 0,
+      };
     }
-  }, [downSpeed, upSpeed, status]);
+    const seeded = seedWaveSeries(trafficHistory, WAVE_POINTS);
+    return {
+      downSeries: seeded.downSeries,
+      upSeries: seeded.upSeries,
+      windowPeakDown: seeded.peakDown,
+      windowPeakUp: seeded.peakUp,
+    };
+  }, [status, trafficHistory]);
 
-  useEffect(() => {
-    // 仅运行中且处于前台时驱动波形滚动，未连接或退后台时零定时器唤醒
-    if (status !== "running" || !appVisible) return;
-    const timer = window.setInterval(() => {
-      const { down, up, running } = latestSpeedRef.current;
-      setDownSeries((prev) => [...prev.slice(1), running ? down : 0]);
-      setUpSeries((prev) => [...prev.slice(1), running ? up : 0]);
-    }, 650);
-    return () => window.clearInterval(timer);
-  }, [status, appVisible]);
-  // 停止时峰值与波形归零（下次启动重新统计）
+  const [peakDown, setPeakDown] = useState(0);
+  const [peakUp, setPeakUp] = useState(0);
+
+  // 会话峰值单调累计（含后台期间产生的流量峰值）；停止后归零
   useEffect(() => {
     if (status !== "running") {
       setPeakDown(0);
       setPeakUp(0);
-      setDownSeries(new Array(WAVE_POINTS).fill(0));
-      setUpSeries(new Array(WAVE_POINTS).fill(0));
+      return;
     }
-  }, [status]);
+    const curDown = Math.max(windowPeakDown, Math.max(0, downSpeed));
+    const curUp = Math.max(windowPeakUp, Math.max(0, upSpeed));
+    setPeakDown((p) => (curDown > p ? curDown : p));
+    setPeakUp((p) => (curUp > p ? curUp : p));
+  }, [status, windowPeakDown, windowPeakUp, downSpeed, upSpeed]);
   const uptimeSecs = useCoreStore((s) => s.uptimeSecs);
   const startedAtMs = useCoreStore((s) => s.startedAtMs);
   // 今日流量：后端持久化基数 + 当前会话内核绝对累计（前后台不间断）
