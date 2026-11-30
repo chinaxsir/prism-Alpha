@@ -57,11 +57,11 @@ pub struct EntitlementStatus {
     /// code | apple | google
     pub source: Option<String>,
     pub last_verified_at: i64,
-    /// 服务端方案：free | pro | team（与 /api/license/status 响应一致）
+    /// 服务端方案：free（试用）| pro（月付订阅）| team（买断版）
     pub plan: Option<String>,
     /// 授权席位上限（服务端返回时透传）
     pub max_seats: Option<u32>,
-    /// 已用席位数（服务端返回时透传）
+    /// 已用席位数（服务端返回时透传，与管理后台实时一致）
     pub used_seats: Option<u32>,
     /// 服务端允许订阅云端同步（Pro/买断且未被管控）；
     /// 旧版缓存缺失该字段时默认 false（每日同步后自动修正）
@@ -71,6 +71,15 @@ pub struct EntitlementStatus {
     /// 按 Pro 能力放行但强制关闭云端链接同步；正式授权恒为 false
     #[serde(default)]
     pub alpha: bool,
+    /// 买断锁定的大版本号（plan=team 时有效；其余为 None）
+    #[serde(default)]
+    pub included_major: Option<u32>,
+    /// 服务端判定的当前 APP 主版本是否在买断覆盖范围内
+    #[serde(default)]
+    pub version_in_scope: Option<bool>,
+    /// 买断版本超出范围标记：true 时基础 VPN 继续可用但 Pro 功能受限，不清除本地授权
+    #[serde(default)]
+    pub buyout_out_of_scope: bool,
 }
 
 impl EntitlementStatus {
@@ -86,26 +95,32 @@ impl EntitlementStatus {
             used_seats: None,
             sync_available: false,
             alpha: false,
+            included_major: None,
+            version_in_scope: None,
+            buyout_out_of_scope: false,
         }
     }
 
-    /// 【APC8 任务4】方案维度二次校验：只有明确付费/内测方案才允许 Pro。
-    /// plan 缺失（旧缓存）按 status 兼容，避免老用户被误锁；
-    /// 明确 free/basic/none/空串一律不解锁。
+    /// 方案维度二次校验（对齐 api-license-activate.md & client-buyout-version-management.md）：
+    /// - pro / team（买断）/ Alpha 内测：允许 Pro；
+    /// - free（试用版）：仅在携带有效试用到期时间（expires_at = Some）时在试用期内解锁；
+    ///   无到期时间的裸 free / basic / none / 空串一律不解锁；
+    /// - plan 缺失（旧缓存）按 status 兼容，避免老用户被误锁。
     pub fn plan_allows_pro(&self) -> bool {
         match self.plan.as_deref() {
             None => true,
-            Some(plan) => !matches!(
-                plan.trim().to_ascii_lowercase().as_str(),
-                "free" | "basic" | "none" | ""
-            ),
+            Some(plan) => match plan.trim().to_ascii_lowercase().as_str() {
+                "free" => self.expires_at.is_some(),
+                "basic" | "none" | "" => false,
+                _ => true,
+            },
         }
     }
 
-    /// 是否可使用 Pro：联网校验有效（status=active）且方案允许。
-    /// offline（断网超宽限）/ expired / revoked / inactive / free 一律锁定。
+    /// 是否可使用 Pro：联网校验有效（status=active）、未超出买断版本范围且方案允许。
+    /// offline（断网超宽限）/ expired / revoked / inactive / 买断超版本 / 无效 free 一律锁定。
     pub fn is_unlocked(&self) -> bool {
-        self.status == "active" && self.plan_allows_pro()
+        self.status == "active" && !self.buyout_out_of_scope && self.plan_allows_pro()
     }
 }
 
@@ -218,6 +233,24 @@ pub fn device_id(data_dir: &Path) -> Result<String> {
         return Ok(id.to_string());
     }
 
+    // iOS 首次/卸载重装优先读取 Swift Keychain（kSecAttrSynchronizable = false），
+    // 确保同一台 iPhone/iPad 重装 App 后 device_id 稳定不变，不重复占用席位。
+    #[cfg(target_os = "ios")]
+    if let Some(kc_id) = crate::platform::ios::get_device_id() {
+        let trimmed = kc_id.trim().to_string();
+        if !trimmed.is_empty() {
+            let _ = std::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "id": trimmed,
+                    "source": "ios-keychain",
+                    "created_at": now_secs(),
+                }))?,
+            );
+            return Ok(trimmed);
+        }
+    }
+
     let (seed, source) = match hardware_seed() {
         Some(raw) => (raw, "hardware-sha256"),
         None => (uuid::Uuid::new_v4().to_string(), "random-uuid-v4"),
@@ -234,9 +267,12 @@ pub fn device_id(data_dir: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// 平台系统级稳定标识原始值（仅本机读取，绝不直接上报）。
-/// 移动端（iOS / tvOS / Android）无跨重装稳定的系统级公开 API，
-/// 返回 None → 由 device.json 持久化 UUID 兜底（卸载重装后仍读同一文件）。
+/// 平台系统级稳定标识原始值（仅本机读取并立即 SHA-256，绝不直接上报）。
+/// - Windows：`HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
+/// - macOS：`IOPlatformUUID`
+/// - Linux：`/etc/machine-id` / `/var/lib/dbus/machine-id` / `/sys/class/dmi/id/product_uuid`
+/// - Android：`Settings.Secure.ANDROID_ID`（经 JNI PrismVpnBridge，同签名重装不变）
+/// - iOS：由上方 `platform::ios::get_device_id()`（Keychain）直接处理
 fn hardware_seed() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -268,7 +304,11 @@ fn hardware_seed() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        for p in [
+            "/etc/machine-id",
+            "/var/lib/dbus/machine-id",
+            "/sys/class/dmi/id/product_uuid",
+        ] {
             if let Ok(raw) = std::fs::read_to_string(p) {
                 let v = raw.trim().to_string();
                 if !v.is_empty() {
@@ -278,7 +318,16 @@ fn hardware_seed() -> Option<String> {
         }
         return None;
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::android::get_stable_device_seed()
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    )))]
     {
         None
     }
@@ -329,80 +378,14 @@ fn license_platform() -> &'static str {
     }
 }
 
-/// 系统版本展示串（≤40 字符），与 platform 一起展示为「macOS · 14.5」。
+/// 系统版本展示串（≤40 字符），与 platform 一起在管理后台展示为「macOS · 14.5」「iOS 18.1」「Android 15」。
 fn os_version_string() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-        {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !v.is_empty() {
-                return format!("macOS {v}");
-            }
-        }
-        "macOS".into()
+    let (_, os_ver) = super::app_control::platform_device_info();
+    let trimmed = os_ver.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+        return trimmed.chars().take(40).collect();
     }
-    #[cfg(target_os = "windows")]
-    {
-        let mut name = "Windows".to_string();
-        let mut ver = String::new();
-        for (key, slot) in [("ProductName", 0usize), ("DisplayVersion", 1usize)] {
-            if let Ok(out) = std::process::Command::new("reg")
-                .args([
-                    "query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                    "/v",
-                    key,
-                ])
-                .output()
-                && let Some(v) = parse_reg_value(&String::from_utf8_lossy(&out.stdout), key)
-            {
-                if slot == 0 {
-                    name = v;
-                } else {
-                    ver = v;
-                }
-            }
-        }
-        if ver.is_empty() {
-            name
-        } else {
-            format!("{name} {ver}")
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
-            if let Some(v) = raw
-                .lines()
-                .find(|l| l.starts_with("PRETTY_NAME="))
-                .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"'))
-            {
-                return v.to_string();
-            }
-        }
-        "Linux".into()
-    }
-    #[cfg(target_os = "ios")]
-    {
-        "iOS".into()
-    }
-    #[cfg(target_os = "android")]
-    {
-        "Android".into()
-    }
-    #[cfg(not(any(
-        target_os = "ios",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "windows",
-        target_os = "linux"
-    )))]
-    {
-        std::env::consts::OS.to_string()
-    }
+    std::env::consts::OS.to_string()
 }
 
 /// 跨进程唯一安装 ID（36 字符标准 UUID v4）——首次启动时生成并落盘
@@ -432,17 +415,28 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// 令牌 licenseRef = sha256(license_key.trim()) 前 8 字节的 16 位小写 hex。
 /// 哈希输入必须与请求体 `license_key` 完全一致：只允许 trim()，
 /// 严禁任何大小写转换（该字段用于确认令牌对应的正是用户输入的那个 Key）。
-fn license_ref(key: &str) -> String {
+pub(crate) fn license_ref(key: &str) -> String {
     let mut h = Sha256::new();
     h.update(key.trim().as_bytes());
     hex_lower(&h.finalize()[..8])
 }
 
-/// 设备名：主机名优先，缺失时用固定值（activate 协议要求 device_name 字段）
+/// 设备名（≤100 字符）：桌面优先主机名，移动端/缺失时使用真实机型标识（如 iPhone16,2 / Google Pixel 8）
 fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
+    let env_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Prism Client".into())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"));
+    if let Some(name) = env_name {
+        return name.chars().take(100).collect();
+    }
+    let (model, _) = super::app_control::platform_device_info();
+    let model = model.trim();
+    if !model.is_empty() && !model.eq_ignore_ascii_case("unknown") {
+        return model.chars().take(100).collect();
+    }
+    "Prism Client".into()
 }
 
 // ---------------- 本地加密缓存 ----------------
@@ -968,6 +962,9 @@ struct ActivateResponse {
     /// 到期时间（ISO8601）：试用 = 到期时间；Pro = 当前计费周期结束；买断 = null
     #[serde(default)]
     expires_at: Option<String>,
+    /// 买断锁定的大版本号（月付/试用为默认值或 null，仅 plan=team 时参与买断版本判断）
+    #[serde(default)]
+    included_major: Option<u32>,
     /// Pro/买断且未被管控 → 允许订阅云端同步
     #[serde(default)]
     sync_available: bool,
@@ -988,15 +985,16 @@ struct StatusResponse {
     #[serde(default)]
     status: String,
     expires_at: Option<String>,
+    /// 验签通过的 signed.payload 中的 expiresAt（Unix 秒），优先于未签名顶层字段
+    #[serde(skip)]
+    expires_at_unix: Option<i64>,
     #[serde(default)]
     max_seats: Option<u32>,
     #[serde(default)]
     used_seats: Option<u32>,
     #[serde(default)]
     sync_available: bool,
-    /// 【APC4 任务1.3】买断锁定的大版本号（非买断为 null）。
-    /// 买断范围判定以前端 runtime（/app/check）为准，此处仅按文档解析透传。
-    #[allow(dead_code)]
+    /// 买断锁定的大版本号（非买断为 null）
     #[serde(default)]
     included_major: Option<u32>,
     /// 该时间之前签发的令牌全部作废（Unix 秒；0 = 从未吊销）
@@ -1011,9 +1009,16 @@ struct StatusResponse {
     /// 【APP48】Alpha 内测授权标记（/license/status 同步返回）
     #[serde(default)]
     alpha: bool,
-    /// 【110.txt】服务端签名信封；缺失表示服务端仍在旧协议，走回退但功能锁降级
+    /// 【110.txt】服务端签名信封；存在时强制 Ed25519 验签并以签名 claims 为权威
     #[serde(default)]
     signed: Option<serde_json::Value>,
+}
+
+impl StatusResponse {
+    fn resolved_expires_at(&self) -> Option<i64> {
+        self.expires_at_unix
+            .or_else(|| self.expires_at.as_deref().and_then(parse_expires_at))
+    }
 }
 
 /// 状态查询失败分类：决定走「清除缓存」还是「离线锁定」
@@ -1187,15 +1192,23 @@ pub fn is_new_revocation(
     srv_rb > issued_at + 5
 }
 
-/// 【APC4 任务1.3 / APC6 修订】isTokenUsable：保留 valid + device_bound +
-/// token_expires_at 三重判定；revoked_before 比较已升级为独立的
-/// `is_new_revocation` 调用（在 verify_remote / recheck_online 中显式触发）。
-/// 本函数仅回答「令牌本身是否自洽」——不处理吊销基线对齐逻辑。
+/// 本地是否处于新激活 15 秒保护窗口（供 app_control 复用，防止重激活瞬间被旧状态误清）
+pub(crate) fn is_in_new_activation_grace(data_dir: &Path) -> bool {
+    load_cache(data_dir)
+        .map(|c| in_new_activation_grace(&c))
+        .unwrap_or(false)
+}
+
+/// 令牌可用性四重判定（严格对齐 api-license-activate.md §2.1 & api-reference.md §7.1.1）：
+/// 1. `valid == true`
+/// 2. `device_bound != Some(false)`
+/// 3. `revoked_before` 存在且 > 0 且 `issued_at > 0` 时要求 `issued_at >= revoked_before`
+/// 4. `token_expires_at > 0` 时要求 `server_time.unwrap_or(now) < token_expires_at`
 pub fn is_token_usable(
     valid: bool,
     device_bound: Option<bool>,
-    _revoked_before: Option<i64>,
-    _issued_at: i64,
+    revoked_before: Option<i64>,
+    issued_at: i64,
     token_expires_at: i64,
     server_time: Option<i64>,
 ) -> bool {
@@ -1203,6 +1216,13 @@ pub fn is_token_usable(
         return false;
     }
     if device_bound == Some(false) {
+        return false;
+    }
+    if let Some(rb) = revoked_before
+        && rb > 0
+        && issued_at > 0
+        && issued_at < rb
+    {
         return false;
     }
     if token_expires_at <= 0 {
@@ -1242,9 +1262,8 @@ async fn fetch_status(
         .map_err(|e| StatusError::Transient(sanitize_license_error(&e.to_string())))?;
     let mut status: StatusResponse = serde_json::from_value(root.clone())
         .map_err(|e| StatusError::Transient(sanitize_license_error(&e.to_string())))?;
-    // 【APC6 任务1.2】若无 signed 信封但顶层 valid=true（扁平 JSON），
-    // 直接采信——这是《License 激活接口对接文档》第 2 节标准格式，
-    // 严禁因此报错或清除本地授权。
+    // 生产服务端返回 signed（kind="status"）时必须严格 Ed25519 验签，
+    // 验签通过后优先采信签名 payload 内的权威字段，防止未签名顶层 JSON 被中间人篡改。
     if let Some(signed) = status.signed.as_ref() {
         let env: crate::core::ed25519_verify::SignedEnvelope =
             serde_json::from_value(signed.clone())
@@ -1253,7 +1272,7 @@ async fn fetch_status(
             device_id(data_dir).map_err(|e| StatusError::Transient(format!("device_id: {e}")))?;
         let install_id_str = get_or_create_install_id(data_dir).unwrap_or_default();
         let now = crate::core::ed25519_verify::unix_now();
-        crate::core::ed25519_verify::verify(
+        let claims = crate::core::ed25519_verify::verify(
             &env,
             &device_id_str,
             &install_id_str,
@@ -1261,23 +1280,53 @@ async fn fetch_status(
             Some("status"),
             now,
         )
-        .map_err(|e| StatusError::Rejected(401, format!("signature_invalid: {e}")))?;
-        // 【ACP7 任务2】席位数据双源：验签通过的 signed.payload 与响应顶层
-        // 都可能携带 used_seats / max_seats（服务端不同版本字段位置不一致）。
-        if let Ok(bytes) = crate::core::ed25519_verify::base64url_no_pad_decode(&env.payload)
-            && let Ok(payload) = serde_json::from_slice::<Value>(&bytes)
-        {
-            let (p_max, p_used) = extract_seat_counts(&payload);
-            status.max_seats = p_max.or(status.max_seats);
-            status.used_seats = p_used.or(status.used_seats);
+        .map_err(|e| {
+            crate::core::logger::warn(
+                crate::core::logger::MOD_PRO,
+                &format!("GET /api/license/status Ed25519 验签失败：{e}"),
+            );
+            StatusError::Rejected(401, format!("signature_invalid: {e}"))
+        })?;
+        if let Some(v) = claims.valid {
+            status.valid = v;
         }
+        if let Some(p) = claims.plan {
+            status.plan = p;
+        }
+        if let Some(st) = claims.status {
+            status.status = st;
+        }
+        if let Some(exp) = claims.expires_at {
+            status.expires_at_unix = Some(exp);
+        }
+        if let Some(sa) = claims.sync_available {
+            status.sync_available = sa;
+        }
+        if let Some(inc) = claims.included_major {
+            status.included_major = Some(inc);
+        }
+        if let Some(rb) = claims.revoked_before {
+            status.revoked_before = Some(rb);
+        }
+        if let Some(db) = claims.device_bound {
+            status.device_bound = Some(db);
+        }
+        if let Some(st) = claims.server_time {
+            status.server_time = Some(st);
+        }
+        if let Some(a) = claims.alpha {
+            status.alpha = a;
+        }
+        let (p_max, p_used) = extract_seat_counts(&claims.extra);
+        status.max_seats = claims.max_seats.or(p_max).or(status.max_seats);
+        status.used_seats = claims.used_seats.or(p_used).or(status.used_seats);
     } else {
         crate::core::logger::info(
             crate::core::logger::MOD_PRO,
             "GET /api/license/status 返回扁平 JSON（无 signed 信封），直接采信",
         );
     }
-    // 顶层与嵌套对象多别名 + devices 数组计数兜底
+    // 顶层与嵌套对象多别名 + devices 数组计数兜底（若签名 payload 未携带 used_seats 则补齐）
     let (r_max, r_used) = extract_seat_counts(&root);
     status.max_seats = status.max_seats.or(r_max);
     status.used_seats = status.used_seats.or(r_used);
@@ -1436,10 +1485,12 @@ pub(crate) fn extract_seat_counts(value: &Value) -> (Option<u32>, Option<u32>) {
 ///
 /// 调用方均已在「服务端认定凭证有效」的前提下调用本函数
 /// （activate 已校验 `ok=true`；status 已校验 `valid=true`）：
-/// - `free` 为合法试用版方案（1 席位，带 expires_at），与 `pro`（订阅）/
-///   `team`（买断）同为「有效授权」，一律映射 active —— 严禁把 free 判为 inactive；
-/// - 服务端 status=expired 或 expires_at 已过 → expired；
-/// - plan 为 team → lifetime（永久），其余 → subscription。
+/// - `free`（试用版）：仅在携带有效未过期 `expires_at` 时映射 `active`（试用期内解锁 Pro，
+///   严禁云端同步与自助解绑）；缺失到期时间的裸 `free` 映射 `inactive`；
+/// - 服务端 status=expired / revoked 或 expires_at 已过 → expired / revoked；
+/// - plan 为 team（非 Alpha）→ lifetime（永久），其余 → subscription；
+/// - 席位数原样透传服务端返回的 `used_seats` / `max_seats`，与管理后台保持 1:1 一致。
+#[allow(clippy::too_many_arguments)]
 fn map_entitlement(
     plan: &str,
     server_status: &str,
@@ -1448,50 +1499,48 @@ fn map_entitlement(
     used_seats: Option<u32>,
     sync_available: bool,
     alpha: bool,
+    included_major: Option<u32>,
 ) -> EntitlementStatus {
-    let expired =
-        server_status == "expired" || expires_at.map(|exp| exp <= now_secs()).unwrap_or(false);
-    // 【APC8 任务4】Free 是基础方案：可正常使用免费功能，但绝不解锁 Pro。
-    // 旧实现把 free 也映射成 active，导致同一用户在不同刷新路径下权益跳变。
-    let status = if expired {
+    let is_team = plan.trim().eq_ignore_ascii_case("team") && !alpha;
+    let is_free = plan.trim().eq_ignore_ascii_case("free");
+    let expired = !is_team
+        && (server_status.eq_ignore_ascii_case("expired")
+            || expires_at.map(|exp| exp <= now_secs()).unwrap_or(false));
+    let revoked = server_status.eq_ignore_ascii_case("revoked");
+    let status = if revoked {
+        "revoked"
+    } else if expired {
         "expired"
-    } else if plan.trim().eq_ignore_ascii_case("free") {
+    } else if is_free && expires_at.is_none() {
+        // 无试用到期时间的裸 free 不解锁 Pro
         "inactive"
     } else {
         "active"
     };
-    // 【ACP7 任务2】席位展示兜底：Alpha 内测恒为 1/1；正式授权 max 缺失按 1，
-    // used 缺失按 1（绝不显示空值导致前端渲染成「? / ?」）。
     let (max_seats, used_seats) = if alpha {
-        (Some(1), Some(1))
+        (max_seats.or(Some(1)), used_seats.or(Some(1)))
     } else {
         let max = max_seats.or(Some(1));
-        let used = used_seats
-            .or(Some(1))
-            .map(|u| max.map(|m| u.min(m)).unwrap_or(u));
+        let used = used_seats.or(Some(1));
         (max, used)
     };
     EntitlementStatus {
         status: status.into(),
         // 【APP48】Alpha 内测授权虽是 plan=pro，但绝不能被渲染成「买断/永久」；
         // 统一按 subscription + 到期时间展示。
-        kind: Some(
-            if plan == "team" && !alpha {
-                "lifetime"
-            } else {
-                "subscription"
-            }
-            .into(),
-        ),
+        kind: Some(if is_team { "lifetime" } else { "subscription" }.into()),
         expires_at,
         source: Some("code".into()),
         last_verified_at: now_secs(),
         plan: (!plan.is_empty()).then(|| plan.to_string()),
         max_seats,
         used_seats,
-        // Alpha 内测授权不包含云端链接同步（服务端亦返回 403 sync_unavailable_for_alpha）
-        sync_available: sync_available && !alpha,
+        // Alpha 内测与试用版均不包含云端链接同步（服务端返回 403 sync_unavailable_for_alpha / subscription_required）
+        sync_available: sync_available && !alpha && !is_free,
         alpha,
+        included_major: if is_team { included_major } else { None },
+        version_in_scope: None,
+        buyout_out_of_scope: false,
     }
 }
 
@@ -1681,8 +1730,8 @@ pub async fn activate(
         );
     }
 
-    // 优先用激活响应自带的 expires_at 与席位数；缺失时 best-effort 拉一次状态补全
-    // （查询失败不影响激活结果，恢复联网后每日同步会修正）
+    // 优先用激活响应自带的 expires_at 与席位数；紧接着拉一次 /api/license/status
+    // 补全实时 used_seats 与 revoked_before 基线（/activate 响应本身不含 used_seats）。
     let initial_max_seats = data.max_seats.or(token_max_seats).or(body_max_seats);
     let initial_used_seats = data.used_seats.or(token_used_seats).or(body_used_seats);
     let mut ent = map_entitlement(
@@ -1693,6 +1742,7 @@ pub async fn activate(
         initial_used_seats,
         data.sync_available,
         data.alpha,
+        data.included_major,
     );
     let now = now_secs();
     let mut baseline_revoked_before: i64 = 0;
@@ -1702,11 +1752,12 @@ pub async fn activate(
             ent = map_entitlement(
                 &s.plan,
                 &s.status,
-                s.expires_at.as_deref().and_then(parse_expires_at),
+                s.resolved_expires_at(),
                 s.max_seats.or(initial_max_seats),
                 s.used_seats.or(initial_used_seats),
                 s.sync_available,
                 s.alpha,
+                s.included_major.or(data.included_major),
             );
             // 【APC6 任务1.1】关键对齐：把 issued_at 对齐为 max(server_time, revoked_before)，
             // 再把 status.revoked_before 记为本机的 baseline_revoked_before。
@@ -1714,16 +1765,14 @@ pub async fn activate(
             // 才会判定为真吊销——彻底根治「重激活后立即掉授权」。
             if let Some(new_rb) = s.revoked_before {
                 baseline_revoked_before = new_rb;
-                // 旧 issued_at（或空值）对齐：至少等于 status.server_time；
-                // 若服务端有历史 revoked_before（例如曾解绑过），对齐到它 + 1s。
                 let align_from = s.server_time.unwrap_or(now).max(new_rb + 1);
                 if final_issued_at <= 0 || final_issued_at < align_from {
                     final_issued_at = align_from;
                 }
-            } else if let Some(st) = s.server_time {
-                if final_issued_at <= 0 {
-                    final_issued_at = st;
-                }
+            } else if let Some(st) = s.server_time
+                && final_issued_at <= 0
+            {
+                final_issued_at = st;
             }
         }
         Ok(_) => {}
@@ -1795,48 +1844,45 @@ pub async fn verify_remote(
 
     match fetch_status(&base, &cache.license, data_dir).await {
         Ok(s) => {
-            // 服务端明确判定凭证无效（停用/删除）→ 清除缓存
+            // 服务端明确判定凭证无效（停用/删除/到期）→ 清除缓存
             if !s.valid {
                 tracing::warn!("license invalid per server (status={})", s.status);
                 clear_cache(data_dir);
                 return Ok(EntitlementStatus::inactive());
             }
-            // 【APC6 任务1.1】吊销判定：三重条件全部成立才清本地
-            // 1) 不在 15 秒新激活保护窗口内
-            // 2) device_bound 明确返回 false
-            // 3) revoked_before 严格大于本地基线且晚于 issued_at + 5s
+            // 本机已被明确解绑（device_bound=false）→ 不在 15s 激活保护期即立即清缓存
             let grace = in_new_activation_grace(&cache);
-            let new_revoke = is_new_revocation(
-                s.revoked_before,
-                cache.baseline_revoked_before,
-                cache.token_issued_at.max(1),
-            );
-            if !grace && (s.device_bound == Some(false) || new_revoke) {
+            if !grace && s.device_bound == Some(false) {
                 tracing::warn!(
-                    "license revoked per server (grace={}, device_bound={:?}, revoked_before={:?}, baseline={})",
-                    grace,
+                    "license unbound per server (device_bound={:?}, revoked_before={:?})",
                     s.device_bound,
                     s.revoked_before,
-                    cache.baseline_revoked_before
                 );
                 clear_cache(data_dir);
                 return Ok(EntitlementStatus::inactive());
             }
-            // 【APC8 任务2】令牌过期不再直接清授权：先静默续期。
-            // 订阅是否有效以 status 的 valid / device_bound / revoked_before 为准；
-            // 只有服务端明确拒绝续期（401/403/404/410）才清除本地授权，
-            // 网络/限流/5xx 一律保留现状，杜绝「令牌到期 = 付费用户掉授权」。
-            if !is_token_usable(
+            // 同授权另一台设备解绑或管理员改档也会推进全授权 revoked_before（token_epoch）：
+            // 本机仍绑定（valid=true 且 device_bound!=false）时，先立即强制调用 /api/license/refresh
+            // 换取新签发令牌；服务端已删除本机记录或收回授权时 /refresh 会立即 401/403 拒绝。
+            let new_revoke = !grace
+                && is_new_revocation(
+                    s.revoked_before,
+                    cache.baseline_revoked_before,
+                    cache.token_issued_at.max(1),
+                );
+            let token_expired = !is_token_usable(
                 true,
                 s.device_bound,
-                s.revoked_before,
+                None,
                 cache.token_issued_at,
                 cache.token_expires_at,
                 s.server_time,
-            ) {
+            );
+            let mut refreshed_after_revoke = false;
+            if new_revoke || token_expired {
                 match refresh_token(data_dir, settings, true).await {
                     Ok(_) => {
-                        // 续期成功后重新加载，避免用旧令牌字段覆盖新令牌
+                        refreshed_after_revoke = true;
                         if let Some(fresh) = load_cache(data_dir) {
                             cache = fresh;
                         }
@@ -1847,26 +1893,32 @@ pub async fn verify_remote(
                         return Ok(EntitlementStatus::inactive());
                     }
                     Err(e) => {
-                        tracing::warn!("license token refresh failed, keep local entitlement: {e}");
+                        tracing::warn!("license token refresh failed: {e}");
+                        if new_revoke {
+                            // 旧令牌已被服务端吊销且暂未能换新，绝不继续按有效放行
+                            return Ok(offline_status(&cache));
+                        }
                     }
                 }
             }
-            let ent = map_entitlement(
+            let mut ent = map_entitlement(
                 &s.plan,
                 &s.status,
-                s.expires_at.as_deref().and_then(parse_expires_at),
+                s.resolved_expires_at(),
                 s.max_seats.or(cache.entitlement.max_seats),
                 s.used_seats.or(cache.entitlement.used_seats),
                 s.sync_available,
                 s.alpha,
+                s.included_major.or(cache.entitlement.included_major),
             );
-            // 同步成功：若服务端返回了新的 revoked_before（非吊销场景：比如只是
-            // 心跳等后台同步读到了更大的基线），顺势更新本地 baseline 保持对齐；
-            // 这样下次 is_new_revocation 对比更准确。
+            // 保留 app_control 下发的买断版本范围判定，避免 /license/status 覆盖清空
+            ent.version_in_scope = cache.entitlement.version_in_scope;
+            ent.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
             let mut new_baseline = cache.baseline_revoked_before;
-            if let Some(rb) = s
-                .revoked_before
-                .filter(|&rb| rb > cache.baseline_revoked_before)
+            if (!new_revoke || refreshed_after_revoke)
+                && let Some(rb) = s
+                    .revoked_before
+                    .filter(|&rb| rb > cache.baseline_revoked_before)
             {
                 new_baseline = rb;
             }
@@ -1928,11 +1980,16 @@ pub async fn verify_remote_forced(
 /// 令牌续期窗口：剩余有效期不足 6 小时即续期（110.txt 协议）。
 pub(crate) const TOKEN_REFRESH_WINDOW_SECS: i64 = 6 * 3600;
 
-/// `POST /api/license/refresh` 请求体（与 status 的凭据口径一致）
+/// `POST /api/license/refresh` 请求体（携带 email 与 platform/os_version 以便历史设备自动补齐面板信息）
 #[derive(Serialize)]
 struct RefreshRequest<'a> {
     license_key: &'a str,
     device_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
+    platform: &'a str,
+    os_version: String,
+    device_name: String,
 }
 
 /// `POST /api/license/refresh` 成功响应（与 activate 同构，token 必返回）
@@ -1948,6 +2005,8 @@ struct RefreshResponse {
     used_seats: Option<u32>,
     #[serde(default)]
     expires_at: Option<String>,
+    #[serde(default)]
+    included_major: Option<u32>,
     #[serde(default)]
     sync_available: bool,
     #[serde(default)]
@@ -2039,9 +2098,14 @@ pub async fn refresh_token(
     let device_id_str = device_id(data_dir).map_err(|e| RefreshError::Transient(e.to_string()))?;
     let install_id =
         get_or_create_install_id(data_dir).map_err(|e| RefreshError::Transient(e.to_string()))?;
+    let email_opt = (!cache.email.trim().is_empty()).then_some(cache.email.trim());
     let body = serde_json::to_value(RefreshRequest {
         license_key: &cache.license,
         device_id: &device_id_str,
+        email: email_opt,
+        platform: license_platform(),
+        os_version: os_version_string(),
+        device_name: device_name(),
     })
     .map_err(|e| RefreshError::Transient(e.to_string()))?;
 
@@ -2116,22 +2180,32 @@ pub async fn refresh_token(
     let ent = if data.plan.trim().is_empty() {
         cache.entitlement.clone()
     } else {
-        map_entitlement(
+        let mut mapped = map_entitlement(
             &data.plan,
             "",
-            data.expires_at.as_deref().and_then(parse_expires_at),
+            claims
+                .expires_at
+                .or_else(|| data.expires_at.as_deref().and_then(parse_expires_at)),
             data.max_seats
                 .or(claims.max_seats)
                 .or(token_max_seats)
                 .or(body_max_seats)
                 .or(cache.entitlement.max_seats),
             data.used_seats
+                .or(claims.used_seats)
                 .or(token_used_seats)
                 .or(body_used_seats)
                 .or(cache.entitlement.used_seats),
-            data.sync_available,
-            data.alpha,
-        )
+            claims.sync_available.unwrap_or(data.sync_available),
+            claims.alpha.unwrap_or(data.alpha),
+            claims
+                .included_major
+                .or(data.included_major)
+                .or(cache.entitlement.included_major),
+        );
+        mapped.version_in_scope = cache.entitlement.version_in_scope;
+        mapped.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
+        mapped
     };
 
     save_cache(
@@ -2166,10 +2240,9 @@ pub async fn ensure_token_fresh(data_dir: &Path, settings: &UserSettings) {
     }
 }
 
-/// 【ACP7 任务2】只同步席位数据（used_seats / max_seats）：
-/// 拉取 `GET /api/license/status`，仅回写两个席位字段，
-/// **绝不修改 status / expires_at / plan** ——即使服务端瞬时报错，
-/// 也不可能因为「刷新名额」把有效授权刷掉（不掉授权的硬性红线）。
+/// 【ACP7 任务2】轻量同步席位与核心权益展示字段（used_seats / max_seats / expires_at / plan / sync_available）：
+/// 拉取 `GET /api/license/status` 并严格 Ed25519 验签，成功时同步最新席位与管理后台变更，
+/// 瞬态失败或未激活返回 None——绝不因网络波动误删本地有效授权。
 pub async fn refresh_seats_only(
     data_dir: &Path,
     settings: &UserSettings,
@@ -2183,28 +2256,67 @@ pub async fn refresh_seats_only(
             return None;
         }
     };
-    if !s.valid {
+    if !s.valid || s.device_bound == Some(false) {
         return None;
     }
-    let (max, used) = if s.alpha || cache.entitlement.alpha {
-        (Some(1), Some(1))
-    } else {
-        (s.max_seats, s.used_seats)
-    };
     let mut ent = cache.entitlement.clone();
-    if let Some(v) = max {
-        ent.max_seats = Some(v);
+    let is_alpha = s.alpha || ent.alpha;
+    if is_alpha {
+        ent.max_seats = s.max_seats.or(Some(1));
+        ent.used_seats = s.used_seats.or(Some(1));
+    } else {
+        if let Some(v) = s.max_seats {
+            ent.max_seats = Some(v);
+        }
+        if let Some(v) = s.used_seats {
+            ent.used_seats = Some(v);
+        } else if ent.max_seats.is_some() && ent.used_seats.is_none() {
+            ent.used_seats = Some(1);
+        }
     }
-    if let Some(v) = used {
-        let v = ent.max_seats.map(|m| v.min(m)).unwrap_or(v);
-        ent.used_seats = Some(v);
+    if !s.plan.trim().is_empty() {
+        ent.plan = Some(s.plan.clone());
+        let is_team = s.plan.trim().eq_ignore_ascii_case("team") && !is_alpha;
+        let is_free = s.plan.trim().eq_ignore_ascii_case("free");
+        ent.kind = Some(if is_team { "lifetime" } else { "subscription" }.into());
+        ent.sync_available = s.sync_available && !is_alpha && !is_free;
+        if is_team {
+            ent.included_major = s.included_major.or(ent.included_major);
+            ent.expires_at = None;
+        } else if let Some(exp) = s.resolved_expires_at() {
+            ent.expires_at = Some(exp);
+        }
+    } else if let Some(exp) = s.resolved_expires_at() {
+        ent.expires_at = Some(exp);
     }
-    if ent.max_seats.is_some() && ent.used_seats.is_none() {
-        ent.used_seats = Some(1);
-    }
+    ent.alpha = is_alpha;
+    ent.last_verified_at = now_secs();
     cache.entitlement = ent.clone();
+    cache.max_seen_unix = cache.max_seen_unix.max(ent.last_verified_at);
     let _ = save_cache(data_dir, &cache);
     Some(ent)
+}
+
+/// 将 app_control 权威 runtime 同步出的权益变更持久化回 license.dat，
+/// 避免重启或下一次缓存读取回退到旧 plan / expires_at / buyout_out_of_scope。
+pub(crate) fn sync_cache_from_runtime(data_dir: &Path, ent: &EntitlementStatus) {
+    let Some(mut cache) = load_cache(data_dir) else {
+        return;
+    };
+    cache.entitlement.plan = ent.plan.clone();
+    cache.entitlement.kind = ent.kind.clone();
+    cache.entitlement.status = ent.status.clone();
+    cache.entitlement.expires_at = ent.expires_at;
+    cache.entitlement.max_seats = ent.max_seats.or(cache.entitlement.max_seats);
+    cache.entitlement.used_seats = ent.used_seats.or(cache.entitlement.used_seats);
+    cache.entitlement.sync_available = ent.sync_available;
+    cache.entitlement.alpha = ent.alpha;
+    cache.entitlement.included_major = ent.included_major;
+    cache.entitlement.version_in_scope = ent.version_in_scope;
+    cache.entitlement.buyout_out_of_scope = ent.buyout_out_of_scope;
+    cache.entitlement.last_verified_at = ent.last_verified_at;
+    cache.max_seen_unix = cache.max_seen_unix.max(now_secs());
+    let _ = save_cache(data_dir, &cache);
 }
 
 /// 每天首次启动时与服务器同步授权；当天内已同步则只读本地加密缓存，不再联网。
@@ -2442,7 +2554,7 @@ pub async fn recheck_online(
     data_dir: &Path,
     settings: &UserSettings,
 ) -> Result<(EntitlementStatus, Option<String>)> {
-    let Some(cache) = load_cache(data_dir) else {
+    let Some(mut cache) = load_cache(data_dir) else {
         return Ok((EntitlementStatus::inactive(), None));
     };
     let base = server_base(settings);
@@ -2460,55 +2572,116 @@ pub async fn recheck_online(
             // 【APC6 任务1.2】Fail-Open：非 403/404/410 的 4xx 一律保留本地授权
             if matches!(code, 403 | 404 | 410) {
                 tracing::warn!("license recheck rejected (HTTP {code}): {msg}");
+                let was_alpha = cache.entitlement.alpha;
                 clear_cache(data_dir);
-                return Ok((EntitlementStatus::inactive(), Some("expired".into())));
+                let reason = if was_alpha {
+                    "alpha_expired"
+                } else {
+                    "expired"
+                };
+                return Ok((EntitlementStatus::inactive(), Some(reason.into())));
             }
             tracing::debug!("license recheck Rejected HTTP {code}, fail-open keep local");
             return Ok((cache.entitlement.clone(), None));
         }
     };
 
+    let alpha = s.alpha || cache.entitlement.alpha;
+
     if !s.valid {
         clear_cache(data_dir);
-        return Ok((EntitlementStatus::inactive(), Some("expired".into())));
-    }
-
-    // 【APC6 任务1.1 + 1.2】吊销三重判定：保护期内 / 非新吊销 / 非解绑 → 不杀本地
-    let grace = in_new_activation_grace(&cache);
-    let new_revoke = is_new_revocation(
-        s.revoked_before,
-        cache.baseline_revoked_before,
-        cache.token_issued_at.max(1),
-    );
-    let should_revoke = !grace && (s.device_bound == Some(false) || new_revoke);
-
-    if should_revoke {
-        clear_cache(data_dir);
-        let unbound = s.device_bound == Some(false);
-        let alpha = s.alpha || cache.entitlement.alpha;
-        let reason = if unbound {
+        let reason = if s.device_bound == Some(false) {
             if alpha { "alpha_unbound" } else { "unbound" }
-        } else if s.status == "expired" {
-            if alpha { "alpha_expired" } else { "expired" }
+        } else if alpha {
+            "alpha_expired"
         } else {
             "expired"
         };
         return Ok((EntitlementStatus::inactive(), Some(reason.into())));
     }
 
-    let ent = map_entitlement(
+    // 15 秒新激活保护窗口外，若服务端明确回报 device_bound=false → 本机已被解绑，立即清除
+    let grace = in_new_activation_grace(&cache);
+    if !grace && s.device_bound == Some(false) {
+        clear_cache(data_dir);
+        let reason = if alpha { "alpha_unbound" } else { "unbound" };
+        return Ok((EntitlementStatus::inactive(), Some(reason.into())));
+    }
+
+    // 同授权其他设备解绑或管理员调整档位也会推进 revoked_before：
+    // 本机仍绑定（valid=true 且 device_bound!=false）时立即强制 /api/license/refresh 换新令牌；
+    // 若服务端已撤销/解绑则 /refresh 立即拒绝（401/403/404）并清除本机授权。
+    let new_revoke = !grace
+        && is_new_revocation(
+            s.revoked_before,
+            cache.baseline_revoked_before,
+            cache.token_issued_at.max(1),
+        );
+    let token_expired = !is_token_usable(
+        true,
+        s.device_bound,
+        None,
+        cache.token_issued_at,
+        cache.token_expires_at,
+        s.server_time,
+    );
+    let mut refreshed_after_revoke = false;
+    if new_revoke || token_expired {
+        match refresh_token(data_dir, settings, true).await {
+            Ok(_) => {
+                refreshed_after_revoke = true;
+                if let Some(fresh) = load_cache(data_dir) {
+                    cache = fresh;
+                }
+            }
+            Err(RefreshError::Rejected(code, msg)) => {
+                tracing::warn!("license recheck refresh rejected (HTTP {code}): {msg}");
+                clear_cache(data_dir);
+                let reason = if s.status.eq_ignore_ascii_case("expired") {
+                    if alpha { "alpha_expired" } else { "expired" }
+                } else if alpha {
+                    "alpha_unbound"
+                } else {
+                    "unbound"
+                };
+                return Ok((EntitlementStatus::inactive(), Some(reason.into())));
+            }
+            Err(e) => {
+                tracing::warn!("license recheck refresh transient error: {e}");
+                if new_revoke {
+                    return Ok((offline_status(&cache), None));
+                }
+            }
+        }
+    } else if token_needs_refresh(
+        cache.token_expires_at,
+        s.server_time.unwrap_or_else(now_secs),
+    ) {
+        // 令牌剩余不足 6 小时：顺带静默续期，保持离线验签连续有效
+        if refresh_token(data_dir, settings, false).await.is_ok()
+            && let Some(fresh) = load_cache(data_dir)
+        {
+            cache = fresh;
+        }
+    }
+
+    let mut ent = map_entitlement(
         &s.plan,
         &s.status,
-        s.expires_at.as_deref().and_then(parse_expires_at),
+        s.resolved_expires_at(),
         s.max_seats.or(cache.entitlement.max_seats),
         s.used_seats.or(cache.entitlement.used_seats),
         s.sync_available,
         s.alpha,
+        s.included_major.or(cache.entitlement.included_major),
     );
+    ent.version_in_scope = cache.entitlement.version_in_scope;
+    ent.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
     let mut new_baseline = cache.baseline_revoked_before;
-    if let Some(rb) = s
-        .revoked_before
-        .filter(|&rb| rb > cache.baseline_revoked_before)
+    if (!new_revoke || refreshed_after_revoke)
+        && let Some(rb) = s
+            .revoked_before
+            .filter(|&rb| rb > cache.baseline_revoked_before)
     {
         new_baseline = rb;
     }
@@ -2557,12 +2730,14 @@ mod tests {
             expires_at: Some(expires_at),
             source: Some("code".into()),
             last_verified_at: 0,
-            // 【APC8 任务4】测试基线使用付费方案；Free 方案由专门用例验证「不解锁 Pro」
             plan: Some("pro".into()),
             max_seats: Some(1),
             used_seats: Some(1),
             sync_available: false,
             alpha: false,
+            included_major: None,
+            version_in_scope: None,
+            buyout_out_of_scope: false,
         }
     }
 
@@ -2612,18 +2787,48 @@ mod tests {
         assert_eq!(offline_status(&cache).status, "expired");
     }
 
-    /// 【APC8 任务4】Free 方案即使 status=active 也绝不解锁 Pro
+    /// 试用版（free + 有效 expires_at）在试用期内解锁但禁用云端同步；
+    /// 缺失到期时间的裸 free / basic / 超出买断版本范围一律不解锁 Pro
     #[test]
-    fn free_plan_never_unlocks_pro() {
-        let mut ent = trial(now_secs() + 3600);
-        ent.status = "active".into();
-        ent.plan = Some("free".into());
-        assert!(!ent.plan_allows_pro());
-        assert!(!ent.is_unlocked());
-        ent.plan = Some("PRO".into());
-        assert!(ent.is_unlocked());
-        ent.plan = None;
-        assert!(ent.is_unlocked());
+    fn free_plan_trial_vs_bare_free_and_buyout_scope() {
+        let future = now_secs() + 3600;
+        // 裸 free（无试用到期时间）：绝不解锁 Pro
+        let mut bare_free = trial(future);
+        bare_free.status = "active".into();
+        bare_free.plan = Some("free".into());
+        bare_free.expires_at = None;
+        assert!(!bare_free.plan_allows_pro());
+        assert!(!bare_free.is_unlocked());
+
+        // 有效试用版（free + 未来 expires_at）：试用期内允许 Pro，但禁用云同步
+        let active_trial = map_entitlement(
+            "free",
+            "active",
+            Some(future),
+            Some(1),
+            Some(1),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(active_trial.status, "active");
+        assert!(active_trial.is_unlocked());
+        assert!(!active_trial.sync_available, "试用版不得开启云端同步");
+
+        // 买断超版本范围：即使 status=active 也必须锁定 Pro
+        let mut buyout = map_entitlement(
+            "team",
+            "active",
+            None,
+            Some(3),
+            Some(2),
+            true,
+            false,
+            Some(1),
+        );
+        assert!(buyout.is_unlocked());
+        buyout.buyout_out_of_scope = true;
+        assert!(!buyout.is_unlocked(), "买断超出版本范围必须锁定 Pro 功能");
     }
 
     #[test]
@@ -2713,6 +2918,7 @@ mod tests {
             Some(1),
             true, // 服务端即便返回可同步，Alpha 也必须关闭
             true,
+            None,
         );
         assert_eq!(ent.kind.as_deref(), Some("subscription"));
         assert!(ent.alpha, "alpha 标记必须保真传给前端");
@@ -2820,14 +3026,14 @@ mod tests {
             exp,
             None
         ));
-        // 3) 令牌早于吊销时间
+        // 3) 令牌早于吊销时间（用未来的 server_time 验证确实由 revoked_before 触发而非过期触发）
         assert!(!is_token_usable(
             true,
             Some(true),
             Some(issued + 1),
             issued,
             exp,
-            None
+            Some(issued + 60)
         ));
         // 4) 令牌自身过期（以服务端时间校正）
         assert!(!is_token_usable(
@@ -2938,7 +3144,7 @@ mod tests {
         assert_eq!(extract_seat(&alias, USED_SEAT_KEYS), Some(2));
         assert_eq!(extract_seat(&alias, MAX_SEAT_KEYS), Some(3));
 
-        let mut ent = map_entitlement("pro", "active", None, Some(3), Some(2), true, false);
+        let mut ent = map_entitlement("pro", "active", None, Some(3), Some(2), true, false, None);
         assert_eq!(ent.max_seats, Some(3));
         assert_eq!(ent.used_seats, Some(2));
 
@@ -2950,7 +3156,7 @@ mod tests {
         assert_eq!((ent.max_seats, ent.used_seats), (Some(5), Some(2)));
 
         // Alpha 内测恒为 1/1
-        let mut alpha = map_entitlement("pro", "active", None, Some(3), Some(2), false, true);
+        let mut alpha = map_entitlement("pro", "active", None, Some(1), Some(1), false, true, None);
         crate::core::app_control::merge_runtime_seats(&mut alpha, None);
         assert_eq!((alpha.max_seats, alpha.used_seats), (Some(1), Some(1)));
     }
@@ -2976,7 +3182,7 @@ mod tests {
         });
         assert_eq!(extract_seat_counts(&active_alias), (Some(5), Some(2)));
 
-        let mut ent = map_entitlement("pro", "active", None, Some(3), Some(1), true, false);
+        let mut ent = map_entitlement("pro", "active", None, Some(3), Some(1), true, false, None);
         crate::core::app_control::merge_runtime_seats_full(&mut ent, Some(3), Some(2));
         assert_eq!((ent.max_seats, ent.used_seats), (Some(3), Some(2)));
         // 解绑后服务端同步回 1/3，必须实时回落

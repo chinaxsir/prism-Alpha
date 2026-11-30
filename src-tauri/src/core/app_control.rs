@@ -33,6 +33,9 @@ pub struct AppCheckRequest {
     pub app_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub license_key: Option<String>,
+    /// Alpha 内测 Key 显式声明（app-control-api.md §1；同时保留在 license_key 兼容）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha_license_key: Option<String>,
     /// 36 字符 UUID v4（首次安装生成；卸载重装变新值）
     pub install_id: String,
     /// 64 位小写 hex SHA-256 硬件指纹（同机重装不变，跨安装一致）
@@ -49,6 +52,9 @@ pub struct RuntimePerception {
     #[serde(default)]
     pub subscription_active: Option<bool>,
     pub expires_at: Option<String>,
+    /// 验签通过的 signed.payload 中的 expiresAt（Unix 秒），优先于未签名字符串
+    #[serde(skip)]
+    pub expires_at_unix: Option<i64>,
     #[serde(default)]
     pub max_seats: Option<u32>,
     /// 已用席位数（若服务端 /api/app/check 或 /heartbeat 下发则直接实时同步）
@@ -61,7 +67,7 @@ pub struct RuntimePerception {
     /// 官网授权可覆盖的最新主版本号（如 4 表示买断 1~4 都有效）
     #[serde(default)]
     pub included_major: Option<u32>,
-    /// 当前 APP 主版本号（客户端按 CARGO_PKG_VERSION 拆）；可由服务端覆盖
+    /// 服务端当前最新大版本号
     #[serde(default)]
     pub current_major: Option<u32>,
     /// 当前 APP 是否在买断版本范围内：
@@ -89,6 +95,14 @@ impl RuntimePerception {
         let (e_max, e_used) = license::extract_seat_counts(&extra_val);
         (self.max_seats.or(e_max), self.used_seats.or(e_used))
     }
+
+    pub(crate) fn resolved_expires_at(&self) -> Option<i64> {
+        self.expires_at_unix.or_else(|| {
+            self.expires_at
+                .as_deref()
+                .and_then(license::parse_expires_at)
+        })
+    }
 }
 
 /// check/heartbeat 响应
@@ -108,13 +122,12 @@ pub struct ControlResponse {
     pub signed: Option<crate::core::ed25519_verify::SignedEnvelope>,
 }
 
-/// 【APC8 任务5】把 app_policy 签名 payload 收敛为权威 runtime。
+/// 【APC8 任务5 / 生产对齐】把 app_policy 签名 payload 收敛为权威 runtime。
 ///
 /// 规则：
-/// - 数值/布尔字段只从签名 payload 读取；
-/// - `expires_at` 是字符串类型，仅当未签名字段的解析结果与签名里的
-///   Unix 秒**完全一致**时才透传，否则丢弃（不接受无签名背书的字符串）；
-/// - `device_bound` / `version_in_scope` / `alpha` / `used_seats` 只从签名 payload 读取。
+/// - 全部权威字段直接从验签通过的 `TokenPayload` 读取（已兼容生产 camelCase 与 snake_case）；
+/// - `expires_at_unix` 直接承接签名 payload 中已解析的 Unix 秒，不依赖未签名顶层字段；
+/// - `device_bound` / `version_in_scope` / `alpha` / `used_seats` 严格仅认签名 payload。
 fn policy_runtime(
     payload: &crate::core::ed25519_verify::TokenPayload,
     unsigned: Option<&RuntimePerception>,
@@ -131,16 +144,14 @@ fn policy_runtime(
         plan: payload.plan.clone(),
         subscription_active: payload.subscription_active,
         expires_at,
+        expires_at_unix: payload.expires_at,
         max_seats: payload.max_seats.or(p_max),
-        used_seats: p_used,
-        device_bound: extra.get("device_bound").and_then(|v| v.as_bool()),
+        used_seats: payload.used_seats.or(p_used),
+        device_bound: payload.device_bound,
         included_major: payload.included_major,
         current_major: payload.current_major,
-        version_in_scope: extra.get("version_in_scope").and_then(|v| v.as_bool()),
-        alpha: extra
-            .get("alpha")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        version_in_scope: payload.version_in_scope,
+        alpha: payload.alpha.unwrap_or(false),
         extra: serde_json::Map::new(),
     }
 }
@@ -290,18 +301,24 @@ fn decide_revoke(runtime: &RuntimePerception) -> Option<&'static str> {
     None
 }
 
-/// 【APC4 任务4】买断版本范围判定（纯函数，便于单测）：
+/// 【APC4 任务4 / 对齐 client-buyout-version-management.md】买断版本范围判定（纯函数）：
 /// 仅买断方案（buyout/team）有意义；`version_in_scope` 显式给出时直接采信，
-/// 缺失时对比 current_major / included_major，字段任一缺失一律视为在范围内。
+/// 缺失时用**本机安装版本主版本号**对比 `included_major`（绝不用服务端最新大版本误锁旧版用户）。
 fn buyout_out_of_scope(runtime: &RuntimePerception) -> bool {
-    if !matches!(runtime.plan.as_deref(), Some("buyout") | Some("team")) {
+    buyout_out_of_scope_for_major(runtime, app_major())
+}
+
+fn buyout_out_of_scope_for_major(
+    runtime: &RuntimePerception,
+    installed_major: Option<u32>,
+) -> bool {
+    if !matches!(runtime.plan.as_deref(), Some("buyout") | Some("team")) || runtime.alpha {
         return false;
     }
     if let Some(v) = runtime.version_in_scope {
         return !v;
     }
-    let current = runtime.current_major.or_else(app_major);
-    match (current, runtime.included_major) {
+    match (installed_major, runtime.included_major) {
         (Some(cur), Some(inc)) => cur > inc,
         _ => false,
     }
@@ -315,7 +332,7 @@ fn app_major() -> Option<u32> {
 /// 根据权威 runtime 执行授权级熔断 + 买断版本范围降级
 /// （client-runtime-perception.md §3 与 client-buyout-version-management.md §4 合并入口）。
 /// 返回 Some((revoked, message)) 表示发生了授权级动作；买断超出范围（不剥夺授权，
-/// 只弹升级引导）走独立的 buyout_upgrade 标志，由前端区分处理。
+/// 只锁定 Pro 并弹升级引导）写入 `ent.buyout_out_of_scope = true` 并走独立的 `buyout://upgrade`。
 pub fn apply_runtime(
     app: &AppHandle,
     state: &AppState,
@@ -325,41 +342,67 @@ pub fn apply_runtime(
     persist_runtime(data_dir, runtime);
 
     let is_unbound = runtime.device_bound == Some(false);
+    let in_grace = license::is_in_new_activation_grace(data_dir);
 
-    // ---------- 买断超出版本范围（不剥夺授权，只弹升级引导）----------
-    // 客户端兜底：若服务端没给 version_in_scope，则对比 current_major vs included_major
+    // ---------- 买断超出版本范围（不剥夺授权，锁定 Pro + 弹升级引导）----------
     let buyout_upgrade_hint = buyout_out_of_scope(runtime);
 
     if buyout_upgrade_hint {
-        // 【APC8 任务4】买断超出版本范围：基础功能与 VPN 继续可用，
-        // 但 Pro 高级功能受限（关闭 Pro 专属开关），并按主版本一次性弹升级引导。
-        // 绝不剥夺授权，也不停止内核。
+        // 买断超出版本范围：基础功能与 VPN 继续可用，
+        // 但 Pro 高级功能受限（关闭 Pro 专属开关 + entitlement.buyout_out_of_scope=true），
+        // 并按主版本一次性弹升级引导；绝不剥夺授权，也不停止内核。
         let had_pro_kernel = has_active_pro_kernel_features(state);
         disable_pro_switches(state);
         spawn_reload_to_strip_pro_if_needed(app, state, had_pro_kernel);
         emit_buyout_upgrade(app, runtime);
     }
 
-    let Some(reason) = decide_revoke(runtime) else {
+    let (was_active, was_alpha, was_free_trial) = {
+        let ent = state.entitlement.read();
+        (
+            ent.status.eq_ignore_ascii_case("active"),
+            ent.alpha,
+            ent.plan.as_deref() == Some("free") && ent.expires_at.is_some(),
+        )
+    };
+
+    // 15 秒新激活保护窗口内禁止因服务端旧态误杀刚激活的本机授权
+    let revoke_reason = if in_grace {
+        None
+    } else if let Some(r) = decide_revoke(runtime) {
+        Some(r)
+    } else if was_active && runtime.plan.is_none() {
+        // 本机原为激活态（例如 Alpha 内测到期后服务端退回 plan=null 未激活态）
+        Some(if was_alpha {
+            REVOKE_ALPHA_EXPIRED
+        } else {
+            REVOKE_EXPIRED
+        })
+    } else if was_free_trial
+        && runtime.plan.as_deref() == Some("free")
+        && runtime.subscription_active == Some(false)
+    {
+        // 试用版到期（client-buyout-version-management.md §0）
+        Some(REVOKE_EXPIRED)
+    } else {
+        None
+    };
+
+    let Some(reason) = revoke_reason else {
         clear_revoke_reason(data_dir);
-        sync_entitlement_from_runtime(state, runtime);
+        sync_entitlement_from_runtime(state, data_dir, runtime, buyout_upgrade_hint);
         return None;
     };
 
     let (zh, en) = revoke_message(reason);
     persist_revoke_reason(data_dir, reason);
 
-    let was_active = state
-        .entitlement
-        .read()
-        .status
-        .eq_ignore_ascii_case("active");
     if !was_active {
         emit_revoked(app, reason, zh, en, None);
         return Some((true, zh.to_string()));
     }
 
-    let entitlement = if is_unbound {
+    let entitlement = if is_unbound || (was_alpha && runtime.plan.is_none()) {
         license::deactivate(data_dir)
     } else {
         license::mark_expired(data_dir).unwrap_or_else(EntitlementStatus::inactive)
@@ -387,13 +430,8 @@ static BUYOUT_UPGRADE_SHOWN: std::sync::Mutex<Option<u32>> = std::sync::Mutex::n
 /// 广播 `buyout://upgrade`：买断用户超出版本范围时提示一次；
 /// 与 revoked 互斥（版本超出不等于授权剥夺），基础 VPN 继续可用、Pro 受限。
 pub fn emit_buyout_upgrade(app: &AppHandle, runtime: &RuntimePerception) {
-    let major = runtime.current_major.unwrap_or_else(|| {
-        env!("CARGO_PKG_VERSION")
-            .split('.')
-            .next()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    });
+    let major = app_major().or(runtime.current_major).unwrap_or(0);
+    let latest_major = runtime.current_major.unwrap_or(major);
     // 同一目标主版本只提示一次（跨重启不去重，但绝不按心跳频率重复）
     {
         let Ok(mut shown) = BUYOUT_UPGRADE_SHOWN.lock() else {
@@ -415,6 +453,7 @@ pub fn emit_buyout_upgrade(app: &AppHandle, runtime: &RuntimePerception) {
         "buyout://upgrade",
         &serde_json::json!({
             "current_major": major,
+            "latest_major": latest_major,
             "included_major": included,
             "version_in_scope": runtime.version_in_scope,
             "zh": zh,
@@ -488,7 +527,12 @@ pub fn emit_revoked(
     );
 }
 
-fn sync_entitlement_from_runtime(state: &AppState, runtime: &RuntimePerception) {
+fn sync_entitlement_from_runtime(
+    state: &AppState,
+    data_dir: &std::path::Path,
+    runtime: &RuntimePerception,
+    buyout_out_of_scope: bool,
+) {
     let mut ent = state.entitlement.read().clone();
     // 【APP48 任务6】runtime.alpha 需保真：内测授权 plan 可能也是 pro/team，
     // 但绝不能渲染成买断/永久，且必须关闭云端同步。
@@ -503,43 +547,53 @@ fn sync_entitlement_from_runtime(state: &AppState, runtime: &RuntimePerception) 
         ent.kind = None;
         ent.status = "inactive".into();
         ent.sync_available = false;
+        ent.included_major = None;
+        ent.version_in_scope = None;
+        ent.buyout_out_of_scope = false;
         ent.last_verified_at = license::now_secs();
         state.apply_entitlement(ent);
         return;
     };
+    let is_team = plan.eq_ignore_ascii_case("team") && !ent.alpha;
+    let is_free = plan.eq_ignore_ascii_case("free");
     ent.plan = Some(plan.clone());
-    ent.kind = Some(
-        if plan == "team" && !ent.alpha {
-            "lifetime"
-        } else {
-            "subscription"
-        }
-        .into(),
-    );
+    ent.kind = Some(if is_team { "lifetime" } else { "subscription" }.into());
+    ent.included_major = if is_team {
+        runtime.included_major.or(ent.included_major)
+    } else {
+        None
+    };
+    ent.version_in_scope = runtime.version_in_scope;
+    ent.buyout_out_of_scope = buyout_out_of_scope;
     // 【ACP7 任务2】runtime 明确返回 max_seats / used_seats 时立即实时更新；
     // 缺失时保留 /api/license/status 同步下来的实时值，严禁被清空成 None。
     let (rt_max, rt_used) = runtime.extracted_seats();
     merge_runtime_seats_full(&mut ent, rt_max, rt_used);
-    if let Some(exp_str) = runtime.expires_at.as_deref()
-        && let Some(exp) = license::parse_expires_at(exp_str)
-    {
+    if is_team {
+        ent.expires_at = None;
+    } else if let Some(exp) = runtime.resolved_expires_at() {
         ent.expires_at = Some(exp);
     }
-    // 【APC 任务3】服务端 runtime 是权威来源：
-    // - Free（plan=free）保留方案展示但绝不解锁 Pro；
-    // - 其余有效方案（pro/team/alpha）把旧的 expired/inactive 状态修正为 active，
-    //   否则续费成功后客户端仍会停留在锁定状态。
-    if plan == "free" {
-        ent.status = "inactive".into();
-        // Free 不含云端同步权益
+    if is_free {
+        // 试用版（plan=free）：不含云端同步权益；仅在持有有效未过期试用到期时间且
+        // subscription_active != Some(false) 时保持 active，否则回落 inactive 并关闭 Pro 开关。
         ent.sync_available = false;
-        // 【APC8 任务4】方案回落到 Free 时同步关闭 Pro 专属开关，
-        // 避免磁盘上的旧开关在下次启动时被重新打开。幂等：已关闭时不重复写盘。
-        disable_pro_switches(state);
+        let active_trial = runtime.subscription_active != Some(false)
+            && ent
+                .expires_at
+                .map(|exp| exp > license::now_secs())
+                .unwrap_or(false);
+        if active_trial {
+            ent.status = "active".into();
+        } else {
+            ent.status = "inactive".into();
+            disable_pro_switches(state);
+        }
     } else if !ent.status.eq_ignore_ascii_case("active") {
         ent.status = "active".into();
     }
     ent.last_verified_at = license::now_secs();
+    license::sync_cache_from_runtime(data_dir, &ent);
     state.apply_entitlement(ent);
 }
 
@@ -563,15 +617,14 @@ pub(crate) fn merge_runtime_seats_full(
         ent.max_seats = Some(max);
     }
     if ent.alpha {
-        ent.max_seats = Some(1);
-        ent.used_seats = Some(1);
+        ent.max_seats = runtime_max_seats.or(Some(1));
+        ent.used_seats = runtime_used_seats.or(Some(1));
     } else {
         if ent.max_seats.is_none() {
             ent.max_seats = Some(1);
         }
         if let Some(used) = runtime_used_seats {
-            let clamped = ent.max_seats.map(|m| used.min(m)).unwrap_or(used);
-            ent.used_seats = Some(clamped);
+            ent.used_seats = Some(used);
         } else if ent.used_seats.is_none() {
             ent.used_seats = Some(1);
         }
@@ -694,6 +747,11 @@ fn platform_name() -> &'static str {
     }
 }
 
+/// (device_model, os_version)——仅系统/机型名称，非设备唯一标识（供 app_control 与 license 复用）
+pub(crate) fn platform_device_info() -> (String, String) {
+    device_info()
+}
+
 /// (device_model, os_version)——仅系统/机型名称，非设备唯一标识
 fn device_info() -> (String, String) {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -706,19 +764,27 @@ fn device_info() -> (String, String) {
     }
     #[cfg(target_os = "windows")]
     {
-        ("Windows PC".to_string(), windows_os_version())
+        (windows_device_model(), windows_os_version())
     }
     #[cfg(target_os = "linux")]
     {
-        ("Linux PC".to_string(), "Linux".to_string())
+        ("Linux PC".to_string(), linux_os_version())
     }
 }
 
-/// Apple 平台：sysctl 读取机型标识（如 iPhone15,3 / arm64）与产品版本（如 18.1）
+/// Apple 平台：
+/// - iOS：sysctl `hw.machine`（如 `iPhone16,2`）+ `iOS <kern.osproductversion>`
+/// - macOS：sysctl `hw.model`（如 `Mac14,10`，避免 `hw.machine` 在 Apple Silicon 上只返 `arm64`）
+///   + `macOS <kern.osproductversion>`（对齐 app-control-api.md §5）
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn apple_device_info() -> (String, String) {
     unsafe {
-        let model = sysctl_string(b"hw.machine").unwrap_or_else(|| "unknown".into());
+        #[cfg(target_os = "macos")]
+        let model = sysctl_string(b"hw.model")
+            .or_else(|| sysctl_string(b"hw.machine"))
+            .unwrap_or_else(|| "Mac".into());
+        #[cfg(target_os = "ios")]
+        let model = sysctl_string(b"hw.machine").unwrap_or_else(|| "iPhone".into());
         let version = sysctl_string(b"kern.osproductversion").unwrap_or_else(|| "unknown".into());
         let prefix = if cfg!(target_os = "ios") {
             "iOS "
@@ -763,7 +829,7 @@ unsafe fn sysctl_string(name: &[u8]) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Android：__system_property_get 读取系统属性（机型/系统版本）
+/// Android：__system_property_get 读取系统属性（厂商 + 机型，如 `Google Pixel 8`；系统 `Android 15`）
 #[cfg(target_os = "android")]
 fn android_device_info() -> (String, String) {
     use std::ffi::CStr;
@@ -782,20 +848,26 @@ fn android_device_info() -> (String, String) {
             }
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         };
-        let release = prop(b"ro.build.version.release");
-        let manufacturer = prop(b"ro.product.manufacturer");
-        let model = prop(b"ro.product.model");
-        let model = if model.is_empty() {
-            manufacturer
-        } else {
-            model
+        let release = prop(b"ro.build.version.release").trim().to_string();
+        let manufacturer = prop(b"ro.product.manufacturer").trim().to_string();
+        let model = prop(b"ro.product.model").trim().to_string();
+        let full_model = match (manufacturer.is_empty(), model.is_empty()) {
+            (true, true) => "Android".to_string(),
+            (false, true) => manufacturer,
+            (true, false) => model,
+            (false, false) => {
+                if model
+                    .to_ascii_lowercase()
+                    .starts_with(&manufacturer.to_ascii_lowercase())
+                {
+                    model
+                } else {
+                    format!("{manufacturer} {model}")
+                }
+            }
         };
         (
-            if model.is_empty() {
-                "Android".into()
-            } else {
-                model
-            },
+            full_model,
             if release.is_empty() {
                 "Android".into()
             } else {
@@ -805,7 +877,50 @@ fn android_device_info() -> (String, String) {
     }
 }
 
-/// Windows：RtlGetVersion 判别 Win10 / Win11（版本号都是 10.0，以 build 区分）
+/// Linux：读取 /etc/os-release PRETTY_NAME
+#[cfg(target_os = "linux")]
+fn linux_os_version() -> String {
+    if let Ok(raw) = std::fs::read_to_string("/etc/os-release")
+        && let Some(v) = raw
+            .lines()
+            .find(|l| l.starts_with("PRETTY_NAME="))
+            .map(|l| l.trim_start_matches("PRETTY_NAME=").trim_matches('"'))
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_string();
+    }
+    "Linux".into()
+}
+
+/// Windows：读取注册表 BIOS SystemProductName（如 Precision 5680），缺失时兜底 Windows PC
+#[cfg(target_os = "windows")]
+fn windows_device_model() -> String {
+    if let Ok(out) = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\HARDWARE\DESCRIPTION\System\BIOS",
+            "/v",
+            "SystemProductName",
+        ])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().find(|l| l.contains("SystemProductName"))
+            && let Some((_, rest)) = line.split_once("REG_SZ")
+        {
+            let val = rest.trim();
+            if !val.is_empty()
+                && !val.eq_ignore_ascii_case("System Product Name")
+                && !val.eq_ignore_ascii_case("To Be Filled By O.E.M.")
+            {
+                return val.chars().take(64).collect();
+            }
+        }
+    }
+    "Windows PC".into()
+}
+
+/// Windows：RtlGetVersion 判别 Win10 / Win11 并附带 DisplayVersion（如 Windows 11 23H2）
 #[cfg(target_os = "windows")]
 fn windows_os_version() -> String {
     #[repr(C)]
@@ -831,13 +946,31 @@ fn windows_os_version() -> String {
     };
     // SAFETY: 结构体按文档初始化并传指针
     let ok = unsafe { RtlGetVersion(&mut info) } == 0;
-    if ok && info.dw_build_number >= 22000 {
-        "Windows 11".into()
+    let base = if ok && info.dw_build_number >= 22000 {
+        "Windows 11"
     } else if ok {
-        "Windows 10".into()
+        "Windows 10"
     } else {
-        "Windows".into()
+        "Windows"
+    };
+    if let Ok(out) = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "/v",
+            "DisplayVersion",
+        ])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().find(|l| l.contains("DisplayVersion"))
+            && let Some(ver) = line.split_whitespace().last()
+            && !ver.trim().is_empty()
+        {
+            return format!("{base} {}", ver.trim());
+        }
     }
+    base.into()
 }
 
 // ---------------------------------------------------------------- 上报逻辑
@@ -914,20 +1047,27 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         }
     };
 
+    let saved_key = super::license::get_saved_license_key(&state.data_dir);
+    let alpha_key = saved_key
+        .as_ref()
+        .filter(|k| k.trim().starts_with("A-") || k.trim().starts_with("a-"))
+        .cloned();
+    let expected_license_ref = saved_key.as_deref().map(license::license_ref);
     let payload = AppCheckRequest {
         platform: platform_name().into(),
         device_model,
         os_version,
         app_version: env!("CARGO_PKG_VERSION").into(),
-        license_key: super::license::get_saved_license_key(&state.data_dir),
+        license_key: saved_key,
+        alpha_license_key: alpha_key,
         install_id: install_id.clone(),
         device_id: device_id_str.clone(),
     };
 
-    // 专用客户端：绕过系统/内核代理直连上报（心跳必须走最短路径，且避免
-    // 内核停止后系统代理指向已下线的本地端口导致心跳自锁）
+    // 专用客户端：绕过系统/内核代理直连上报（强制 HTTPS，禁止降级明文）
     let client = reqwest::Client::builder()
         .no_proxy()
+        .https_only(true)
         .connect_timeout(REPORT_CONNECT_TIMEOUT)
         .timeout(REPORT_TIMEOUT)
         .build();
@@ -940,7 +1080,10 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
                 .await
         }
         Err(e) => {
-            warn!("app-control: client build failed: {e}");
+            warn!(
+                "app-control: client build failed: {}",
+                sanitize(&e.to_string())
+            );
             return;
         }
     };
@@ -957,7 +1100,11 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             return;
         }
         Err(e) => {
-            warn!("app-control: {:?} failed (fail-open): {e}", kind);
+            warn!(
+                "app-control: {:?} failed (fail-open): {}",
+                kind,
+                sanitize(&e.to_string())
+            );
             return;
         }
     };
@@ -977,13 +1124,15 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             env,
             &device_id_str,
             &install_id,
-            None,
+            expected_license_ref.as_deref(),
             Some("app_policy"),
             license::now_secs(),
         ) {
             Ok(payload) => Some(policy_runtime(&payload, resp.runtime.as_ref())),
             Err(e) => {
-                warn!("app_policy 验签失败，忽略本次 runtime（不采信未签名字段）: {e}");
+                let msg = format!("app_policy 验签失败，忽略本次 runtime（不采信未签名字段）: {e}");
+                warn!("{msg}");
+                crate::core::logger::warn(crate::core::logger::MOD_PRO, &msg);
                 None
             }
         },
@@ -992,17 +1141,22 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
     };
     if let Some(runtime) = effective_runtime.as_ref() {
         apply_runtime(app, state, &state.data_dir, runtime);
-        // 若 /api/app/check 或 /heartbeat 未携带已用席位，且当前为有效正式授权，
+        // /api/app/check 与 /heartbeat 生产响应不含 used_seats，
         // 顺带同步一次 /api/license/status，保证管理后台解绑/新增设备后席位实时一致
         let (_, rt_used) = runtime.extracted_seats();
+        let has_active_license = {
+            let cur = state.entitlement.read();
+            cur.is_unlocked() || (cur.status == "active" && cur.buyout_out_of_scope)
+        };
         if rt_used.is_none()
             && !runtime.alpha
-            && state.entitlement.read().is_unlocked()
+            && has_active_license
             && let Some(seats) = license::refresh_seats_only(&state.data_dir, &settings).await
         {
             let mut cur = state.entitlement.read().clone();
             cur.max_seats = seats.max_seats.or(cur.max_seats);
             cur.used_seats = seats.used_seats.or(cur.used_seats);
+            cur.sync_available = seats.sync_available;
             state.apply_entitlement(cur);
         }
     }
@@ -1125,12 +1279,19 @@ pub async fn force_runtime_check(
     let install_id =
         license::get_or_create_install_id(&state.data_dir).map_err(|e| sanitize(&e.to_string()))?;
 
+    let saved_key = super::license::get_saved_license_key(&state.data_dir);
+    let alpha_key = saved_key
+        .as_ref()
+        .filter(|k| k.trim().starts_with("A-") || k.trim().starts_with("a-"))
+        .cloned();
+    let expected_license_ref = saved_key.as_deref().map(license::license_ref);
     let payload = AppCheckRequest {
         platform: platform_name().into(),
         device_model,
         os_version,
         app_version: env!("CARGO_PKG_VERSION").into(),
-        license_key: super::license::get_saved_license_key(&state.data_dir),
+        license_key: saved_key,
+        alpha_license_key: alpha_key,
         install_id,
         device_id: device_id_str,
     };
@@ -1148,6 +1309,7 @@ pub async fn force_runtime_check(
 
     let client = reqwest::Client::builder()
         .no_proxy()
+        .https_only(true)
         .connect_timeout(REPORT_CONNECT_TIMEOUT)
         .timeout(REPORT_TIMEOUT)
         .build()
@@ -1186,13 +1348,16 @@ pub async fn force_runtime_check(
             env,
             &payload.device_id,
             &payload.install_id,
-            None,
+            expected_license_ref.as_deref(),
             Some("app_policy"),
             license::now_secs(),
         ) {
             Ok(claims) => Some(policy_runtime(&claims, parsed.runtime.as_ref())),
             Err(e) => {
-                warn!("force_runtime_check app_policy 验签失败，忽略未签名 runtime: {e}");
+                let msg =
+                    format!("force_runtime_check app_policy 验签失败，忽略未签名 runtime: {e}");
+                warn!("{msg}");
+                crate::core::logger::warn(crate::core::logger::MOD_PRO, &msg);
                 None
             }
         },
@@ -1377,26 +1542,82 @@ mod tests {
         assert!(zh.contains("Alpha"), "Alpha 解绑必须使用内测专用文案");
     }
 
-    /// 【APC4 任务4】买断版本范围三态：显式 true/false 优先，
-    /// 缺失时才对比主版本；再缺字段一律视为在范围内，绝不误弹升级。
+    /// 【APC4 任务4 / 对齐 client-buyout-version-management.md】买断版本范围三态：
+    /// 显式 true/false 优先；缺失时用**本机主版本**对比 included_major，
+    /// 绝不因服务端发布 v2.0 误锁仍在运行 v1.5 的老买断用户。
     #[test]
     fn apc4_buyout_scope_three_states() {
-        let mk = |scope, cur, inc| RuntimePerception {
+        let mk = |scope, srv_latest, inc| RuntimePerception {
             plan: Some("team".into()),
             version_in_scope: scope,
-            current_major: cur,
+            current_major: srv_latest,
             included_major: inc,
             ..Default::default()
         };
-        assert!(!buyout_out_of_scope(&mk(Some(true), Some(99), Some(4))));
-        assert!(buyout_out_of_scope(&mk(Some(false), Some(3), Some(4))));
-        assert!(buyout_out_of_scope(&mk(None, Some(5), Some(4))));
-        assert!(!buyout_out_of_scope(&mk(None, Some(4), Some(4))));
-        assert!(!buyout_out_of_scope(&mk(None, None, None)));
+        // 服务端显式判定优先
+        assert!(!buyout_out_of_scope_for_major(
+            &mk(Some(true), Some(99), Some(4)),
+            Some(5)
+        ));
+        assert!(buyout_out_of_scope_for_major(
+            &mk(Some(false), Some(2), Some(1)),
+            Some(2)
+        ));
+        // 服务端缺失 version_in_scope 时按本机安装主版本兜底比对：
+        // 买断 v1，服务端已发 v2，但用户仍在用 v1 → 在范围内（允许继续使用）
+        assert!(!buyout_out_of_scope_for_major(
+            &mk(None, Some(2), Some(1)),
+            Some(1)
+        ));
+        // 买断 v1，用户升级到 v2 → 超出范围
+        assert!(buyout_out_of_scope_for_major(
+            &mk(None, Some(2), Some(1)),
+            Some(2)
+        ));
+        assert!(!buyout_out_of_scope_for_major(
+            &mk(None, Some(4), Some(4)),
+            Some(4)
+        ));
+        assert!(!buyout_out_of_scope_for_major(
+            &mk(None, None, None),
+            Some(2)
+        ));
         // 非买断方案永不触发升级引导
         let mut pro = mk(Some(false), Some(9), Some(1));
         pro.plan = Some("pro".into());
-        assert!(!buyout_out_of_scope(&pro));
+        assert!(!buyout_out_of_scope_for_major(&pro, Some(9)));
+    }
+
+    /// 生产 app_policy 签名 payload 为 camelCase（deviceBound/versionInScope/expiresAt ISO）：
+    /// policy_runtime 必须完整承接，绝不因 snake_case 错配丢失解绑或买断版本判定。
+    #[test]
+    fn policy_runtime_reads_production_camelcase_fields() {
+        let payload: crate::core::ed25519_verify::TokenPayload =
+            serde_json::from_value(serde_json::json!({
+                "kind": "app_policy",
+                "plan": "team",
+                "subscriptionActive": true,
+                "expiresAt": "2026-12-16T10:12:00.000Z",
+                "maxSeats": 3,
+                "usedSeats": 2,
+                "deviceBound": false,
+                "includedMajor": 1,
+                "currentMajor": 2,
+                "versionInScope": false,
+                "alpha": false,
+            }))
+            .expect("deserialize TokenPayload");
+        let rt = policy_runtime(&payload, None);
+        assert_eq!(rt.plan.as_deref(), Some("team"));
+        assert_eq!(rt.subscription_active, Some(true));
+        assert_eq!(rt.device_bound, Some(false));
+        assert_eq!(rt.version_in_scope, Some(false));
+        assert_eq!(rt.included_major, Some(1));
+        assert_eq!(rt.current_major, Some(2));
+        assert_eq!(rt.max_seats, Some(3));
+        assert_eq!(rt.used_seats, Some(2));
+        assert!(rt.resolved_expires_at().is_some());
+        assert_eq!(decide_revoke(&rt), Some(REVOKE_UNBOUND));
     }
 
     /// 【APC 任务2】check 与 heartbeat 必须命中不同接口

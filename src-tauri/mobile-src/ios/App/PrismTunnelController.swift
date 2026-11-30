@@ -2562,21 +2562,29 @@ private enum PrismKeychain {
         return str
     }
 
-    /// 写入 Keychain（不存在则 add，存在则 update）；成功返回 true
+    /// 写入 Keychain（不存在则 add，存在则 update）；成功返回 true。
+    /// 必须设 kSecAttrSynchronizable = false 且 kSecAttrAccessibleAfterFirstUnlock，
+    /// 避免 iCloud 钥匙串把同一 device_id 同步到用户其他 Apple 设备。
     static func set(account: CFString, value: String) -> Bool {
         let data = Data(value.utf8)
-        let base: [CFString: Any] = [
+        let matchQuery: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrAccount: account,
             kSecAttrSynchronizable: false,
         ]
-        let addQuery = base
+        var addQuery = matchQuery
+        addQuery[kSecValueData] = data
+        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         if status == errSecSuccess {
-            return SecItemUpdate(addQuery as CFDictionary, [kSecValueData: data] as CFDictionary) == errSecSuccess
+            return true
         }
         if status == errSecDuplicateItem {
-            return SecItemUpdate(addQuery as CFDictionary, [kSecValueData: data] as CFDictionary) == errSecSuccess
+            let attrs: [CFString: Any] = [
+                kSecValueData: data,
+                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
+            ]
+            return SecItemUpdate(matchQuery as CFDictionary, attrs as CFDictionary) == errSecSuccess
         }
         return false
     }

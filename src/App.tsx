@@ -28,6 +28,7 @@ import { usePrefsStore } from "@/stores/prefs";
 import { resolveLang, useTranslation } from "@/i18n";
 import { useAppVisible } from "@/hooks/useAppVisible";
 import {
+  getControlBlock,
   getCoreStatus,
   getRuntimeSnapshot,
   getSettings,
@@ -490,8 +491,14 @@ export default function App() {
   }, [t]);
 
   // APP 远程管控广播（APP-4 任务2）：allowed=false → 全屏不可关闭阻断框；
-  // allowed=true（解除管控）→ 撤下阻断框。后端已同步停止内核并禁止启动。
+  // allowed=true（解除管控）→ 撤下阻断框。挂起启动期同步拉取一次 getControlBlock，
+  // 消除 spawn_startup_check 早于前端注册监听导致的事件丢包竞态。
   useEffect(() => {
+    getControlBlock()
+      .then((blk) => {
+        if (blk) setControlBlock({ reason: blk.reason, message: blk.message });
+      })
+      .catch(() => undefined);
     const unlisten = listen<{
       allowed: boolean;
       reason: string;

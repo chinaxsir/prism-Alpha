@@ -690,6 +690,7 @@ impl AppState {
             entitlement.last_verified_at,
             entitlement.sync_available,
             entitlement.alpha,
+            entitlement.buyout_out_of_scope,
         );
         // 【APP52 任务1】启动恢复节点测速/Go AIM 持久化缓存
         let node_metrics = load_node_metrics(&data_dir);
@@ -764,6 +765,7 @@ impl AppState {
             next.last_verified_at,
             next.sync_available,
             next.alpha,
+            next.buyout_out_of_scope,
         );
         // 两把锁顺序获取（禁止嵌套），避免与 is_pro_active 并发时死锁
         *self.entitlement.write() = next.clone();
@@ -774,13 +776,22 @@ impl AppState {
     /// 当前是否拥有有效 Pro 授权（所有 Pro 守卫的唯一入口）：
     /// 1. 运行环境未被判定受损（调试器附加 / 内存篡改）；
     /// 2. 内存授权状态签名自洽（防内存修改器篡改任意字段）；
-    /// 3. 状态为 active 且当前系统时间早于 expires_at（离线也生效）。
+    /// 3. 状态为 active、未超出买断版本范围且当前系统时间早于 expires_at（离线也生效）。
     pub fn is_pro_active(&self) -> bool {
         if super::security::is_compromised() {
             return false;
         }
         let now = super::license::now_unix();
-        let (status, plan, expires_at, last_verified_at, sync_available, alpha, unlocked) = {
+        let (
+            status,
+            plan,
+            expires_at,
+            last_verified_at,
+            sync_available,
+            alpha,
+            buyout_out_of_scope,
+            unlocked,
+        ) = {
             let ent = self.entitlement.read();
             (
                 ent.status.clone(),
@@ -789,6 +800,7 @@ impl AppState {
                 ent.last_verified_at,
                 ent.sync_available,
                 ent.alpha,
+                ent.buyout_out_of_scope,
                 ent.is_unlocked(),
             )
         };
@@ -800,6 +812,7 @@ impl AppState {
             last_verified_at,
             sync_available,
             alpha,
+            buyout_out_of_scope,
         );
         if sign != expect {
             super::security::mark_compromised("entitlement signature mismatch");

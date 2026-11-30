@@ -150,8 +150,10 @@ pub fn get_device_id() -> Option<String> {
         if p.is_null() {
             return None;
         }
-        let cstr = std::ffi::CStr::from_ptr(p);
-        Some(cstr.to_string_lossy().into_owned())
+        let out = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        #[cfg(target_os = "ios")]
+        libc::free(p as *mut libc::c_void);
+        Some(out)
     }
 }
 
@@ -163,8 +165,10 @@ pub fn app_group_dir() -> Option<String> {
         if p.is_null() {
             return None;
         }
-        let cstr = std::ffi::CStr::from_ptr(p);
-        Some(cstr.to_string_lossy().into_owned())
+        let out = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        #[cfg(target_os = "ios")]
+        libc::free(p as *mut libc::c_void);
+        Some(out)
     }
 }
 

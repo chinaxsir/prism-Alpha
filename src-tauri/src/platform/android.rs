@@ -198,6 +198,34 @@ pub fn stop_service() {
     });
 }
 
+/// 读取 Android 稳定设备标识种子（Settings.Secure.ANDROID_ID，重装同签名 App 不变；
+/// 仅在本地交由 Rust 做 SHA-256 哈希，绝不直接上报明文）。Bridge 未就绪时返回 None。
+pub fn get_stable_device_seed() -> Option<String> {
+    with_env(|env| {
+        let val = env
+            .call_static_method(
+                bridge_class()?,
+                "getStableDeviceSeed",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .map_err(|e| anyhow!(jni_err(env, "call getStableDeviceSeed", e)))?
+            .l()
+            .context("getStableDeviceSeed return type")?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let s: String = env
+            .get_string((&val).into())
+            .map_err(|e| anyhow!(jni_err(env, "read getStableDeviceSeed string", e)))?
+            .into();
+        let trimmed = s.trim().to_string();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    })
+    .ok()
+    .flatten()
+}
+
 // ---------------- libbox C 回调（Go 线程触发） ----------------
 
 extern "C" fn cb_open_tun(json: *const c_char) -> c_int {

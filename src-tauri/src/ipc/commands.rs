@@ -4792,6 +4792,14 @@ pub async fn get_revoke_reason(state: State<'_, AppState>) -> Result<Option<Stri
     ))
 }
 
+/// 查询当前远程管控阻断态（消除启动阶段 spawn_startup_check 早于前端注册监听的竞态）
+#[tauri::command]
+pub async fn get_control_block(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::core::app_control::ControlBlock>, String> {
+    Ok(state.control_block.read().clone())
+}
+
 /// 读取本机设备 ID（激活绑定与设置页展示用；首次调用时生成并落盘）
 #[tauri::command]
 pub async fn get_device_id(state: State<'_, AppState>) -> Result<String, String> {
@@ -4824,9 +4832,12 @@ pub async fn refresh_entitlement(
     let mut ent = match crate::core::app_control::force_runtime_check(&app, &state).await {
         Ok((ent, _revoke_msg)) => ent,
         Err(err) => {
+            // 若已被服务端管控阻断（allowed=false），直接返回阻断提示，禁止走容灾绕过
+            if state.control_block.read().is_some() {
+                return Err(sanitize_err(&err));
+            }
             // 【实时席位容灾】/api/app/check 直连可能因后台心跳占锁或直连超时失败，
-            // 此时不能直接中断导致设备名额长期停留在旧缓存 1/3：改用具备代理/DoH
-            // 四级容灾的 /api/license/status 强制校验并返回最新授权与实时席位。
+            // 改用具备代理/DoH 四级容灾的 /api/license/status 强制校验并返回最新授权与实时席位。
             match crate::core::license::verify_remote_forced(&state.data_dir, &settings).await {
                 Ok(fallback_ent) => {
                     state.apply_entitlement(fallback_ent.clone());
@@ -4836,15 +4847,17 @@ pub async fn refresh_entitlement(
             }
         }
     };
-    // 【ACP7 任务2】校验按钮同时刷新席位实时值（只改 seats，不动授权状态）
-    if ent.is_unlocked() {
+    // 【ACP7 任务2】校验按钮同时刷新席位实时值（/app/check 不含 used_seats，由 /license/status 补齐）
+    if ent.is_unlocked() || (ent.status == "active" && ent.buyout_out_of_scope) {
         // 【APC8 任务2】「立即校验」同时做静默续期（剩余 <6h 才真正请求）
         crate::core::license::ensure_token_fresh(&state.data_dir, &settings).await;
         if let Some(seats) =
             crate::core::license::refresh_seats_only(&state.data_dir, &settings).await
         {
-            ent.max_seats = seats.max_seats;
-            ent.used_seats = seats.used_seats;
+            ent.max_seats = seats.max_seats.or(ent.max_seats);
+            ent.used_seats = seats.used_seats.or(ent.used_seats);
+            ent.sync_available = seats.sync_available;
+            ent.last_verified_at = seats.last_verified_at;
             state.apply_entitlement(ent.clone());
         }
     }

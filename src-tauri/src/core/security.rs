@@ -113,7 +113,7 @@ fn session_secret() -> &'static [u8; 32] {
 }
 
 /// 授权状态 SHA-256 会话签名：全字段绑定 status / plan / expires_at /
-/// last_verified_at / sync_available / alpha 与 256-bit 进程随机会话密钥。
+/// last_verified_at / sync_available / alpha / buyout_out_of_scope 与 256-bit 进程随机会话密钥。
 /// 内存修改器篡改任意字段后签名立即失配，`is_pro_active()` 熔断返回 false。
 pub fn entitlement_signature(
     status: &str,
@@ -122,6 +122,7 @@ pub fn entitlement_signature(
     last_verified_at: i64,
     sync_available: bool,
     alpha: bool,
+    buyout_out_of_scope: bool,
 ) -> [u8; 32] {
     let secret = session_secret();
     let mut h = Sha256::new();
@@ -134,7 +135,11 @@ pub fn entitlement_signature(
     h.update(expires_at.unwrap_or(i64::MIN).to_le_bytes());
     h.update(b"|lv:");
     h.update(last_verified_at.to_le_bytes());
-    h.update([u8::from(sync_available), u8::from(alpha)]);
+    h.update([
+        u8::from(sync_available),
+        u8::from(alpha),
+        u8::from(buyout_out_of_scope),
+    ]);
     h.update(secret);
     let digest = h.finalize();
     let mut out = [0u8; 32];
@@ -176,7 +181,9 @@ fn is_darwin_traced() -> bool {
     // 64-bit Darwin (arm64/x86_64) kinfo_proc 固定为 648 字节，kp_proc.p_flag 位于偏移 32
     let mut buf = [0u8; 648];
     let mut size = buf.len();
-    let mut mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, unsafe { libc::getpid() }];
+    let mut mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, unsafe {
+        libc::getpid()
+    }];
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -281,30 +288,98 @@ mod tests {
 
     #[test]
     fn entitlement_signature_binds_all_privilege_fields() {
-        let base = entitlement_signature("active", Some("pro"), Some(1_900_000_000), 1_800_000_000, true, false);
+        let base = entitlement_signature(
+            "active",
+            Some("pro"),
+            Some(1_900_000_000),
+            1_800_000_000,
+            true,
+            false,
+            false,
+        );
         assert_eq!(
             base,
-            entitlement_signature("active", Some("pro"), Some(1_900_000_000), 1_800_000_000, true, false)
+            entitlement_signature(
+                "active",
+                Some("pro"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                true,
+                false,
+                false,
+            )
         );
         assert_ne!(
             base,
-            entitlement_signature("expired", Some("pro"), Some(1_900_000_000), 1_800_000_000, true, false)
+            entitlement_signature(
+                "expired",
+                Some("pro"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                true,
+                false,
+                false,
+            )
         );
         assert_ne!(
             base,
-            entitlement_signature("active", Some("team"), Some(1_900_000_000), 1_800_000_000, true, false)
+            entitlement_signature(
+                "active",
+                Some("team"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                true,
+                false,
+                false,
+            )
         );
         assert_ne!(
             base,
-            entitlement_signature("active", Some("pro"), None, 1_800_000_000, true, false)
+            entitlement_signature(
+                "active",
+                Some("pro"),
+                None,
+                1_800_000_000,
+                true,
+                false,
+                false,
+            )
         );
         assert_ne!(
             base,
-            entitlement_signature("active", Some("pro"), Some(1_900_000_000), 1_800_000_000, false, false)
+            entitlement_signature(
+                "active",
+                Some("pro"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                false,
+                false,
+                false,
+            )
         );
         assert_ne!(
             base,
-            entitlement_signature("active", Some("pro"), Some(1_900_000_000), 1_800_000_000, true, true)
+            entitlement_signature(
+                "active",
+                Some("pro"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                true,
+                true,
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            entitlement_signature(
+                "active",
+                Some("pro"),
+                Some(1_900_000_000),
+                1_800_000_000,
+                true,
+                false,
+                true,
+            )
         );
     }
 }

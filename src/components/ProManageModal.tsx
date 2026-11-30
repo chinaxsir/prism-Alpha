@@ -104,6 +104,7 @@ export default function ProManageModal({ open, onClose }: Props) {
   const entitlement = useProStore((s) => s.entitlement);
   const proBusy = useProStore((s) => s.busy);
   const refreshPro = useProStore((s) => s.refresh);
+  const pollStatus = useProStore((s) => s.pollStatus);
   const syncSeats = useProStore((s) => s.syncSeats);
   const deactivateDevice = useProStore((s) => s.deactivateDevice);
   const [deviceId, setDeviceId] = useState<string | null>(null);
@@ -111,8 +112,9 @@ export default function ProManageModal({ open, onClose }: Props) {
   // 【APP-4 任务2】剩余天数：订阅版在到期时间旁展示
   const remainDays = (() => {
     const permanent =
-      entitlement.plan === "team" ||
-      (entitlement.kind === "lifetime" && !entitlement.expiresAt);
+      !entitlement.alpha &&
+      (entitlement.plan === "team" ||
+        (entitlement.kind === "lifetime" && !entitlement.expiresAt));
     if (permanent || !entitlement.expiresAt) return null;
     const ms = entitlement.expiresAt * 1000 - Date.now();
     if (Number.isNaN(ms) || ms <= 0) return null;
@@ -124,10 +126,10 @@ export default function ProManageModal({ open, onClose }: Props) {
     getDeviceId()
       .then(setDeviceId)
       .catch((e) => console.error("get device id failed:", e));
-    // 打开弹窗时静默刷新授权与实时席位：先做权威校验，随后再兜底同步席位，
-    // 确保后台新增/解绑设备后设备名额立即与管理后台保持一致。
-    void refreshPro().catch(() => undefined);
-  }, [open, refreshPro]);
+    // 打开弹窗即发起单次实时 /api/license/status 同步（不锁死「校验授权」按钮）：
+    // 立即对齐管理后台的已激活设备数、到期时间与解绑态。
+    void pollStatus().catch(() => undefined);
+  }, [open, pollStatus]);
 
   // 弹窗打开且处于前台时实时同步设备名额：
   // 1) 从官网管理后台切回 App（visibilitychange/focus）立即同步一次；
@@ -268,6 +270,18 @@ export default function ProManageModal({ open, onClose }: Props) {
           </div>
         )}
 
+        {/* 买断超出版本范围：基础功能继续可用，Pro 功能受限 */}
+        {entitlement.buyoutOutOfScope && (
+          <div className="flex items-start gap-2 border-y border-border bg-yellow-500/5 px-5 py-2.5 text-xs text-yellow-400">
+            <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+            <span>
+              {t("pro.buyoutOutOfScopeBanner", {
+                included: entitlement.includedMajor ?? 1,
+              })}
+            </span>
+          </div>
+        )}
+
         {/* 已到期：红色提示行（后端已自动停止全部 Pro 功能） */}
         {entitlement.status === "expired" && (
           <div className="flex items-start gap-2 border-y border-border bg-latency-bad/5 px-5 py-2.5 text-xs text-latency-bad">
@@ -344,7 +358,7 @@ export default function ProManageModal({ open, onClose }: Props) {
             <DetailRow
               icon={<Smartphone size={16} className="text-gray-400" />}
               title={t("pro.seats")}
-              value={`${Math.max(1, entitlement.usedSeats ?? 1)} / ${entitlement.maxSeats}`}
+              value={`${entitlement.usedSeats ?? 1} / ${entitlement.maxSeats}`}
             />
           )}
           <DetailRow
@@ -364,11 +378,15 @@ export default function ProManageModal({ open, onClose }: Props) {
             <RefreshCw size={12} className={proBusy ? "animate-spin" : ""} />
             {proBusy ? t("pro.licensingBusy") : t("pro.verifyNow")}
           </button>
-          {/* 【APP48 任务6】Alpha 内测 Key 只能绑 1 台设备，用户端不支持自行解绑，
-              移除按钮替换为联系管理员的提示 */}
+          {/* api-license-activate.md §1.1 & §4.8：Alpha 内测与试用版（plan=free）
+              一律不支持客户端自行反激活，隐藏按钮并展示明确提示 */}
           {entitlement.alpha ? (
             <div className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-surface-hover px-3 py-2 text-center text-[11px] text-gray-400">
               {t("pro.alphaNoUnbind")}
+            </div>
+          ) : entitlement.plan === "free" ? (
+            <div className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-surface-hover px-3 py-2 text-center text-[11px] text-gray-400">
+              {t("pro.trialNoUnbind")}
             </div>
           ) : (
             <button

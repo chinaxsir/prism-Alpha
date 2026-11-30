@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
@@ -252,6 +253,33 @@ object PrismVpnBridge {
         } catch (t: Throwable) {
             Log.e(TAG, "protect($fd) failed", t)
             false
+        }
+    }
+
+    // 稳定设备标识种子（api-license-activate.md §4.3）：
+    // Settings.Secure.ANDROID_ID（Android 8+ 绑定应用签名，同签名重装不变）
+    // 与 SharedPreferences 互备；返回给 Rust 本地 SHA-256 哈希，绝不直接上报原始值。
+    @JvmStatic
+    fun getStableDeviceSeed(): String {
+        return try {
+            val ctx = this.activity?.applicationContext ?: this.service?.applicationContext ?: return ""
+            val prefs = ctx.getSharedPreferences("prism_state", Context.MODE_PRIVATE)
+            val cached = prefs.getString("prism_stable_device_seed", null)?.trim()
+            if (!cached.isNullOrEmpty()) {
+                return cached
+            }
+            val androidId = Settings.Secure.getString(
+                ctx.contentResolver,
+                Settings.Secure.ANDROID_ID
+            )?.trim()
+            if (!androidId.isNullOrEmpty() && androidId != "9774d56d682e549c") {
+                prefs.edit().putString("prism_stable_device_seed", androidId).apply()
+                return androidId
+            }
+            ""
+        } catch (t: Throwable) {
+            Log.w(TAG, "getStableDeviceSeed failed", t)
+            ""
         }
     }
 }

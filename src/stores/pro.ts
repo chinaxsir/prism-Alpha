@@ -33,10 +33,23 @@ const INACTIVE: Entitlement = {
   usedSeats: null,
   syncAvailable: false,
   alpha: false,
+  includedMajor: null,
+  versionInScope: null,
+  buyoutOutOfScope: false,
 };
 
-/** 可使用 Pro：仅服务端联网校验有效（active）；offline/expired/revoked/inactive 一律锁定 */
-const unlockedOf = (e: Entitlement) => e.status === "active";
+/** 可使用 Pro：与后端 EntitlementStatus::is_unlocked 严格同源：
+ *  status=active、未超出买断版本范围且方案允许（试用版必须持有未过期 expiresAt）。 */
+const unlockedOf = (e: Entitlement) => {
+  if (e.status !== "active") return false;
+  if (e.buyoutOutOfScope) return false;
+  const plan = (e.plan ?? "").trim().toLowerCase();
+  if (plan === "basic" || plan === "none") return false;
+  if (plan === "free") {
+    return typeof e.expiresAt === "number" && Date.now() < e.expiresAt * 1000;
+  }
+  return true;
+};
 
 /* 【APP43 任务1.3】Pro 激活态的本地镜像：
    任何 IPC 超时 / 轮询异常 / 切页都绝不允许把已激活的 proUnlocked 重置为 false。
@@ -220,16 +233,23 @@ export const useProStore = create<ProState>((set, get) => ({
   },
 
   syncSeats: async () => {
-    // 【ACP7 任务2】打开授权信息弹窗时拉取最新 used/max；
-    // 只合并两个席位字段，status / unlocked / 到期时间一律不动。
+    // 【ACP7 任务2】打开授权信息弹窗与前台轮询时拉取最新 used/max 与管理后台同步字段；
+    // 仅合并展示与同步字段，瞬态失败绝不影响现有解锁态。
     try {
       const e = await syncLicenseSeats();
       const cur = get().entitlement;
       set({
         entitlement: {
           ...cur,
+          plan: e.plan ?? cur.plan,
+          kind: e.kind ?? cur.kind,
+          expiresAt: e.expiresAt !== undefined ? e.expiresAt : cur.expiresAt,
           maxSeats: e.maxSeats ?? cur.maxSeats,
           usedSeats: e.usedSeats ?? cur.usedSeats,
+          syncAvailable: e.syncAvailable,
+          alpha: e.alpha,
+          includedMajor: e.includedMajor ?? cur.includedMajor,
+          lastVerifiedAt: e.lastVerifiedAt || cur.lastVerifiedAt,
         },
       });
     } catch {
@@ -276,7 +296,7 @@ export const useProStore = create<ProState>((set, get) => ({
         writeProCache(false);
         set({ entitlement: e, unlocked: false, revokeReason: reason });
       } else {
-        writeProCache(unlocked);
+        writeProCache(unlocked, e.expiresAt);
         set({ entitlement: e, unlocked });
       }
     } catch {

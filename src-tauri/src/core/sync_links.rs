@@ -65,19 +65,25 @@ fn save_mirror(data_dir: &std::path::Path, links: &[CloudLink]) {
     }
 }
 
-/// 同步是否可用：授权 active + 服务端允许 + 本地有完整凭据对
+/// 同步是否可用：授权 active + 服务端允许 + 非 Alpha/非试用 + 本地有完整凭据对
 fn sync_eligible(state: &AppState) -> Option<(String, String)> {
-    if !state.is_pro_active() || !state.entitlement.read().sync_available {
+    if !state.is_pro_active() {
         return None;
+    }
+    {
+        let ent = state.entitlement.read();
+        if !ent.sync_available || ent.alpha || ent.plan.as_deref() == Some("free") {
+            return None;
+        }
     }
     license::cached_credentials(&state.data_dir)
 }
 
 /// 同步 API 错误分类
 enum SyncError {
-    /// 管理员管控：本次会话禁用
+    /// 管理员管控或内测无同步权益：本次会话禁用
     AdminDisabled(String),
-    /// 凭据问题（activation_failed / subscription_required）：静默跳过
+    /// 凭据问题（activation_failed / subscription_required / signature_invalid）：静默跳过
     Rejected(String),
     /// 瞬态（网络/5xx/429/解析失败）：静默跳过
     Transient(String),
@@ -102,24 +108,75 @@ async fn check_response(resp: reqwest::Response) -> Result<Value, SyncError> {
         .and_then(|m| m.as_str())
         .unwrap_or_default()
         .to_string();
-    let detail = format!("HTTP {code} {err_code} {msg}");
+    let detail = license::sanitize_license_error(&format!("HTTP {code} {err_code} {msg}"));
     match err_code.as_str() {
-        "sync_paused" | "sync_disabled" => Err(SyncError::AdminDisabled(detail)),
-        "activation_failed" | "subscription_required" => Err(SyncError::Rejected(detail)),
+        "sync_paused" | "sync_disabled" | "sync_unavailable_for_alpha" => {
+            Err(SyncError::AdminDisabled(detail))
+        }
+        "activation_failed" | "subscription_required" | "license_expired" | "invalid_input" => {
+            Err(SyncError::Rejected(detail))
+        }
         _ => Err(SyncError::Transient(detail)),
     }
 }
 
-/// GET /sync/links：拉取云端订阅链接列表
-async fn api_get_links(base: &str, key: &str, email: &str) -> Result<Vec<CloudLink>, SyncError> {
+/// GET /sync/links：拉取云端订阅链接列表（生产签名下发：存在 signed 信封时强制 Ed25519 验签）
+async fn api_get_links(
+    data_dir: &std::path::Path,
+    base: &str,
+    key: &str,
+    email: &str,
+) -> Result<Vec<CloudLink>, SyncError> {
     let resp = license::send_with_v4_fallback(|c| {
         c.get(&format!("{base}{}", crate::obf!("/api/sync/links")))
             .query(&[("license_key", key), ("email", email)])
             .header("X-Request-Source", crate::obf!("prism-app"))
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
     })
     .await
     .map_err(|e| SyncError::Transient(license::sanitize_license_error(&e.to_string())))?;
     let body = check_response(resp).await?;
+
+    // api-reference.md §9：GET /api/sync/links 签名下发；存在 signed 时必须严格 Ed25519 验签
+    // 并优先采信签名 payload 内的 links，防止中间人篡改或注入恶意订阅链接。
+    let mut verified_links: Option<Vec<CloudLink>> = None;
+    if let Some(signed_val) = body.get("signed")
+        && !signed_val.is_null()
+    {
+        let env: super::ed25519_verify::SignedEnvelope = serde_json::from_value(signed_val.clone())
+            .map_err(|e| SyncError::Rejected(format!("sync_links signed json: {e}")))?;
+        let device_id_str = license::device_id(data_dir).unwrap_or_default();
+        let install_id_str = license::get_or_create_install_id(data_dir).unwrap_or_default();
+        let now = super::ed25519_verify::unix_now();
+        let claims = super::ed25519_verify::verify(
+            &env,
+            &device_id_str,
+            &install_id_str,
+            Some(&license::license_ref(key)),
+            Some("sync_links"),
+            now,
+        )
+        .map_err(|e| {
+            crate::core::logger::warn(
+                crate::core::logger::MOD_SUB,
+                &format!("云端订阅同步 Ed25519 验签失败，拒绝写入未签名链接：{e}"),
+            );
+            SyncError::Rejected(format!("signature_invalid: {e}"))
+        })?;
+        if let Some(arr) = claims.extra.get("links").and_then(|l| l.as_array()) {
+            verified_links = Some(
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect(),
+            );
+        }
+    }
+
+    if let Some(links) = verified_links {
+        return Ok(links);
+    }
+
     Ok(body
         .get("links")
         .and_then(|l| l.as_array())
@@ -272,8 +329,8 @@ async fn reconcile_inner(app: &AppHandle) -> Result<(), SyncError> {
     let base = license::api_base(&state.settings.read().clone());
     let data_dir = state.data_dir.clone();
 
-    // 1. 拉取云端列表
-    let cloud = api_get_links(&base, &key, &email).await?;
+    // 1. 拉取云端列表（签名校验在 api_get_links 内完成）
+    let cloud = api_get_links(&data_dir, &base, &key, &email).await?;
     let mut cloud = {
         // url 去重（理论上一致性存储不会重复，防御性处理）
         let mut seen = std::collections::HashSet::new();

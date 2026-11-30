@@ -84,6 +84,11 @@ const LICENSE_ERROR_MAP: Record<
     titleKey: "pro.err.alpha_device_bound.title",
     detailKey: "pro.err.alpha_device_bound.detail",
   },
+  signature_invalid: {
+    code: "signature_invalid",
+    titleKey: "pro.err.signature_invalid.title",
+    detailKey: "pro.err.signature_invalid.detail",
+  },
 };
 
 /** 从后端错误字符串提取标准错误码并映射到错误卡片文案。
@@ -173,9 +178,9 @@ export function ActivateProModal({
     return "—";
   };
 
-  /** 到期时间文案：买断版永久有效（expires_at 为 null） */
+  /** 到期时间文案：买断版永久有效（expires_at 为 null）；Alpha 内测绝不渲染为永久 */
   const expiryText = (e: Entitlement): string => {
-    if (e.plan === "team" || (e.kind === "lifetime" && !e.expiresAt))
+    if (!e.alpha && (e.plan === "team" || (e.kind === "lifetime" && !e.expiresAt)))
       return t("pro.permanent");
     if (!e.expiresAt) return "—";
     return formatExpiry(e.expiresAt);
@@ -304,6 +309,14 @@ export function ActivateProModal({
                   )}
                 </span>
               </div>
+              {activated.maxSeats != null && (
+                <div className="flex items-center justify-between">
+                  <span className="text-gray-400">{t("pro.seats")}</span>
+                  <span className="font-medium tabular-nums text-gray-100">
+                    {`${activated.usedSeats ?? 1} / ${activated.maxSeats}`}
+                  </span>
+                </div>
+              )}
             </div>
             <button
               onClick={dismiss}

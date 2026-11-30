@@ -1,14 +1,14 @@
-//! 【110.txt / 用户修正方案】Ed25519 严格验签 + 时钟回拨检测
+//! 【110.txt / 生产对齐】Ed25519 严格验签 + 时钟回拨检测
 //!
 //! 验签固定 7 步，绝不做任何 JSON 重新序列化：
 //!   1. base64url 无 padding 解码 token.payload → payloadBytes（原始 JSON 字节，
 //!      不做任何 parse 成对象再 stringify 的动作）
 //!   2. base64url 无 padding 解码 token.signature → sig（必须正好 64 字节）
-//!   3. 内置公钥 prism-1 = 32 字节 raw，hex 见 PUBKEY_PRISM_1
-//!   4. Ed25519-Verifier.verify(sig, payloadBytes) == true 才继续
+//!   3. 内置公钥 prism-1 = 32 字节 raw，经 `crate::obf!` 运行期还原
+//!   4. Ed25519-Verifier.verify_strict(sig, payloadBytes) == true 才继续
 //!   5. 验签通过后才 serde_json::from_slice(payloadBytes) 读 claims
-//!   6. 断点检查：payloadBytes 长度 150..=300，sig 必须 64 字节，公钥必须 32 字节
-//!   7. 单元测试用固定向量（base64url / hex / 临时密钥对自签）返回 true
+//!   6. 防 DoS 长度边界校验（32..=4096；sync_links 32..=16384），sig 必须 64 字节，公钥必须 32 字节
+//!   7. 单元测试覆盖生产真实签名信封、固定向量与篡改拒绝
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -91,7 +91,7 @@ pub fn verify_spki(der: &[u8]) -> bool {
 
 // ---------------------------------------------------------------- 信封与验签结果
 
-/// 服务端下发的签名信封（激活令牌 / 运行策略 / 订阅链接通用；
+/// 服务端下发的签名信封（激活令牌 / 状态 / 运行策略 / 订阅链接通用；
 /// payload 必须是原始 JSON 的 base64url 无 padding，signature 是 Ed25519 签名的
 /// base64url 无 padding）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +99,9 @@ pub fn verify_spki(der: &[u8]) -> bool {
 pub struct SignedEnvelope {
     pub algorithm: String,
     pub key_id: String,
+    /// 生产服务端在外层信封也会附带 kind（activation / status / app_policy / sync_links）
+    #[serde(default)]
+    pub kind: Option<String>,
     /// 原始 JSON payload 的 base64url（无 padding）
     pub payload: String,
     pub signature: String,
@@ -106,36 +109,129 @@ pub struct SignedEnvelope {
     pub token_expires_at: i64,
 }
 
+/// 兼容服务端时间戳多种编码：null / Unix 秒 / Unix 毫秒 / ISO 8601 UTC 字符串
+fn deserialize_opt_timestamp<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            let raw = n.as_i64().or_else(|| n.as_u64().map(|u| u as i64));
+            Ok(crate::core::license::normalize_ts_millis_to_sec(raw))
+        }
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(n) = t.parse::<i64>() {
+                return Ok(crate::core::license::normalize_ts_millis_to_sec(Some(n)));
+            }
+            Ok(crate::core::license::parse_expires_at(t))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenPayload {
+    #[serde(default, alias = "key_id")]
+    pub key_id: Option<String>,
+    #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default, alias = "device_id")]
     pub device_id: Option<String>,
+    #[serde(default, alias = "install_id")]
     pub install_id: Option<String>,
+    #[serde(default, alias = "license_ref")]
     pub license_ref: Option<String>,
+    #[serde(
+        default,
+        alias = "issued_at",
+        alias = "iat",
+        deserialize_with = "deserialize_opt_timestamp"
+    )]
     pub issued_at: Option<i64>,
+    #[serde(
+        default,
+        alias = "expires_at",
+        deserialize_with = "deserialize_opt_timestamp"
+    )]
     pub expires_at: Option<i64>,
+    #[serde(
+        default,
+        alias = "token_expires_at",
+        deserialize_with = "deserialize_opt_timestamp"
+    )]
     pub token_expires_at: Option<i64>,
+    #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default, alias = "subscription_active")]
     pub subscription_active: Option<bool>,
+    #[serde(default, alias = "included_major")]
     pub included_major: Option<u32>,
+    #[serde(default, alias = "current_major")]
     pub current_major: Option<u32>,
+    #[serde(default, alias = "max_seats")]
     pub max_seats: Option<u32>,
+    #[serde(default, alias = "used_seats")]
+    pub used_seats: Option<u32>,
+    #[serde(default, alias = "device_bound")]
+    pub device_bound: Option<bool>,
+    #[serde(default, alias = "version_in_scope")]
+    pub version_in_scope: Option<bool>,
+    #[serde(default)]
+    pub alpha: Option<bool>,
+    #[serde(default)]
+    pub valid: Option<bool>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "sync_available")]
+    pub sync_available: Option<bool>,
+    #[serde(
+        default,
+        alias = "revoked_before",
+        deserialize_with = "deserialize_opt_timestamp"
+    )]
+    pub revoked_before: Option<i64>,
+    #[serde(
+        default,
+        alias = "server_time",
+        deserialize_with = "deserialize_opt_timestamp"
+    )]
+    pub server_time: Option<i64>,
+    #[serde(default)]
+    pub allowed: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Value,
 }
+
+/// 最小/最大 payload 长度（防 DoS 与空包；兼容生产 404B+ app_policy / status 与 5 条链接的 sync_links）
+const MIN_PAYLOAD_BYTES: usize = 32;
+const MAX_PAYLOAD_BYTES_DEFAULT: usize = 4_096;
+const MAX_PAYLOAD_BYTES_SYNC: usize = 16_384;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum VerifyError {
     #[error("keyId 未知：{0}")]
     UnknownKeyId(String),
+    #[error("信封与 payload keyId 不一致：payload={0} != envelope={1}")]
+    KeyIdMismatch(String, String),
     #[error("信封 algorithm 必须是 Ed25519，实际 {0}")]
     WrongAlgorithm(String),
     #[error("公钥长度异常：{0}（必须 32 字节）")]
     PubKeyLength(usize),
     #[error("payload base64url 解码失败：{0}")]
     PayloadB64(String),
-    #[error("payload 长度异常：{0}（必须 150..=300 字节）")]
+    #[error("payload 长度异常：{0}（超出允许区间）")]
     PayloadLength(usize),
     #[error("signature base64url 解码失败：{0}")]
     SigB64(String),
@@ -184,6 +280,26 @@ pub fn verify(
         return Err(VerifyError::UnknownKeyId(envelope.key_id.clone()));
     };
 
+    verify_with_key(
+        key,
+        envelope,
+        device_id,
+        install_id,
+        license_ref,
+        expected_kind,
+        now,
+    )
+}
+
+fn verify_with_key(
+    key: &VerifyingKey,
+    envelope: &SignedEnvelope,
+    device_id: &str,
+    install_id: &str,
+    license_ref: Option<&str>,
+    expected_kind: Option<&str>,
+    now: i64,
+) -> std::result::Result<TokenPayload, VerifyError> {
     // 方案 4 前置：algorithm 严格等于 "Ed25519"
     if envelope.algorithm != "Ed25519" {
         return Err(VerifyError::WrongAlgorithm(envelope.algorithm.clone()));
@@ -194,8 +310,14 @@ pub fn verify(
     let payload_bytes =
         base64url_no_pad_decode(&envelope.payload).map_err(VerifyError::PayloadB64)?;
 
-    // 方案 6：payload 长度 150..=300（异常直接拒绝，避免大包绕过）
-    if !(150..=300).contains(&payload_bytes.len()) {
+    // 方案 6：防 DoS 长度边界校验（兼容 404B+ 生产 app_policy/status 与 5 条链接 sync_links）
+    let max_len =
+        if expected_kind == Some("sync_links") || envelope.kind.as_deref() == Some("sync_links") {
+            MAX_PAYLOAD_BYTES_SYNC
+        } else {
+            MAX_PAYLOAD_BYTES_DEFAULT
+        };
+    if !(MIN_PAYLOAD_BYTES..=max_len).contains(&payload_bytes.len()) {
         return Err(VerifyError::PayloadLength(payload_bytes.len()));
     }
 
@@ -216,35 +338,58 @@ pub fn verify(
     let claims: TokenPayload = serde_json::from_slice(&payload_bytes)
         .map_err(|e| VerifyError::PayloadJson(e.to_string()))?;
 
+    // 防外层信封字段替换：payload 内存在 keyId / kind 时必须与外层一致
+    if let Some(ref inner_kid) = claims.key_id
+        && inner_kid != &envelope.key_id
+    {
+        return Err(VerifyError::KeyIdMismatch(
+            inner_kid.clone(),
+            envelope.key_id.clone(),
+        ));
+    }
+    if let (Some(env_kind), Some(inner_kind)) = (&envelope.kind, &claims.kind)
+        && env_kind != inner_kind
+    {
+        return Err(VerifyError::KindMismatch(
+            inner_kind.clone(),
+            env_kind.clone(),
+        ));
+    }
+
     // 后续 claims 校验：只用于业务判断，不参与验签
     let exp = claims.token_expires_at.unwrap_or(envelope.token_expires_at);
     if now >= exp {
         return Err(VerifyError::TokenExpired(exp, now));
     }
-    if let Some(iat) = claims.issued_at {
-        if now + 300 < iat {
-            return Err(VerifyError::TokenNotYetValid(iat, now));
-        }
+    if let Some(iat) = claims.issued_at
+        && now + 300 < iat
+    {
+        return Err(VerifyError::TokenNotYetValid(iat, now));
     }
-    if let Some(d) = &claims.device_id {
-        if d != device_id {
-            return Err(VerifyError::DeviceIdMismatch(d.clone(), device_id.into()));
-        }
+    if let Some(d) = &claims.device_id
+        && !device_id.is_empty()
+        && !d.eq_ignore_ascii_case(device_id)
+    {
+        return Err(VerifyError::DeviceIdMismatch(d.clone(), device_id.into()));
     }
-    if let Some(i) = &claims.install_id {
-        if i != install_id {
-            return Err(VerifyError::InstallIdMismatch(i.clone(), install_id.into()));
-        }
+    if let Some(i) = &claims.install_id
+        && !install_id.is_empty()
+        && !i.eq_ignore_ascii_case(install_id)
+    {
+        return Err(VerifyError::InstallIdMismatch(i.clone(), install_id.into()));
     }
-    if let Some(ref_key) = license_ref {
-        if let Some(lr) = &claims.license_ref {
-            if lr != ref_key {
-                return Err(VerifyError::LicenseRefMismatch(lr.clone(), ref_key.into()));
-            }
-        }
+    if let Some(ref_key) = license_ref
+        && let Some(lr) = &claims.license_ref
+        && !lr.eq_ignore_ascii_case(ref_key)
+    {
+        return Err(VerifyError::LicenseRefMismatch(lr.clone(), ref_key.into()));
     }
     if let Some(expected) = expected_kind {
-        let actual = claims.kind.as_deref().unwrap_or("");
+        let actual = claims
+            .kind
+            .as_deref()
+            .or(envelope.kind.as_deref())
+            .unwrap_or("");
         if actual != expected {
             return Err(VerifyError::KindMismatch(actual.into(), expected.into()));
         }
@@ -264,11 +409,30 @@ pub fn verify(
                     license_ref.unwrap_or("").into(),
                 ));
             }
-            "activation" if claims.device_id.is_none() => {
-                return Err(VerifyError::DeviceIdMismatch(
-                    "<missing>".into(),
-                    device_id.into(),
-                ));
+            "activation" | "refresh" => {
+                if claims.device_id.is_none() {
+                    return Err(VerifyError::DeviceIdMismatch(
+                        "<missing>".into(),
+                        device_id.into(),
+                    ));
+                }
+                if license_ref.is_some() && claims.license_ref.is_none() {
+                    return Err(VerifyError::LicenseRefMismatch(
+                        "<missing>".into(),
+                        license_ref.unwrap_or("").into(),
+                    ));
+                }
+            }
+            "status" => {
+                if license_ref.is_some()
+                    && claims.valid != Some(false)
+                    && claims.license_ref.is_none()
+                {
+                    return Err(VerifyError::LicenseRefMismatch(
+                        "<missing>".into(),
+                        license_ref.unwrap_or("").into(),
+                    ));
+                }
             }
             _ => {}
         }
@@ -377,6 +541,7 @@ mod tests {
         let env = SignedEnvelope {
             algorithm: "RS256".into(), // 必须是 Ed25519
             key_id: PRISM_KEY_ID.into(),
+            kind: Some("activation".into()),
             payload: base64url_encode(payload.as_bytes()),
             signature: base64url_encode(&sig.to_bytes()),
             token_expires_at: 9999999999,
@@ -389,73 +554,196 @@ mod tests {
     #[test]
     fn test_verify_accepts_valid_signed_envelope_roundtrip() {
         // 全链路自签验证：临时密钥对自签 payload → 临时 VerifyingKey 验签 == true
-        // （注：生产 verify 用的是全局 PUBKEY_PRISM_1，此处用临时密钥独立验证算法本身）
         let sk = SigningKey::generate(&mut rand::rngs::OsRng);
         let vk = sk.verifying_key();
         let payload_bytes = br#"{"kind":"activation","deviceId":"dev-123","installId":"inst-abc","licenseRef":"LIC-001","issuedAt":1700000000,"tokenExpiresAt":9999999999,"plan":"pro","subscriptionActive":true}"#;
-        assert!(
-            (150..=300).contains(&payload_bytes.len()),
-            "测试 payload 必须落在 150..=300 范围（实际 {}）",
-            payload_bytes.len()
-        );
         let sig = sk.sign(payload_bytes);
         assert_eq!(sig.to_bytes().len(), 64, "签名必须正好 64 字节");
-        // 关键：临时公钥能验证自己签的 payload
         assert!(
             vk.verify(payload_bytes, &sig).is_ok(),
             "Ed25519 自签信封必须能被同一密钥对的 VerifyingKey 验签通过"
         );
-        // payload/sig 都通过 base64url 无 padding 解码再喂给 verify 也必须 OK
-        let env_payload = base64url_encode(payload_bytes);
-        let env_sig = base64url_encode(&sig.to_bytes());
-        assert_eq!(
-            base64url_no_pad_decode(&env_payload).unwrap().as_slice(),
-            payload_bytes,
-            "base64url 无 padding 往返必须无损还原 payloadBytes"
+        let env = SignedEnvelope {
+            algorithm: "Ed25519".into(),
+            key_id: PRISM_KEY_ID.into(),
+            kind: Some("activation".into()),
+            payload: base64url_encode(payload_bytes),
+            signature: base64url_encode(&sig.to_bytes()),
+            token_expires_at: 9999999999,
+        };
+        let claims = verify_with_key(
+            &vk,
+            &env,
+            "dev-123",
+            "inst-abc",
+            Some("LIC-001"),
+            Some("activation"),
+            1700000010,
+        )
+        .expect("完整验签链路必须通过");
+        assert_eq!(claims.plan.as_deref(), Some("pro"));
+        assert_eq!(claims.subscription_active, Some(true));
+    }
+
+    /// 生产实测回归：直接用内置生产公钥 prism-1 验签来自 https://prism.sarl/api/app/heartbeat
+    /// 的真实 404 字节 app_policy 签名信封，杜绝 payload 长度或字段命名不兼容导致全量验签失败。
+    #[test]
+    fn test_verify_live_production_app_policy_envelope() {
+        let env = SignedEnvelope {
+            algorithm: "Ed25519".into(),
+            key_id: "prism-1".into(),
+            kind: Some("app_policy".into()),
+            payload: "eyJpbnN0YWxsSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDAiLCJkZXZpY2VJZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJsaWNlbnNlUmVmIjpudWxsLCJwbGFuIjpudWxsLCJzdWJzY3JpcHRpb25BY3RpdmUiOmZhbHNlLCJleHBpcmVzQXQiOm51bGwsIm1heFNlYXRzIjoxLCJkZXZpY2VCb3VuZCI6bnVsbCwiaW5jbHVkZWRNYWpvciI6bnVsbCwiY3VycmVudE1ham9yIjoxLCJ2ZXJzaW9uSW5TY29wZSI6bnVsbCwiYWxwaGEiOmZhbHNlLCJ2IjoxLCJrZXlJZCI6InByaXNtLTEiLCJraW5kIjoiYXBwX3BvbGljeSIsImlzc3VlZEF0IjoxNzk2MDM5NjAwLCJ0b2tlbkV4cGlyZXNBdCI6MTc5NjA0MDUwMH0".into(),
+            signature: "F0UHC2gZzkLD23shmga1MkamOEu2iEfhfsMqnj_sAYAFvLqRh8gLwMibn-JH4ZRwEXCeVc4ZLlO8sgyXfxX4Dw".into(),
+            token_expires_at: 1796040500,
+        };
+        let claims = verify(
+            &env,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "00000000-0000-4000-8000-000000000000",
+            None,
+            Some("app_policy"),
+            1796039605,
+        )
+        .expect("生产真实 404 字节 app_policy 签名信封必须验签通过");
+        assert_eq!(claims.kind.as_deref(), Some("app_policy"));
+        assert_eq!(claims.key_id.as_deref(), Some("prism-1"));
+        assert_eq!(claims.max_seats, Some(1));
+        assert_eq!(claims.current_major, Some(1));
+        assert_eq!(claims.alpha, Some(false));
+        assert_eq!(claims.subscription_active, Some(false));
+    }
+
+    /// 生产 status 信封回归：>350 字节 + ISO8601 字符串 expiresAt + camelCase usedSeats/deviceBound
+    #[test]
+    fn test_verify_status_envelope_with_iso_expires_and_used_seats() {
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let vk = sk.verifying_key();
+        let dev = "91209f2afdf3b7e2cfb8325f427bc79be1234567890abcdef1234567890abcde";
+        let lref = "02d716abf16c817c";
+        let payload = format!(
+            r#"{{"kind":"status","keyId":"prism-1","licenseRef":"{lref}","deviceId":"{dev}","valid":true,"plan":"pro","status":"active","expiresAt":"2026-12-16T10:12:00.000Z","maxSeats":3,"usedSeats":2,"includedMajor":1,"syncAvailable":true,"revokedBefore":0,"deviceBound":true,"serverTime":1796039600,"issuedAt":1796039600,"tokenExpiresAt":1796040500}}"#
         );
-        assert_eq!(
-            base64url_no_pad_decode(&env_sig).unwrap().as_slice(),
-            sig.to_bytes(),
-            "base64url 无 padding 往返必须无损还原 sig"
+        assert!(payload.len() > 300, "真实 status payload 超过 300 字节");
+        let sig = sk.sign(payload.as_bytes());
+        let env = SignedEnvelope {
+            algorithm: "Ed25519".into(),
+            key_id: PRISM_KEY_ID.into(),
+            kind: Some("status".into()),
+            payload: base64url_encode(payload.as_bytes()),
+            signature: base64url_encode(&sig.to_bytes()),
+            token_expires_at: 1796040500,
+        };
+        let claims = verify_with_key(
+            &vk,
+            &env,
+            dev,
+            "inst-1",
+            Some(lref),
+            Some("status"),
+            1796039610,
+        )
+        .expect("status 签名信封必须验签通过并正确解析 ISO expiresAt 与 usedSeats");
+        assert_eq!(claims.valid, Some(true));
+        assert_eq!(claims.used_seats, Some(2));
+        assert_eq!(claims.max_seats, Some(3));
+        assert_eq!(claims.device_bound, Some(true));
+        assert_eq!(claims.sync_available, Some(true));
+        assert!(
+            claims.expires_at.is_some(),
+            "ISO 8601 expiresAt 必须成功解析为 Unix 秒"
         );
     }
 
     #[test]
-    fn test_payload_length_out_of_range_rejected() {
-        // payload 小于 150 字节必须被拒（长度边界检查优先于验签）
-        let short = b"{\"kind\":\"a\",\"d\":\"x\",\"t\":9999999999}";
-        assert!(short.len() < 150);
+    fn test_verify_sync_links_large_payload() {
+        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let vk = sk.verifying_key();
+        let lref = "02d716abf16c817c";
+        let long_url = format!(
+            "https://sub.example.com/api/v1/client/subscribe?token={}",
+            "a".repeat(240)
+        );
+        let payload = serde_json::json!({
+            "kind": "sync_links",
+            "keyId": "prism-1",
+            "licenseRef": lref,
+            "links": [
+                { "url": long_url, "name": "Sub 1" },
+                { "url": format!("{long_url}&n=2"), "name": "Sub 2" },
+                { "url": format!("{long_url}&n=3"), "name": "Sub 3" },
+            ],
+            "issuedAt": 1796039600,
+            "tokenExpiresAt": 1796040500
+        })
+        .to_string();
+        assert!(payload.len() > 800);
+        let sig = sk.sign(payload.as_bytes());
         let env = SignedEnvelope {
             algorithm: "Ed25519".into(),
             key_id: PRISM_KEY_ID.into(),
+            kind: Some("sync_links".into()),
+            payload: base64url_encode(payload.as_bytes()),
+            signature: base64url_encode(&sig.to_bytes()),
+            token_expires_at: 1796040500,
+        };
+        let claims = verify_with_key(
+            &vk,
+            &env,
+            "dev",
+            "inst",
+            Some(lref),
+            Some("sync_links"),
+            1796039610,
+        )
+        .expect("大尺寸 sync_links 签名信封必须验签通过");
+        assert_eq!(claims.kind.as_deref(), Some("sync_links"));
+    }
+
+    #[test]
+    fn test_payload_length_out_of_range_rejected() {
+        // payload 小于 32 字节或大于上限必须被拒（防 DoS 长度边界检查优先于验签）
+        let short = b"{\"kind\":\"a\"}";
+        assert!(short.len() < MIN_PAYLOAD_BYTES);
+        let env = SignedEnvelope {
+            algorithm: "Ed25519".into(),
+            key_id: PRISM_KEY_ID.into(),
+            kind: Some("activation".into()),
             payload: base64url_encode(short),
             signature: base64url_encode(&[0u8; 64]),
             token_expires_at: 9999999999,
         };
         let r = verify(&env, "x", "", None, Some("activation"), 0);
         assert!(matches!(r, Err(VerifyError::PayloadLength(_))));
+
+        let huge = vec![b'a'; MAX_PAYLOAD_BYTES_DEFAULT + 1];
+        let env_huge = SignedEnvelope {
+            algorithm: "Ed25519".into(),
+            key_id: PRISM_KEY_ID.into(),
+            kind: Some("activation".into()),
+            payload: base64url_encode(&huge),
+            signature: base64url_encode(&[0u8; 64]),
+            token_expires_at: 9999999999,
+        };
+        let r2 = verify(&env_huge, "x", "", None, Some("activation"), 0);
+        assert!(matches!(r2, Err(VerifyError::PayloadLength(_))));
     }
 
     #[test]
     fn test_sig_length_not_64_rejected() {
         // signature 长度不是 64 字节必须被拒
         let payload = r#"{"kind":"activation","deviceId":"device-abcdefghijklmnop","installId":"inst-abcdefghij","licenseRef":"LIC-001-ABCDEF","issuedAt":1700000000,"tokenExpiresAt":9999999999,"plan":"pro","subscriptionActive":true}"#;
-        assert!(
-            (150..=300).contains(&payload.len()),
-            "payload 必须落在 150..=300 范围（实际 {}）",
-            payload.len()
-        );
         let sig_b64 = base64url_encode(&[0u8; 32]); // 32 ≠ 64
         assert_eq!(sig_b64.len(), 43); // 32 字节 → 43 base64url 字符
         let env = SignedEnvelope {
             algorithm: "Ed25519".into(),
             key_id: PRISM_KEY_ID.into(),
+            kind: Some("activation".into()),
             payload: base64url_encode(payload.as_bytes()),
             signature: sig_b64,
             token_expires_at: 9999999999,
         };
         let r = verify(&env, "x", "", None, Some("activation"), 0);
-        eprintln!("verify result: {:?}", r);
         assert!(matches!(r, Err(VerifyError::SigLength(_))));
     }
 

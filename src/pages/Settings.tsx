@@ -711,8 +711,10 @@ export default function Settings() {
         ))}
       </SettingsGroup>
 
-      {/* Prism Pro：【APP-5 任务4】未激活展示 5 大模块引导，已激活极简单行 */}
-      {!proUnlocked ? (
+      {/* Prism Pro：【APP-5 任务4】未激活展示 5 大模块引导，已激活/离线待校验/买断超版本展示紧凑授权卡 */}
+      {!proUnlocked &&
+      entitlement.status !== "offline" &&
+      !(entitlement.status === "active" && entitlement.buyoutOutOfScope) ? (
         <div className="rounded-xl bg-surface border border-border p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -777,15 +779,21 @@ export default function Settings() {
               </span>
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                  entitlement.alpha
-                    ? "bg-surge-amber/15 text-surge-amber"
-                    : "bg-emerald-500/15 text-emerald-400"
+                  entitlement.buyoutOutOfScope || entitlement.status === "offline"
+                    ? "bg-yellow-500/15 text-yellow-400"
+                    : entitlement.alpha
+                      ? "bg-surge-amber/15 text-surge-amber"
+                      : "bg-emerald-500/15 text-emerald-400"
                 }`}
               >
-                {/* 【APP48】内测授权显示「内测」徽章，绝不冒充 Pro 订阅 */}
-                {entitlement.alpha
-                  ? t("pro.alphaBadge")
-                  : t("pro.status.active")}
+                {/* 【APP48】内测授权显示「内测」徽章；买断超版本/离线显示对应提醒徽章 */}
+                {entitlement.buyoutOutOfScope
+                  ? t("pro.buyoutOutOfScopeBadge")
+                  : entitlement.status === "offline"
+                    ? t("pro.status.offline")
+                    : entitlement.alpha
+                      ? t("pro.alphaBadge")
+                      : t("pro.status.active")}
               </span>
             </div>
             <div className="mt-1 truncate text-xs text-text-muted">

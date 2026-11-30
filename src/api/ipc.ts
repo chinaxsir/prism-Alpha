@@ -12,9 +12,9 @@ import { currentUiLang, sanitizeUiErrorText } from "@/utils/errorSanitizer";
 export const sanitizeKernelText = (msg: string): string =>
   msg.replace(/sing-?box|libbox/gi, "内核");
 
-/** 需要原样透传给业务层解析的错误码（Pro 激活 / 限流 / VPN 权限引导） */
+/** 需要原样透传给业务层解析的错误码（Pro 激活 / 限流 / 反激活 / 验签 / VPN 权限引导） */
 const PRESERVE_ERROR_RE =
-  /(rate_limited:|err_code:|err_raw:|invalid_key\b|email_mismatch\b|seat_limit_reached\b|activation_failed\b|activation_throttled\b|license_expired\b|license_blocked\b|alpha_device_bound\b|server_error\b)/i;
+  /(rate_limited:|err_code:|err_raw:|invalid_key\b|email_mismatch\b|seat_limit_reached\b|activation_failed\b|activation_throttled\b|license_expired\b|license_blocked\b|alpha_device_bound\b|signature_invalid\b|trial_unbind_not_allowed\b|alpha_unbind_not_allowed\b|unbind_not_allowed\b|server_error\b)/i;
 const PRESERVE_HINTS = [
   "nevnperrordomain",
   "permission denied",
@@ -257,22 +257,35 @@ export interface Entitlement {
   expiresAt: number | null;
   source: EntitlementSource | null;
   lastVerifiedAt: number;
-  /** 服务端方案：free | pro | team */
+  /** 服务端方案：free（试用）| pro（月付订阅）| team（买断） */
   plan: string | null;
   /** 授权席位上限 */
   maxSeats: number | null;
-  /** 已用席位 */
+  /** 已用席位（与管理后台实时同步） */
   usedSeats: number | null;
-  /** 【APP48】服务端是否允许订阅云端同步（Alpha 内测授权恒为 false） */
+  /** 【APP48】服务端是否允许订阅云端同步（Alpha 内测与试用授权恒为 false） */
   syncAvailable: boolean;
   /** 【APP48】Alpha 内测授权标记：true 时展示「Alpha 内测版」并隐藏云端同步 */
   alpha: boolean;
+  /** 买断锁定的大版本号（plan=team 时有效） */
+  includedMajor?: number | null;
+  /** 服务端判定的当前版本是否在买断范围内 */
+  versionInScope?: boolean | null;
+  /** 买断超出版本范围：基础 VPN 继续可用，Pro 功能受限 */
+  buyoutOutOfScope?: boolean;
+}
+
+export interface ControlBlock {
+  reason: string;
+  message: string;
 }
 
 export const activatePro = (code: string, email: string) =>
   invoke<Entitlement>("activate_pro", { code, email });
 export const getEntitlement = () =>
   invoke<Entitlement>("get_entitlement");
+export const getControlBlock = () =>
+  invoke<ControlBlock | null>("get_control_block");
 /** 最近一次授权剥夺原因：unbound / expired / alpha_unbound / alpha_expired / deactivated / null */
 export const getRevokeReason = () =>
   invoke<

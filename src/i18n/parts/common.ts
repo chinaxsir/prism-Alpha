@@ -256,6 +256,10 @@ const zh: Record<string, string> = {
   "pro.status.alphaActive": "内测授权生效中",
   "pro.alphaSyncOff": "内测授权不包含订阅云端同步",
   "pro.alphaNoUnbind": "内测 Key 仅绑 1 台设备，解绑请联系管理员",
+  "pro.trialNoUnbind": "试用版不支持自行解绑设备，如需处理请联系管理员",
+  "pro.buyoutOutOfScopeBadge": "版本超限",
+  "pro.buyoutOutOfScopeBanner":
+    "您的买断授权覆盖至主版本 v{included}，当前版本 Pro 高级功能受限，基础 VPN 继续可用；如需解锁新版本请前往官网升级。",
   "pro.licenseLabel": "License Key（必填）",
   "pro.licensePlaceholder": "你获取到的许可密钥",
   "pro.emailLabel": "注册邮箱（必填）",
@@ -310,7 +314,7 @@ const zh: Record<string, string> = {
   "pro.err.activation_failed.detail":
     "核对 Key 与注册邮箱是否一致（建议复制粘贴，注意大小写与空格）；确认订阅未过期。确认无误仍失败时，请通过工单联系我们。",
   "pro.err.seat_limit_reached.title":
-    "设备数已达当前档位上限（试用 1 台 / Pro 3 台 / 买断 5 台）",
+    "设备数已达当前档位上限（试用 1 台 / Pro 3 台 / 买断 3 台）",
   "pro.err.seat_limit_reached.detail":
     "登录用户面板，在「设备管理」中解绑不再使用的设备，再用同一 License Key 重新激活。",
   "pro.err.activation_throttled.title": "短时间内激活失败次数过多，触发安全保护",
@@ -329,6 +333,9 @@ const zh: Record<string, string> = {
   "pro.err.alpha_device_bound.title": "内测授权已绑定其他设备",
   "pro.err.alpha_device_bound.detail":
     "Alpha 内测 Key 仅支持绑定 1 台设备，客户端不支持自行解绑，请联系管理员解绑后再激活。",
+  "pro.err.signature_invalid.title": "授权响应安全校验未通过",
+  "pro.err.signature_invalid.detail":
+    "请确认系统时间准确、未使用异常抓包代理，并将客户端更新至最新版本后重试。",
   "pro.modules.goAim": "Go AIM · AI/流媒体智选",
   "pro.modules.goLan": "Go Lan · 回家内网直通",
   "pro.modules.goCus": "Go Cus · 覆写/改写/脚本",
@@ -362,7 +369,7 @@ const zh: Record<string, string> = {
   "pro.name.goCus": "Go Cus 模块中心",
   "pro.name.sync": "多端云同步",
   "pro.seatsHint":
-    "支持试用版（1 台）、Pro 订阅（3 台）与终身买断（5 台）。凭 License Key 与注册邮箱联合验证，激活即自动绑定本机设备 ID。",
+    "支持试用版（1 台）、Pro 订阅（3 台）与终身买断（3 台）。凭 License Key 与注册邮箱联合验证，激活即自动绑定本机设备 ID。",
   "pro.goAimRequired": "Go AIM 是 Pro 专属功能，请先激活授权",
   "app.vpnRevoked": "系统 VPN 已被关闭，代理已停止",
   "appControl.versionBlocked": "当前版本已停止支持",
@@ -632,6 +639,11 @@ const en: Record<string, string> = {
   "pro.alphaSyncOff": "Alpha license does not include cloud sync",
   "pro.alphaNoUnbind":
     "Alpha key binds 1 device only; contact the administrator to unbind",
+  "pro.trialNoUnbind":
+    "Trial licenses cannot be self-unbound; contact support if needed",
+  "pro.buyoutOutOfScopeBadge": "Upgrade Needed",
+  "pro.buyoutOutOfScopeBanner":
+    "Your buyout covers up to v{included}. Pro features are limited on this version while core VPN remains available. Visit our site to upgrade.",
   "pro.licenseLabel": "License Key (required)",
   "pro.licensePlaceholder": "The license key you received",
   "pro.emailLabel": "Account Email (required)",
@@ -688,7 +700,7 @@ const en: Record<string, string> = {
   "pro.err.activation_failed.detail":
     "Check that the key and registered email match (copy-paste recommended; mind case and spaces) and that the subscription is not expired. If it still fails, contact us via a ticket.",
   "pro.err.seat_limit_reached.title":
-    "Device limit reached for this plan (Trial 1 / Pro 3 / Lifetime 5)",
+    "Device limit reached for this plan (Trial 1 / Pro 3 / Lifetime 3)",
   "pro.err.seat_limit_reached.detail":
     "Open the user panel, unbind unused devices under Device Management, then reactivate with the same License Key.",
   "pro.err.activation_throttled.title":
@@ -715,6 +727,9 @@ const en: Record<string, string> = {
     "Alpha license already bound to another device",
   "pro.err.alpha_device_bound.detail":
     "An Alpha License Key can bind only 1 device and cannot be unbound by the client. Please contact the administrator to unbind it, then activate again.",
+  "pro.err.signature_invalid.title": "License signature verification failed",
+  "pro.err.signature_invalid.detail":
+    "Check your system clock, disable untrusted interception proxies, and update the app to the latest version before retrying.",
   "pro.modules.goAim": "Go AIM · Smart Unlock",
   "pro.modules.goLan": "Go Lan · Home Intranet",
   "pro.modules.goCus": "Go Cus · Override & Script",
@@ -748,7 +763,7 @@ const en: Record<string, string> = {
   "pro.name.goCus": "Go Cus Module Center",
   "pro.name.sync": "Cloud Sync",
   "pro.seatsHint":
-    "Trial (1 device), Pro subscription (3) and lifetime (5) supported. License Key and email are verified jointly; activation binds this device ID automatically.",
+    "Trial (1 device), Pro subscription (3) and lifetime (3) supported. License Key and email are verified jointly; activation binds this device ID automatically.",
   "pro.goAimRequired": "Go AIM is a Pro feature, please activate first",
   "app.vpnRevoked": "System VPN was turned off, proxy stopped",
   "appControl.versionBlocked": "This app version is no longer supported",
