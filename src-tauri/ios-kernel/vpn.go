@@ -128,12 +128,24 @@ func PrismVPNStart(configContent *C.char, workDir *C.char) *C.char {
 		return C.CString("vpn setup: " + err.Error())
 	}
 
-	service, err := libbox.NewService(C.GoString(configContent), &prismPlatform{})
+	// 启动无公网穿透本地回环 P2P/中继桥（若 golan_p2p.json 不存在则零开销直通）
+	effectiveCfg := StartGoLanP2PFromWorkDir(
+		C.GoString(configContent),
+		wd,
+		func(fd int32) {
+			_ = C.prism_call_protect(vpnCbs, C.int(fd))
+		},
+		vpnLogf,
+	)
+
+	service, err := libbox.NewService(effectiveCfg, &prismPlatform{})
 	if err != nil {
+		StopGoLanP2P()
 		return C.CString("create vpn service: " + err.Error())
 	}
 	if err := service.Start(); err != nil {
 		_ = service.Close()
+		StopGoLanP2P()
 		return C.CString("start vpn service: " + err.Error())
 	}
 	vpnService = service
@@ -152,6 +164,8 @@ func PrismVPNStop() {
 	inst := vpnService
 	vpnService = nil
 	vpnMu.Unlock()
+
+	StopGoLanP2P()
 
 	if inst != nil {
 		done := make(chan struct{})

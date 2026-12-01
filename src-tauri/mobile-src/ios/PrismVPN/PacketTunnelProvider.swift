@@ -1510,6 +1510,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return out
     }
 
+    /// 无公网穿透侧车（workDir/golan_p2p.json）提取中继服务器公网 IPv4，
+    /// 纳入 golan_wg_server.txt 排除路由，避免外层 P2P/中继流量回环进入 utun。
+    private func loadGoLanP2pRelayIPs(_ workDir: URL) -> [String] {
+        let url = workDir.appendingPathComponent("golan_p2p.json")
+        guard let data = try? Data(contentsOf: url),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        else { return [] }
+        var out: [String] = []
+        for item in arr {
+            if let ip = item["relay_ip"] as? String {
+                let clean = cleanVisibleASCII(ip)
+                if isValidIPv4Literal(clean), !clean.hasPrefix("127."), !out.contains(clean) {
+                    out.append(clean)
+                }
+            }
+        }
+        return out
+    }
+
     /// 【APP40 任务2】On-Demand 直连侧车：本轮被判定为「同局域网直连」的网段
     /// （workDir/golan_bypass.json: [{"tag","cidrs"}]）。openTun 读取后
     /// 写入 ipv4Settings.excludedRoutes，让这些网段根本不进入 utun。
@@ -2652,10 +2671,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     // 【APP60 任务3.4】iOS 扩展也同步：workers 4 多核并行
                     outbounds[i]["workers"] = 4
                     // 【APP31 任务1】物理网卡硬绑定兜底清理 inet4_bind_address
-                    // / routing_mark，保留 bind_interface 让外层 UDP 直链。
+                    // / routing_mark；公网直连 WG 绑定活跃物理网卡，而无公网穿透的
+                    // 本地回环桥（127.0.0.1）必须绑定 lo0，防止 route.default_interface
+                    // 抢占回环流量导致 EHOSTUNREACH。
                     outbounds[i].removeValue(forKey: "inet4_bind_address")
                     outbounds[i].removeValue(forKey: "routing_mark")
-                    if !physIfName.isEmpty {
+                    if isLoopbackSidecar {
+                        outbounds[i]["bind_interface"] = "lo0"
+                    } else if !physIfName.isEmpty {
                         outbounds[i]["bind_interface"] = physIfName
                     }
                 }
@@ -3249,7 +3272,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let bypassData = try? JSONSerialization.data(withJSONObject: bypassPayload) {
             try? bypassData.write(to: bypassSidecarURL)
         }
-        // 【APP31 任务1】各档案 WG 服务端公网 IPv4 落盘 sidecar
+        // 【APP31 任务1】各档案 WG 服务端公网 IPv4（含无公网穿透中继 IP）落盘 sidecar
+        for relayIP in loadGoLanP2pRelayIPs(workDir) where !wgServerIPs.contains(relayIP) {
+            wgServerIPs.append(relayIP)
+        }
         let wgServerSidecarURL = workDir.appendingPathComponent("golan_wg_server.txt")
         try? wgServerIPs.joined(separator: "\n")
             .write(to: wgServerSidecarURL, atomically: true, encoding: .utf8)

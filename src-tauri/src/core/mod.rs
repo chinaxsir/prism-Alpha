@@ -16,6 +16,7 @@ pub mod go_aim;
 pub mod go_cus;
 pub mod go_cus_script;
 pub mod go_lan;
+pub mod go_lan_p2p;
 pub mod kernel;
 pub mod license;
 pub mod logger;

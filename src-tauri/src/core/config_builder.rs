@@ -1387,6 +1387,19 @@ pub fn build(
     // 绝不把域名拼进 ip_cidr ("host/32") 触发内核 ParsePrefix 崩溃。
     let mut wg_server_ips: Vec<String> = Vec::new();
     let mut wg_server_domains: Vec<String> = Vec::new();
+    // 无公网穿透中继服务器与直连候选端点同样加入直连豁免，防止 STUN / P2P / 中继外层流量绕道海外节点
+    let (p2p_bypass_ips, p2p_bypass_domains) =
+        crate::core::go_lan_p2p::collect_p2p_bypass_targets(go_lan_cfg);
+    for ip in p2p_bypass_ips {
+        if !wg_server_ips.iter().any(|x| x == &ip) {
+            wg_server_ips.push(ip);
+        }
+    }
+    for dom in p2p_bypass_domains {
+        if !wg_server_domains.iter().any(|x| x == &dom) {
+            wg_server_domains.push(dom);
+        }
+    }
     if !lan_outbounds.is_empty() {
         let archive_count = lan_outbounds.len();
         let lan_hosts: Vec<String> = lan_outbounds
@@ -1488,14 +1501,61 @@ pub fn build(
                 );
             }
         }
+        // 无公网穿透 P2P / 中继边车描述文件（供移动端 VPN 进程内 Go golan_p2p.go 承载，绝不进入 sing-box JSON）
+        let p2p_dev_id = crate::core::license::device_id(data_dir).unwrap_or_default();
+        let p2p_lic_key = crate::core::license::cached_credentials(data_dir)
+            .map(|(lic, _)| lic)
+            .unwrap_or_default();
+        let p2p_specs = crate::core::go_lan_p2p::collect_active_p2p_specs(
+            go_lan_cfg,
+            &p2p_dev_id,
+            &p2p_lic_key,
+        );
+        if !p2p_specs.is_empty() {
+            let p2p_sidecar = work_dir.join("golan_p2p.json");
+            match serde_json::to_string(&p2p_specs) {
+                Ok(text) => {
+                    if let Err(e) = crate::core::store::atomic_write(&p2p_sidecar, text.as_bytes())
+                    {
+                        warnings.push(format!("写入 golan_p2p.json 失败: {e}"));
+                    }
+                    #[cfg(target_os = "ios")]
+                    if let Some(group) = crate::platform::ios::app_group_dir() {
+                        let shared_work = std::path::Path::new(&group).join("prism_work");
+                        let _ = std::fs::create_dir_all(&shared_work);
+                        let _ = crate::core::store::atomic_write(
+                            &shared_work.join("golan_p2p.json"),
+                            text.as_bytes(),
+                        );
+                    }
+                }
+                Err(e) => warnings.push(format!("序列化 golan_p2p.json 失败: {e}")),
+            }
+        } else {
+            let _ = std::fs::remove_file(work_dir.join("golan_p2p.json"));
+            #[cfg(target_os = "ios")]
+            if let Some(group) = crate::platform::ios::app_group_dir() {
+                let _ = std::fs::remove_file(
+                    std::path::Path::new(&group)
+                        .join("prism_work")
+                        .join("golan_p2p.json"),
+                );
+            }
+        }
     } else {
         let _ = std::fs::remove_file(work_dir.join("golan_profiles.json"));
+        let _ = std::fs::remove_file(work_dir.join("golan_p2p.json"));
         #[cfg(target_os = "ios")]
         if let Some(group) = crate::platform::ios::app_group_dir() {
             let _ = std::fs::remove_file(
                 std::path::Path::new(&group)
                     .join("prism_work")
                     .join("golan_profiles.json"),
+            );
+            let _ = std::fs::remove_file(
+                std::path::Path::new(&group)
+                    .join("prism_work")
+                    .join("golan_p2p.json"),
             );
         }
     }

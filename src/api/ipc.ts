@@ -477,12 +477,50 @@ export interface WgManualConfig {
   mtu: number;
 }
 
+/** 无公网穿透传输策略（分情况选路控制） */
+export type GoLanTransportPolicy = "auto" | "p2p_only" | "relay_only";
+
+/** 实时命中的内网连接路径 */
+export type GoLanTransportMode =
+  | "direct_lan"
+  | "direct_public"
+  | "p2p_ipv6"
+  | "p2p_udp"
+  | "relay_udp"
+  | "relay_tcp"
+  | "connecting"
+  | "idle";
+
+/** 单档案独立的无公网 P2P / 加密中继穿透参数（由控制面下发，本机私钥绝不上传） */
+export interface GoLanP2pConfig {
+  sessionId?: string;
+  clientPrivateKey?: string;
+  clientPublicKey?: string;
+  clientWgAddress?: string;
+  gatewayWgPubkey?: string;
+  gatewayDirect?: string;
+  gatewayIpv6Addrs?: string[];
+  gatewayStunAddr?: string;
+  relayUdpServer?: string;
+  relayTcpServer?: string;
+  relayIp?: string;
+  stunTicket?: string;
+  relayBindTicket?: string;
+  ticketExpiresAt?: number;
+  transportPolicy?: GoLanTransportPolicy;
+  relayUsedBytes?: number;
+  relayQuotaBytes?: number;
+  effectiveRateMbps?: number;
+  gatewayOnline?: boolean;
+  lastSyncedAt?: number;
+}
+
 /** 【APP40 任务2】单路内网档案（家里 / 公司 / 工作室……）。 */
 export interface GoLanProfile {
   id: string;
   name: string;
   enabled: boolean;
-  /** 命中本机同网段时跳过隧道，直接走局域网（默认 true） */
+  /** 命中本机同网段时跳过隧道，直接走局域网（默认 false） */
   bypassOnLocalLan: boolean;
   /** 可选：显式指定的 Wi-Fi SSID（留空按网段智能匹配） */
   localWifiSsid: string;
@@ -497,6 +535,10 @@ export interface GoLanProfile {
   managedServer?: string;
   /** 单档案独立的设备识别码 */
   deviceCode?: string;
+  /** 单档案独立的托管缓存出站 */
+  cachedOutbound?: unknown | null;
+  /** 单档案独立的无公网 P2P / 中继穿透配置 */
+  p2pConfig?: GoLanP2pConfig | null;
   /** 【APP54 任务1】后端注入的运行时直连状态（不参与保存） */
   isDirect?: boolean;
 }
@@ -543,6 +585,8 @@ export const normalizeGoLanProfile = (raw: Partial<GoLanProfile> | null, index: 
           : undefined,
     managedServer: typeof p.managedServer === "string" ? p.managedServer : "",
     deviceCode: typeof p.deviceCode === "string" ? p.deviceCode : "",
+    cachedOutbound: p.cachedOutbound ?? null,
+    p2pConfig: p.p2pConfig && typeof p.p2pConfig === "object" ? p.p2pConfig : null,
     isDirect: p.isDirect === true,
   };
 };
@@ -590,6 +634,15 @@ export interface GoLanProfileStatus {
   state: "direct" | "tunnel";
   bypassCidrs: string[];
   tunnelCidrs: string[];
+  /** 无公网穿透实时传输路径 */
+  transportMode?: GoLanTransportMode;
+  peerAddr?: string;
+  observedStun?: string;
+  gatewayOnline?: boolean;
+  relayUsedBytes?: number;
+  relayQuotaBytes?: number;
+  effectiveRateMbps?: number;
+  lastError?: string;
 }
 export interface GoLanStatus {
   profiles: GoLanProfileStatus[];
@@ -619,8 +672,20 @@ export const getGoLanSettings = async (): Promise<GoLanSettings> =>
   normalizeGoLanSettings(await invoke<GoLanSettings>("get_go_lan_settings"));
 export const saveGoLanSettings = (settings: GoLanSettings) =>
   invoke<string[]>("save_go_lan_settings", { settings });
-export const syncGoLanManaged = async (): Promise<GoLanSettings> =>
-  normalizeGoLanSettings(await invoke<GoLanSettings>("sync_go_lan_managed"));
+export const syncGoLanManaged = async (opts?: {
+  profileId?: string;
+  managedServer?: string;
+  deviceCode?: string;
+  transportPolicy?: GoLanTransportPolicy;
+}): Promise<GoLanSettings> =>
+  normalizeGoLanSettings(
+    await invoke<GoLanSettings>("sync_go_lan_managed", {
+      profileId: opts?.profileId ?? null,
+      managedServer: opts?.managedServer ?? null,
+      deviceCode: opts?.deviceCode ?? null,
+      transportPolicy: opts?.transportPolicy ?? null,
+    }),
+  );
 
 /** 【APP-5 任务2 / APP6 任务2】穿过 go-lan-home 隧道检测指定内网 IP 可达性。
  *  targetIp 可省略：后端自动从 WireGuard local_address 推导对端网关
@@ -710,7 +775,8 @@ export const isGoLanConfigured = (cfg: GoLanSettings): boolean => {
       const effectiveMode = p.mode ?? cfg.mode;
       if (effectiveMode === "manual") return hasManualLink(p);
       const code = (p.deviceCode ?? "").trim() || (p.mode ? "" : (cfg.deviceCode ?? "").trim());
-      return code.length > 0;
+      const hasP2p = Boolean(p.p2pConfig?.gatewayWgPubkey && p.p2pConfig?.sessionId);
+      return code.length > 0 || hasP2p;
     });
   }
   if (cfg.mode === "manual") {

@@ -1,4 +1,10 @@
-import type { GoLanProfile, GoLanSettings, WgManualConfig } from "@/api/ipc";
+import type {
+  GoLanP2pConfig,
+  GoLanProfile,
+  GoLanSettings,
+  GoLanTransportPolicy,
+  WgManualConfig,
+} from "@/api/ipc";
 
 export type GoLanMethod = "wg" | "uri";
 
@@ -24,11 +30,22 @@ export interface GoLanForm {
   lanDomains: string;
   managedServer: string;
   deviceCode: string;
+  /** 无公网穿透传输策略：auto | p2p_only | relay_only */
+  transportPolicy: GoLanTransportPolicy;
+  /** 本档案最近一次同步到的无公网 P2P / 中继只读摘要 */
+  p2pConfig: GoLanP2pConfig | null;
 }
 
 export const WG_DEFAULT_PORT = 51820;
 export const WG_DEFAULT_MTU = 1380;
 export const MANAGED_SERVER_DEFAULT = "https://prism.sarl";
+
+export function normalizeTransportPolicy(raw?: string | null): GoLanTransportPolicy {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "p2p_only" || s === "p2p") return "p2p_only";
+  if (s === "relay_only" || s === "relay") return "relay_only";
+  return "auto";
+}
 
 /** 零宽隐形字符 + 空白（防 iOS 微信/网页粘贴带入 \u2060 导致内核解析失败） */
 const INVISIBLE_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\s]/g;
@@ -82,6 +99,8 @@ export function createBlankGoLanProfile(id: string, name: string): GoLanProfile 
     mode: "manual",
     managedServer: "",
     deviceCode: "",
+    cachedOutbound: null,
+    p2pConfig: null,
     wgConfig: {
       server: "",
       serverPort: 0,
@@ -117,6 +136,8 @@ export function createBlankGoLanForm(id = "home", name = ""): GoLanForm {
     lanDomains: "",
     managedServer: "",
     deviceCode: "",
+    transportPolicy: "auto",
+    p2pConfig: null,
   };
 }
 
@@ -133,7 +154,12 @@ export function isProfileBlank(p: GoLanProfile): boolean {
   );
   const hasUri = Boolean((p.nodeUri ?? "").trim());
   const hasCidrs = Array.isArray(p.lanCidrs) && p.lanCidrs.length > 0;
-  const hasManaged = Boolean((p.deviceCode ?? "").trim() || (p.managedServer ?? "").trim());
+  const hasManaged = Boolean(
+    (p.deviceCode ?? "").trim() ||
+      (p.managedServer ?? "").trim() ||
+      p.p2pConfig?.sessionId ||
+      p.cachedOutbound,
+  );
   const hasProbe = Boolean((p.probeTarget ?? "").trim());
   return !hasWg && !hasUri && !hasCidrs && !hasManaged && !hasProbe;
 }
@@ -203,6 +229,8 @@ export function applyProfileToForm(p: GoLanProfile, s?: GoLanSettings | null): G
     lanDomains: isProfileBlank(p) ? "" : (s?.lanDomains ?? []).join("\n"),
     managedServer,
     deviceCode,
+    transportPolicy: normalizeTransportPolicy(p.p2pConfig?.transportPolicy),
+    p2pConfig: p.p2pConfig ?? null,
   };
 }
 
@@ -239,6 +267,8 @@ export function applyGoLanLoaded(s: GoLanSettings, defaultHomeName = "家里"): 
     lanDomains: (s.lanDomains ?? []).join("\n"),
     managedServer: s.mode === "managed" ? (s.managedServer || MANAGED_SERVER_DEFAULT) : "",
     deviceCode: s.mode === "managed" ? (s.deviceCode ?? "") : "",
+    transportPolicy: "auto",
+    p2pConfig: null,
   };
 }
 
@@ -270,6 +300,23 @@ export function formToProfile(
         }
       : null;
 
+  const cleanedCode = cleanGoLanInput(f.deviceCode);
+  const keepManagedCache =
+    f.mode === "managed" &&
+    Boolean(cleanedCode) &&
+    Boolean(prev) &&
+    cleanGoLanInput(prev?.deviceCode ?? "") === cleanedCode;
+  const baseP2p =
+    f.mode === "managed" && Boolean(cleanedCode)
+      ? (f.p2pConfig ?? (keepManagedCache ? (prev?.p2pConfig ?? null) : null))
+      : null;
+  const p2pConfig: GoLanP2pConfig | null = baseP2p
+    ? {
+        ...baseP2p,
+        transportPolicy: normalizeTransportPolicy(f.transportPolicy),
+      }
+    : null;
+
   return {
     id: f.id,
     name: f.name.trim() || fallbackName,
@@ -284,6 +331,8 @@ export function formToProfile(
     probeTarget: f.probeTarget.trim(),
     mode: f.mode,
     managedServer: cleanGoLanInput(f.managedServer),
-    deviceCode: cleanGoLanInput(f.deviceCode),
+    deviceCode: cleanedCode,
+    cachedOutbound: keepManagedCache ? (prev?.cachedOutbound ?? null) : null,
+    p2pConfig,
   };
 }

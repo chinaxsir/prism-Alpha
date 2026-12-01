@@ -369,6 +369,24 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
     } else {
         (Default::default(), Default::default())
     };
+    // 桌面端：在生成 sing-box 配置前先拉起/对齐无公网穿透本地回环桥，拿到真实绑定端口
+    // （失败仅告警，绝不阻断主代理内核启动）
+    if pro_unlocked {
+        let dev_id = crate::core::license::device_id(&state.data_dir).unwrap_or_default();
+        let lic_key = crate::core::license::cached_credentials(&state.data_dir)
+            .map(|(lic, _)| lic)
+            .unwrap_or_default();
+        if let Err(e) =
+            crate::core::go_lan_p2p::reconcile_desktop_tunnels(&go_lan_cfg, &dev_id, &lic_key).await
+        {
+            crate::core::logger::warn(
+                crate::core::logger::MOD_GO_LAN,
+                &format!("无公网穿透桥接初始化失败（不影响主代理启动）: {e}"),
+            );
+        }
+    } else {
+        crate::core::go_lan_p2p::stop_all_tunnels();
+    }
     // 桌面端 TUN 属于 Pro 专属：授权过期或撤销后自动降级为系统代理，确保重启/重连合规
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let mode = if !pro_unlocked && mode == RunMode::Tun {
@@ -1286,7 +1304,8 @@ pub(crate) async fn do_stop(state: &AppState) -> anyhow::Result<()> {
         guard.disable().await?;
     }
 
-    // 2. 停止内核
+    // 2. 停止内核与 Go Lan 桌面端无公网穿透桥接
+    crate::core::go_lan_p2p::stop_all_tunnels();
     let handle = state.kernel_handle.write().take();
     if let Some(handle) = handle {
         handle.shutdown().await?;
@@ -6302,11 +6321,49 @@ pub async fn save_go_lan_settings(
         serde_json::from_value(settings).map_err(|e| format!("配置格式错误: {e}"))?;
     // 【APP40 任务2】保存前自动迁移旧版单配置 → 多路档案，并校正档案 id
     crate::core::go_lan::normalize_go_lan_settings(&mut lan);
-    // 【APP52 任务3】标准 WireGuard 完整性硬校验：启用档案若是 WG 隧道
-    // （无分享链接）但 endpoint/私钥/CIDR 非标准 → 拒绝启用，绝不进入隧道。
-    if lan.enabled && lan.mode == "manual" {
+    // 保留已有无公网穿透档案的本地私钥/签名票据（当仅修改网段或传输策略时不会丢失；清空或更换设备码时不继承）
+    {
+        let prev_lan = state.go_lan.read().clone();
+        for p in lan.profiles.iter_mut() {
+            let eff_mode = p.mode.as_deref().unwrap_or(lan.mode.as_str());
+            if eff_mode != "managed" || p.device_code.trim().is_empty() {
+                continue;
+            }
+            if let Some(old) = prev_lan.profiles.iter().find(|o| o.id == p.id)
+                && old.device_code.trim() == p.device_code.trim()
+            {
+                if p.cached_outbound.is_none() {
+                    p.cached_outbound = old.cached_outbound.clone();
+                }
+                match (&mut p.p2p_config, &old.p2p_config) {
+                    (Some(next), Some(prev)) => {
+                        if next.client_private_key.trim().is_empty() {
+                            next.client_private_key = prev.client_private_key.clone();
+                            next.client_public_key = prev.client_public_key.clone();
+                        }
+                        if next.session_id.trim().is_empty() {
+                            let chosen_policy = next.transport_policy.clone();
+                            *next = prev.clone();
+                            if !chosen_policy.trim().is_empty() {
+                                next.transport_policy = chosen_policy;
+                            }
+                        }
+                    }
+                    (None, Some(prev)) if !p.lan_cidrs.is_empty() => {
+                        p.p2p_config = Some(prev.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // 【APP52 任务3】标准 WireGuard 完整性硬校验（逐档案按自身 mode 判定，不误拦无公网穿透档案）：
+    // 启用档案若是手动 WG 隧道（无分享链接）但 endpoint/私钥/CIDR 非标准 → 拒绝启用，绝不进入隧道。
+    if lan.enabled {
         for (_, profile) in crate::core::go_lan::enabled_profiles(&lan) {
-            if profile.node_uri.trim().is_empty()
+            let eff_mode = profile.mode.as_deref().unwrap_or(lan.mode.as_str());
+            if eff_mode == "manual"
+                && profile.node_uri.trim().is_empty()
                 && let Some(_wg) = profile.wg_config.as_ref()
                 && !crate::core::go_lan::is_valid_standard_wg_config(&profile)
             {
@@ -6427,6 +6484,7 @@ pub async fn get_go_lan_status(state: State<'_, AppState>) -> Result<serde_json:
         .await
         .unwrap_or_default()
     };
+    let p2p_runtime_map = crate::core::go_lan_p2p::get_runtime_status_map(&state.work_dir());
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut any_on_demand_direct = false;
     let mut profile_states = serde_json::Map::new();
@@ -6454,6 +6512,30 @@ pub async fn get_go_lan_status(state: State<'_, AppState>) -> Result<serde_json:
         profile_direct_map.insert(profile.id.clone(), serde_json::json!(direct_hit));
         // 【APP57 任务1.3】按名称同样下发，前端名称键查找也能命中
         profile_direct_map.insert(profile.name.clone(), serde_json::json!(direct_hit));
+
+        let p2p_rt = p2p_runtime_map
+            .get(&profile.id)
+            .or_else(|| p2p_runtime_map.get(&tag));
+        let eff_mode = profile.mode.as_deref().unwrap_or(lan.mode.as_str());
+        let transport_mode = if state_str == "direct" {
+            "direct_lan".to_string()
+        } else if eff_mode == "managed" {
+            p2p_rt
+                .map(|r| r.transport_mode.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if profile.p2p_config.as_ref().is_some_and(|c| c.is_usable()) {
+                        "idle".to_string()
+                    } else if profile.cached_outbound.is_some() {
+                        "direct_public".to_string()
+                    } else {
+                        "idle".to_string()
+                    }
+                })
+        } else {
+            "direct_public".to_string()
+        };
+        let p2p_cfg = profile.p2p_config.as_ref();
         items.push(serde_json::json!({
             "tag": tag,
             "id": profile.id,
@@ -6464,6 +6546,14 @@ pub async fn get_go_lan_status(state: State<'_, AppState>) -> Result<serde_json:
             "state": state_str,
             "bypassCidrs": bypassed,
             "tunnelCidrs": tunnel,
+            "transportMode": transport_mode,
+            "peerAddr": p2p_rt.map(|r| r.peer_addr.as_str()).unwrap_or(""),
+            "observedStun": p2p_rt.map(|r| r.observed_stun.as_str()).unwrap_or(""),
+            "gatewayOnline": p2p_rt.map(|r| r.gateway_online).or_else(|| p2p_cfg.map(|c| c.gateway_online)).unwrap_or(false),
+            "relayUsedBytes": p2p_rt.map(|r| r.relay_used_bytes).filter(|v| *v > 0).or_else(|| p2p_cfg.map(|c| c.relay_used_bytes)).unwrap_or(0),
+            "relayQuotaBytes": p2p_rt.map(|r| r.relay_quota_bytes).filter(|v| *v > 0).or_else(|| p2p_cfg.map(|c| c.relay_quota_bytes)).unwrap_or(0),
+            "effectiveRateMbps": p2p_rt.map(|r| r.effective_rate_mbps).filter(|v| *v > 0.0).or_else(|| p2p_cfg.map(|c| c.effective_rate_mbps)).unwrap_or(0.0),
+            "lastError": p2p_rt.map(|r| r.last_error.as_str()).unwrap_or(""),
         }));
     }
     for profile in lan.profiles.iter().filter(|p| !p.enabled) {
@@ -6528,19 +6618,47 @@ fn read_ios_bypass_sidecar(work_dir: &std::path::Path) -> Vec<(String, Vec<Strin
     }
 }
 
-/// Managed 模式：向授权服务器拉取回家节点配置
+/// Managed / 无公网穿透模式：向控制面拉取指定档案的网关配置与 P2P/中继穿透参数
 #[tauri::command]
 pub async fn sync_go_lan_managed(
+    profile_id: Option<String>,
+    managed_server: Option<String>,
+    device_code: Option<String>,
+    transport_policy: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     if !state.is_pro_active() {
         return Err("Go Lan 回家网络需要有效的 Pro 授权".into());
     }
-    let lan = crate::core::go_lan::sync_managed(&app).await?;
-    // 拉取成功后若内核运行中，重建配置生效
+    let lan = crate::core::go_lan::sync_managed(
+        &app,
+        profile_id.as_deref(),
+        managed_server.as_deref(),
+        device_code.as_deref(),
+        transport_policy.as_deref(),
+    )
+    .await?;
+    let _ = app.emit(
+        "go-lan://updated",
+        serde_json::to_value(&lan).unwrap_or_default(),
+    );
+    // 拉取成功后若内核运行中，异步重建配置并触发首次握手，避免前端长时间阻塞
     if *state.status.read() == CoreStatus::Running {
-        reload_running_core(&app, &state).await?;
+        let app_clone = app.clone();
+        let lan_clone = lan.clone();
+        tauri::async_runtime::spawn(async move {
+            let state_static = app_clone.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_clone, &state_static).await {
+                tracing::warn!("[go-lan] 同步无公网网关后重载内核失败: {e}");
+            } else if lan_clone.enabled {
+                spawn_go_lan_warmup(
+                    state_static.api_addr.read().clone(),
+                    state_static.api_secret.read().clone(),
+                    &lan_clone,
+                );
+            }
+        });
     }
     serde_json::to_value(lan).map_err(|e| sanitize_err(&e.to_string()))
 }

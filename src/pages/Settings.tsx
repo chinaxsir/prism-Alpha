@@ -567,7 +567,9 @@ export default function Settings() {
                       })`;
                     })
                     .join(" · ") ||
-                  `${goLanCfg?.wgConfig?.server}:${goLanCfg?.wgConfig?.serverPort} · ${(goLanCfg?.lanCidrs ?? []).join(", ")}`
+                  (goLanCfg?.wgConfig?.server
+                    ? `${goLanCfg.wgConfig.server}:${goLanCfg.wgConfig.serverPort} · ${(goLanCfg.lanCidrs ?? []).join(", ")}`
+                    : `${goLanCfg?.deviceCode || t("goLan.mode.managed")} · ${(goLanCfg?.lanCidrs ?? []).join(", ")}`)
                 }`
               : t("engine.goLan.desc")}
           </div>

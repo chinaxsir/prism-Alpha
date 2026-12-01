@@ -85,6 +85,88 @@ pub struct WgManualConfig {
     pub mtu: u32,
 }
 
+/// 无公网内网穿透配置（单档案独立保存，与手动 WG 严格隔离）。
+/// 支持 5 级自适应选路：同局域网直连 → 公网直连 → IPv6 P2P → STUN/UDP 打洞 → VPS UDP/TLS 1.3 加密盲中继。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GoLanP2pConfig {
+    /// 服务端分配的会话 ID（16 位 hex = 8 字节）
+    #[serde(default)]
+    pub session_id: String,
+    /// 本机为该档案独立生成的 Curve25519 私钥（Base64 44 位，永不离开本机）
+    #[serde(default)]
+    pub client_private_key: String,
+    /// 对应的 Curve25519 公钥（同步给内网 Agent 授权本机 peer）
+    #[serde(default)]
+    pub client_public_key: String,
+    /// 服务端分配的客户端 WireGuard 隧道虚拟地址（如 100.118.x.y/32）
+    #[serde(default)]
+    pub client_wg_address: String,
+    /// 内网 Agent 的 WireGuard 公钥
+    #[serde(default)]
+    pub gateway_wg_pubkey: String,
+    /// 情况 2：可选公网直连地址（host:port，有公网/DDNS 时优先直连）
+    #[serde(default)]
+    pub gateway_direct: String,
+    /// 情况 3：内网 Agent 公网 IPv6 候选地址列表
+    #[serde(default)]
+    pub gateway_ipv6_addrs: Vec<String>,
+    /// 情况 4：内网 Agent STUN 映射公网 IPv4:Port
+    #[serde(default)]
+    pub gateway_stun_addr: String,
+    /// STUN / UDP 中继服务器（如 ptp.prism.sarl:34780）
+    #[serde(default)]
+    pub relay_udp_server: String,
+    /// TCP TLS 1.3 中继服务器（如 ptp.prism.sarl:34781）
+    #[serde(default)]
+    pub relay_tcp_server: String,
+    /// 中继服务器冗余 IP（防 DNS 抖动）
+    #[serde(default)]
+    pub relay_ip: String,
+    /// 签名 STUN 探测票据（Base64URL 44 字节）
+    #[serde(default)]
+    pub stun_ticket: String,
+    /// 签名客户端中继绑定票据（Base64URL 37 字节）
+    #[serde(default)]
+    pub relay_bind_ticket: String,
+    /// 票据过期时间戳（Unix 秒）
+    #[serde(default)]
+    pub ticket_expires_at: i64,
+    /// 传输策略：auto（默认智能选路）| p2p_only（仅直连/P2P，0 中继流量）| relay_only（直接加密中继）
+    #[serde(default)]
+    pub transport_policy: String,
+    /// 最近同步到的本月已用中继字节数
+    #[serde(default)]
+    pub relay_used_bytes: u64,
+    /// 最近同步到的本月单户中继配额字节数
+    #[serde(default)]
+    pub relay_quota_bytes: u64,
+    /// 当前生效中继限速（Mbps）
+    #[serde(default)]
+    pub effective_rate_mbps: f64,
+    /// 内网 Agent 当前是否在线
+    #[serde(default)]
+    pub gateway_online: bool,
+    /// 最近一次成功同步时间戳（Unix 秒）
+    #[serde(default)]
+    pub last_synced_at: i64,
+}
+
+impl GoLanP2pConfig {
+    /// 是否具备启动无公网穿透桥接所需的最小完整参数
+    pub fn is_usable(&self) -> bool {
+        let has_keys = normalize_wg_key(&self.client_private_key).is_some()
+            && normalize_wg_key(&self.gateway_wg_pubkey).is_some();
+        let has_sid = crate::core::go_lan_p2p::decode_session_id(&self.session_id).is_some();
+        let has_ep = !self.gateway_direct.trim().is_empty()
+            || !self.gateway_ipv6_addrs.is_empty()
+            || !self.gateway_stun_addr.trim().is_empty()
+            || !self.relay_udp_server.trim().is_empty()
+            || !self.relay_tcp_server.trim().is_empty();
+        has_keys && has_sid && has_ep
+    }
+}
+
 /// 【APP40 任务2】单路内网档案（家里 / 公司 / 工作室……）。
 /// 每个 `enabled == true` 的档案在内核中生成独立的 `go-lan-{tag}` 出站。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,12 +202,18 @@ pub struct GoLanProfile {
     /// 新建空白档案显式写入 Some("manual")，严禁继承其他档案的 mode / managed 参数。
     #[serde(default)]
     pub mode: Option<String>,
-    /// 单档案独立的托管服务器地址（Managed 模式）
+    /// 单档案独立的托管服务器地址（Managed / 无公网穿透模式）
     #[serde(default)]
     pub managed_server: String,
-    /// 单档案独立的设备识别码（Managed 模式）
+    /// 单档案独立的设备识别码（Managed / 无公网穿透模式）
     #[serde(default)]
     pub device_code: String,
+    /// 单档案独立的托管缓存出站（情况 2：公网直连出站缓存，杜绝跨档案串染）
+    #[serde(default)]
+    pub cached_outbound: Option<Value>,
+    /// 单档案独立的无公网 P2P / 加密中继配置（情况 3/4/5）
+    #[serde(default)]
+    pub p2p_config: Option<GoLanP2pConfig>,
 }
 
 impl Default for GoLanProfile {
@@ -143,6 +231,8 @@ impl Default for GoLanProfile {
             mode: None,
             managed_server: String::new(),
             device_code: String::new(),
+            cached_outbound: None,
+            p2p_config: None,
         }
     }
 }
@@ -247,6 +337,8 @@ impl GoLanProfile {
             && wg_empty
             && self.lan_cidrs.is_empty()
             && self.device_code.trim().is_empty()
+            && self.cached_outbound.is_none()
+            && self.p2p_config.is_none()
     }
 
     /// 单路档案是否配置完整（与前端 isGoLanConfigured 对齐）。
@@ -260,7 +352,8 @@ impl GoLanProfile {
             } else {
                 ""
             };
-            return !code.is_empty() && !self.lan_cidrs.is_empty();
+            let has_p2p = self.p2p_config.as_ref().is_some_and(|p| p.is_usable());
+            return (!code.is_empty() || has_p2p) && !self.lan_cidrs.is_empty();
         }
         let has_cidrs = !self.lan_cidrs.is_empty();
         let has_uri = !self.node_uri.trim().is_empty();
@@ -341,13 +434,21 @@ fn is_base64_key_32(s: &str) -> bool {
 pub fn valid_enabled_tunnel_snapshot(settings: &GoLanSettings) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let top_enabled = settings.enabled;
-    for (tag, p) in enabled_profiles(settings) {
+    for (idx, (tag, p)) in enabled_profiles(settings).into_iter().enumerate() {
         if !p.enabled {
             continue;
         }
+        let effective_mode = p.mode.as_deref().unwrap_or(settings.mode.as_str());
         let has_uri = !p.node_uri.trim().is_empty();
         let has_valid_wg = is_valid_standard_wg_config(&p);
-        if !has_uri && !has_valid_wg {
+        let has_valid_p2p = effective_mode == "managed"
+            && p.p2p_config.as_ref().is_some_and(|c| c.is_usable())
+            && !p.lan_cidrs.is_empty();
+        let has_cached_managed = effective_mode == "managed"
+            && (p.cached_outbound.is_some()
+                || (idx == 0 && settings.cached_managed_outbound.is_some()))
+            && !p.lan_cidrs.is_empty();
+        if !has_uri && !has_valid_wg && !has_valid_p2p && !has_cached_managed {
             continue;
         }
         let wg = p
@@ -366,6 +467,42 @@ pub fn valid_enabled_tunnel_snapshot(settings: &GoLanSettings) -> Vec<String> {
                 )
             })
             .unwrap_or_default();
+        let managed_sig = if has_valid_p2p {
+            p.p2p_config
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "p2p|{}|{}|{}|{}|{}|{}|{}",
+                        p.device_code.trim(),
+                        c.session_id,
+                        c.gateway_wg_pubkey,
+                        c.client_wg_address,
+                        c.gateway_direct,
+                        c.relay_udp_server,
+                        crate::core::go_lan_p2p::normalize_transport_policy(&c.transport_policy)
+                    )
+                })
+                .unwrap_or_default()
+        } else if has_cached_managed {
+            format!(
+                "managed|{}|{}",
+                p.device_code.trim(),
+                p.cached_outbound
+                    .as_ref()
+                    .or(settings.cached_managed_outbound.as_ref())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let transport_sig = if has_valid_p2p || has_cached_managed {
+            managed_sig.as_str()
+        } else if has_uri {
+            p.node_uri.trim()
+        } else {
+            wg.as_str()
+        };
         out.push(format!(
             "{top_enabled}|{tag}|{}|{}|{}|{}|{}|{}",
             p.id,
@@ -373,11 +510,7 @@ pub fn valid_enabled_tunnel_snapshot(settings: &GoLanSettings) -> Vec<String> {
             profile_route_cidrs(&p).join(","),
             p.local_wifi_ssid,
             p.probe_target,
-            if has_uri {
-                p.node_uri.trim()
-            } else {
-                wg.as_str()
-            }
+            transport_sig
         ));
     }
     out.sort();
@@ -456,6 +589,8 @@ fn legacy_profile(lan: &GoLanSettings) -> GoLanProfile {
         mode: Some(lan.mode.clone()),
         managed_server: lan.managed_server.clone(),
         device_code: lan.device_code.clone(),
+        cached_outbound: lan.cached_managed_outbound.clone(),
+        p2p_config: None,
     }
 }
 
@@ -573,6 +708,8 @@ pub fn normalize_go_lan_settings(settings: &mut GoLanSettings) {
             mode: Some(settings.mode.clone()),
             managed_server: settings.managed_server.clone(),
             device_code: settings.device_code.clone(),
+            cached_outbound: settings.cached_managed_outbound.clone(),
+            p2p_config: None,
         });
     }
     // 档案 id 去重 / 补齐（前端旧数据或手改 JSON 的兜底）
@@ -2801,16 +2938,31 @@ async fn probe_intranet_ip_inner(
     let self_ips: Vec<String> = profiles
         .iter()
         .flat_map(|(_, p)| {
+            let mut ips: Vec<String> = Vec::new();
             let local_addr = p
                 .wg_config
                 .as_ref()
                 .map(|wg| wg.local_ip.as_str())
                 .unwrap_or("");
-            parse_all_wg_local_addresses(local_addr)
-                .0
-                .into_iter()
-                .map(|a| a.split('/').next().unwrap_or("").to_string())
-                .collect::<Vec<String>>()
+            ips.extend(
+                parse_all_wg_local_addresses(local_addr)
+                    .0
+                    .into_iter()
+                    .map(|a| a.split('/').next().unwrap_or("").to_string()),
+            );
+            if let Some(p2p) = p.p2p_config.as_ref() {
+                let p2p_ip = p2p
+                    .client_wg_address
+                    .trim()
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if !p2p_ip.is_empty() {
+                    ips.push(p2p_ip);
+                }
+            }
+            ips
         })
         .filter(|s| !s.is_empty())
         .collect();
@@ -3194,7 +3346,73 @@ fn normalize_wg_outbound_to_single_node(outbound: &mut Value) {
     }
 }
 
-/// 【APP40 任务2】构建全部启用档案的出站（每个档案一个独立 WireGuard 出站）。
+/// 为无公网穿透档案构造 sing-box 顶层单节点 WireGuard 出站：
+/// - 桌面端：指向本机回环 P2P/中继桥 `127.0.0.1:<local_mux_port>`（由 `go_lan_p2p` 承载 5 级自适应通道）；
+///   未启动运行时桥时（如纯配置单测），若配置了公网直连地址且策略非 `relay_only` 则使用公网直连，否则使用占位端口。
+/// - 移动端（iOS / Android）：输出 `127.0.0.1:<placeholder_port>`，由 VPN 进程内 Go `golan_p2p.go`
+///   在 `PrismVPNStart` 时动态绑定真实端口并原地重写，保证 iOS 锁屏挂起主 App 后隧道仍常驻不断流。
+fn p2p_outbound_value(
+    p2p: &GoLanP2pConfig,
+    tag: &str,
+    idx: usize,
+    warnings: &mut Vec<String>,
+) -> Option<Value> {
+    if !p2p.is_usable() {
+        warnings.push(format!("无公网穿透档案 {tag} 参数不完整，请重新拉取配置"));
+        return None;
+    }
+    let private_key = normalize_wg_key(&p2p.client_private_key)?;
+    let peer_public_key = normalize_wg_key(&p2p.gateway_wg_pubkey)?;
+    let policy = crate::core::go_lan_p2p::normalize_transport_policy(&p2p.transport_policy);
+    let placeholder_port = 51890 + (idx as u16 % 100);
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let (server, server_port) = ("127.0.0.1".to_string(), placeholder_port);
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let (server, server_port) = if let Some(port) = crate::core::go_lan_p2p::get_local_mux_port(tag)
+    {
+        ("127.0.0.1".to_string(), port)
+    } else if policy != crate::core::go_lan_p2p::POLICY_RELAY_ONLY
+        && let Some((host, port)) = crate::core::go_lan_p2p::split_host_port(&p2p.gateway_direct)
+    {
+        (resolve_endpoint_host_to_ip(&host), port)
+    } else {
+        ("127.0.0.1".to_string(), placeholder_port)
+    };
+
+    let (local_addrs, _) = parse_all_wg_local_addresses(&p2p.client_wg_address);
+    let local_addrs = if local_addrs.is_empty() {
+        vec!["100.118.1.2/24".to_string()]
+    } else {
+        local_addrs
+    };
+
+    let outbound = json!({
+        "type": "wireguard",
+        "tag": tag,
+        "server": server,
+        "server_port": server_port,
+        "peer_public_key": peer_public_key,
+        "private_key": private_key,
+        "local_address": local_addrs,
+        "domain_strategy": "ipv4_only",
+        "mtu": GO_LAN_RUNTIME_MTU,
+        "connect_timeout": "5s",
+        "workers": 4,
+    });
+    crate::core::logger::info(
+        crate::core::logger::MOD_GO_LAN,
+        &format!(
+            "已构建无公网穿透出站 {tag} → {}:{}（策略={policy}，运行时 MTU 1380）",
+            outbound["server"].as_str().unwrap_or("?"),
+            server_port
+        ),
+    );
+    Some(outbound)
+}
+
+/// 【APP40 任务2】构建全部启用档案的出站（每个档案一个独立出站，手动与无公网穿透严格按档案隔离）。
 pub fn build_outbounds(lan: &GoLanSettings) -> (Vec<Value>, Vec<String>) {
     let mut outbounds: Vec<Value> = Vec::new();
     let mut warnings = Vec::new();
@@ -3215,17 +3433,37 @@ pub fn build_outbounds(lan: &GoLanSettings) -> (Vec<Value>, Vec<String>) {
         return (outbounds, warnings);
     }
     for (i, (tag, profile)) in profiles.iter().enumerate() {
+        let effective_mode = profile.mode.as_deref().unwrap_or(lan.mode.as_str());
+        if effective_mode == "managed"
+            && let Some(p2p) = profile.p2p_config.as_ref()
+            && p2p.is_usable()
+        {
+            if let Some(ob) = p2p_outbound_value(p2p, tag, i, &mut warnings) {
+                outbounds.push(ob);
+                continue;
+            }
+        }
         let temp = GoLanSettings {
             enabled: true,
-            node_uri: profile.node_uri.clone(),
-            wg_config: profile.wg_config.clone(),
-            lan_cidrs: profile.lan_cidrs.clone(),
-            // Managed 模式：授权服务器下发的缓存出站挂到第 1 个启用档案
-            cached_managed_outbound: if i == 0 {
-                lan.cached_managed_outbound.clone()
+            node_uri: if effective_mode == "managed" {
+                profile.node_uri.clone()
             } else {
-                None
+                profile.node_uri.clone()
             },
+            wg_config: if effective_mode == "managed" {
+                None
+            } else {
+                profile.wg_config.clone()
+            },
+            lan_cidrs: profile.lan_cidrs.clone(),
+            // 优先使用本档案独立缓存出站；仅当旧版未迁移档案（mode=None 或首项 managed）时兜底顶层缓存
+            cached_managed_outbound: profile.cached_outbound.clone().or_else(|| {
+                if effective_mode == "managed" && i == 0 {
+                    lan.cached_managed_outbound.clone()
+                } else {
+                    None
+                }
+            }),
             ..Default::default()
         };
         let (ob, mut w) = build_outbound_with_tag(&temp, tag);
@@ -3678,50 +3916,115 @@ pub(crate) fn go_lan_dns(lan: &GoLanSettings) -> (Option<Value>, Option<Value>) 
     (Some(server), Some(rule))
 }
 
-// ---------------------------------------------------------------- Managed 远端拉取
+// ---------------------------------------------------------------- Managed / 无公网穿透远端拉取
 
-/// Managed 模式：向授权服务器拉取回家节点配置。
+/// Managed / 无公网穿透模式：向控制面拉取网关配置与 P2P/中继穿透参数。
 /// POST {server}/api/golan/fetch-config
 /// 请求头：Content-Type: application/json、X-Request-Source: prism-app
-/// 携带：device_code、device_id、license_key
-pub async fn sync_managed(app: &AppHandle) -> Result<GoLanSettings, String> {
+/// 携带：device_code、device_id、license_key、client_wg_public_key、client_ipv6_addrs
+///
+/// 严格按档案隔离：仅更新 `profile_id`（或 `active_profile_id`）对应的单条档案，
+/// 绝不覆写其他已有内网档案的任何字段。
+pub async fn sync_managed(
+    app: &AppHandle,
+    profile_id: Option<&str>,
+    managed_server_override: Option<&str>,
+    device_code_override: Option<&str>,
+    transport_policy_override: Option<&str>,
+) -> Result<GoLanSettings, String> {
     let state = app.state::<AppState>();
     // Pro 门控
     if !state.is_pro_active() {
         return Err("Go Lan 是 Pro 专属功能，请先激活授权".into());
     }
     let data_dir = state.data_dir.clone();
-    let (lan, creds) = {
+    let (mut lan, creds) = {
         let lan = state.go_lan.read().clone();
         let creds = license::cached_credentials(&data_dir).map(|(lic, _email)| lic);
         (lan, creds)
     };
     let license_key = creds.ok_or("尚未激活授权，无法拉取回家配置")?;
-    let active_prof = lan
-        .profiles
-        .iter()
-        .find(|p| p.id == lan.active_profile_id);
-    let device_code = active_prof
-        .map(|p| p.device_code.trim())
+
+    // 定位目标档案（显式 profile_id > active_profile_id > 首个档案；若 profiles 为空则创建目标档案）
+    let target_id = profile_id
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| lan.device_code.trim())
-        .to_string();
+        .map(str::to_string)
+        .or_else(|| {
+            let aid = lan.active_profile_id.trim();
+            (!aid.is_empty()).then(|| aid.to_string())
+        })
+        .or_else(|| lan.profiles.first().map(|p| p.id.clone()))
+        .unwrap_or_else(|| "home".to_string());
+
+    let existing_idx = lan.profiles.iter().position(|p| p.id == target_id);
+    let existing_prof = existing_idx.map(|i| &lan.profiles[i]);
+
+    let device_code = device_code_override
+        .map(strip_invisible_and_non_ascii)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            existing_prof
+                .map(|p| strip_invisible_and_non_ascii(&p.device_code))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let top = strip_invisible_and_non_ascii(&lan.device_code);
+            (!top.is_empty() && existing_prof.and_then(|p| p.mode.as_deref()).is_none())
+                .then_some(top)
+        })
+        .unwrap_or_default();
     if device_code.is_empty() {
         return Err("请先填写设备识别码".into());
     }
-    let server = active_prof
-        .map(|p| p.managed_server.trim())
+
+    let server = managed_server_override
+        .map(strip_invisible_and_non_ascii)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| lan.managed_server.trim())
+        .or_else(|| {
+            existing_prof
+                .map(|p| strip_invisible_and_non_ascii(&p.managed_server))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let top = strip_invisible_and_non_ascii(&lan.managed_server);
+            (!top.is_empty()).then_some(top)
+        })
+        .unwrap_or_else(default_managed_server)
         .trim_end_matches('/')
         .to_string();
     if server.is_empty() {
-        return Err("请先填写授权服务器地址".into());
+        return Err("请先填写托管服务器地址".into());
     }
+
     let device_id = license::device_id(&data_dir).map_err(|e| format!("设备 ID 生成失败: {e}"))?;
 
+    // 为该档案复用或生成本地 Curve25519 密钥对（私钥永不离开设备，仅上传公钥给 Agent 授权 peer）
+    let (client_priv, client_pub) = existing_prof
+        .and_then(|p| p.p2p_config.as_ref())
+        .and_then(|c| {
+            let priv_k = normalize_wg_key(&c.client_private_key)?;
+            let pub_k = crate::core::go_lan_p2p::derive_wg_public_key(&priv_k)?;
+            Some((priv_k, pub_k))
+        })
+        .unwrap_or_else(crate::core::go_lan_p2p::generate_wg_keypair);
+
+    let effective_policy = transport_policy_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            existing_prof
+                .and_then(|p| p.p2p_config.as_ref())
+                .map(|c| c.transport_policy.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(crate::core::go_lan_p2p::normalize_transport_policy)
+        .unwrap_or(crate::core::go_lan_p2p::POLICY_AUTO)
+        .to_string();
+
     let client = reqwest::Client::builder()
-        .user_agent("ClashforWindows/0.20.39")
+        .no_proxy()
+        .user_agent("PrismApp/GoLan")
+        .connect_timeout(std::time::Duration::from_secs(6))
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
@@ -3733,12 +4036,13 @@ pub async fn sync_managed(app: &AppHandle) -> Result<GoLanSettings, String> {
             "device_code": device_code,
             "device_id": device_id,
             "license_key": license_key,
+            "client_wg_public_key": client_pub,
         }))
         .send()
         .await
-        .map_err(|e| format!("拉取回家配置失败: {e}"))?;
+        .map_err(|e| format!("拉取无公网穿透配置失败: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("授权服务器返回 HTTP {}", resp.status()));
+        return Err(format!("托管服务器返回 HTTP {}", resp.status()));
     }
     let payload: Value = resp
         .json()
@@ -3748,54 +4052,233 @@ pub async fn sync_managed(app: &AppHandle) -> Result<GoLanSettings, String> {
         let msg = payload
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("设备识别码未在服务器注册");
+            .unwrap_or("设备识别码未在服务器注册或无访问权限");
         return Err(msg.to_string());
     }
-    let mut lan = lan;
-    lan.home_name = payload
+
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    // 解析服务器返回的 p2p 穿透参数（无公网核心载荷）
+    let parsed_p2p: Option<GoLanP2pConfig> =
+        payload.get("p2p").and_then(Value::as_object).map(|p| {
+            let str_field = |k: &str| {
+                p.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let ipv6_addrs = p
+                .get("gateway_ipv6_addrs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            GoLanP2pConfig {
+                session_id: str_field("session_id"),
+                client_private_key: client_priv.clone(),
+                client_public_key: client_pub.clone(),
+                client_wg_address: {
+                    let a = str_field("client_wg_address");
+                    if a.is_empty() {
+                        "100.118.1.2/32".to_string()
+                    } else {
+                        a
+                    }
+                },
+                gateway_wg_pubkey: str_field("gateway_wg_pubkey"),
+                gateway_direct: str_field("gateway_direct"),
+                gateway_ipv6_addrs: ipv6_addrs,
+                gateway_stun_addr: str_field("gateway_stun_addr"),
+                relay_udp_server: {
+                    let r = str_field("relay_udp_server");
+                    if r.is_empty() {
+                        str_field("stun_server")
+                    } else {
+                        r
+                    }
+                },
+                relay_tcp_server: str_field("relay_tcp_server"),
+                relay_ip: str_field("relay_ip"),
+                stun_ticket: str_field("stun_ticket"),
+                relay_bind_ticket: str_field("relay_bind_ticket"),
+                ticket_expires_at: p
+                    .get("ticket_expires_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(now_ts + 900),
+                transport_policy: effective_policy.clone(),
+                relay_used_bytes: p
+                    .get("relay_used_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                relay_quota_bytes: p
+                    .get("relay_quota_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                effective_rate_mbps: p
+                    .get("effective_rate_mbps")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                gateway_online: payload
+                    .get("gateway_online")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                last_synced_at: now_ts,
+            }
+        });
+
+    let remote_name = payload
         .get("home_name")
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(lan.home_name);
-    if let Some(uri) = payload.get("node_uri").and_then(Value::as_str) {
-        if !uri.is_empty() {
-            lan.node_uri = uri.to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let remote_uri = payload
+        .get("node_uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut remote_outbound = payload.get("outbound").cloned().filter(|v| v.is_object());
+    // 若服务端下发了直连 wireguard outbound 但未填客户端私钥，自动补齐本机私钥
+    if let Some(ob) = remote_outbound.as_mut()
+        && ob.get("type").and_then(Value::as_str) == Some("wireguard")
+        && ob
+            .get("private_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        ob["private_key"] = json!(client_priv);
+    }
+    let remote_cidrs: Vec<String> = payload
+        .get("lan_cidrs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let remote_domains: Vec<String> = payload
+        .get("lan_domains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let remote_dns = payload
+        .get("lan_dns")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // 校验网关至少已上报有效 WG 公钥、直连 outbound 或分享链接（若 Agent 尚未启动则给出明确引导）
+    let p2p_usable = parsed_p2p.as_ref().is_some_and(|c| c.is_usable());
+    if !p2p_usable && remote_outbound.is_none() && remote_uri.is_none() {
+        return Err(
+            "网关尚未上线（内网未检测到运行中的 prism-lan-agent 或尚未上报公钥），请先在内网设备启动连接器后再同步"
+                .into(),
+        );
+    }
+
+    // 仅更新目标档案（绝不污染其他内网档案）
+    let target_idx = match existing_idx {
+        Some(i) => i,
+        None => {
+            lan.profiles.push(GoLanProfile {
+                id: target_id.clone(),
+                name: remote_name.clone().unwrap_or_else(|| "内网穿透".into()),
+                ..Default::default()
+            });
+            lan.profiles.len() - 1
+        }
+    };
+    {
+        let prof = &mut lan.profiles[target_idx];
+        prof.mode = Some("managed".to_string());
+        prof.managed_server = server.clone();
+        prof.device_code = device_code.clone();
+        prof.enabled = true;
+        if let Some(rn) = remote_name.as_ref()
+            && (prof.name.trim().is_empty()
+                || prof.name.starts_with("内网 ")
+                || prof.name.starts_with("LAN "))
+        {
+            prof.name = rn.clone();
+        }
+        if !remote_cidrs.is_empty() {
+            prof.lan_cidrs = remote_cidrs.clone();
+        }
+        if let Some(uri) = remote_uri.as_ref() {
+            prof.node_uri = uri.clone();
+        }
+        prof.cached_outbound = remote_outbound.clone();
+        prof.p2p_config = parsed_p2p.clone();
+    }
+
+    // 合并全局域名与 DNS（保留已有，追加新项）
+    for d in remote_domains {
+        if !lan.lan_domains.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
+            lan.lan_domains.push(d);
         }
     }
-    if let Some(outbound) = payload.get("outbound").cloned() {
-        if outbound.is_object() {
-            lan.cached_managed_outbound = Some(outbound);
-        }
+    if lan.lan_dns.as_deref().unwrap_or("").trim().is_empty()
+        && let Some(d) = remote_dns
+    {
+        lan.lan_dns = Some(d);
     }
-    if let Some(arr) = payload.get("lan_cidrs").and_then(Value::as_array) {
-        lan.lan_cidrs = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-    }
-    if let Some(arr) = payload.get("lan_domains").and_then(Value::as_array) {
-        lan.lan_domains = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-    }
-    if let Some(d) = payload.get("lan_dns").and_then(Value::as_str) {
-        if !d.is_empty() {
-            lan.lan_dns = Some(d.to_string());
-        }
+    if let Some(rn) = remote_name {
+        lan.home_name = Some(rn);
     }
     lan.enabled = true;
-    // 【APP40 任务2】Managed 下发结果同步到内网档案，并执行旧数据迁移
-    if let Some(first) = lan.profiles.first_mut() {
-        first.node_uri = lan.node_uri.clone();
-        first.lan_cidrs = lan.lan_cidrs.clone();
-        first.enabled = true;
+    lan.active_profile_id = lan.profiles[target_idx].id.clone();
+    if lan.profiles.len() == 1 {
+        lan.mode = "managed".to_string();
+        lan.managed_server = server;
+        lan.device_code = device_code;
+        lan.cached_managed_outbound = remote_outbound;
     }
+
     normalize_go_lan_settings(&mut lan);
     save(&data_dir, &lan)?;
     *state.go_lan.write() = lan.clone();
+    invalidate_lan_direct_cache();
+
+    let gw_online = parsed_p2p
+        .as_ref()
+        .map(|c| c.gateway_online)
+        .unwrap_or(true);
+    crate::core::logger::info(
+        crate::core::logger::MOD_GO_LAN,
+        &format!(
+            "已同步无公网网关「{}」（识别码 {}，Agent {}，网段 {:?}，策略 {}）",
+            lan.profiles[target_idx].name,
+            lan.profiles[target_idx].device_code,
+            if gw_online { "在线" } else { "离线" },
+            lan.profiles[target_idx].lan_cidrs,
+            effective_policy
+        ),
+    );
     Ok(lan)
 }
 
@@ -5371,13 +5854,8 @@ mod tests {
     /// 在规范化与序列化往返后必须始终保持空白，绝不复制 A。
     #[test]
     fn test_new_profile_b_stays_blank_alongside_active_profile_a() {
-        let mut profile_a = sample_profile(
-            "home",
-            "内网 A",
-            &["192.168.10.0/24"],
-            "10.196.0.2/32",
-            88,
-        );
+        let mut profile_a =
+            sample_profile("home", "内网 A", &["192.168.10.0/24"], "10.196.0.2/32", 88);
         profile_a.probe_target = "192.168.10.1:80".into();
         profile_a.mode = Some("managed".into());
         profile_a.managed_server = "https://lan-a.example.com".into();
@@ -5404,6 +5882,8 @@ mod tests {
             mode: Some("manual".into()),
             managed_server: String::new(),
             device_code: String::new(),
+            cached_outbound: None,
+            p2p_config: None,
         };
 
         let mut settings = GoLanSettings {
@@ -5439,5 +5919,126 @@ mod tests {
         assert_eq!(wg_b.mtu, 0);
         assert!(!b.is_configured(&roundtrip.mode, &roundtrip.device_code));
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn test_multi_profile_manual_and_no_public_ip_p2p_isolation() {
+        let (cli_priv, cli_pub) = crate::core::go_lan_p2p::generate_wg_keypair();
+        let (_gw_priv, gw_pub) = crate::core::go_lan_p2p::generate_wg_keypair();
+
+        // 档案 A：传统公网手动 WireGuard（家里）
+        let mut profile_a =
+            sample_profile("home", "家里", &["192.168.10.0/24"], "10.196.0.2/32", 88);
+        profile_a.mode = Some("manual".into());
+
+        // 档案 B：无公网内网穿透（公司）
+        let profile_b = GoLanProfile {
+            id: "office".into(),
+            name: "公司".into(),
+            enabled: true,
+            mode: Some("managed".into()),
+            managed_server: "https://prism.sarl".into(),
+            device_code: "PRISM-ABCD-1234".into(),
+            lan_cidrs: vec!["10.20.0.0/24".into()],
+            p2p_config: Some(GoLanP2pConfig {
+                session_id: "0123456789abcdef".into(),
+                client_private_key: cli_priv,
+                client_public_key: cli_pub,
+                client_wg_address: "100.118.2.5/32".into(),
+                gateway_wg_pubkey: gw_pub,
+                gateway_direct: String::new(),
+                gateway_ipv6_addrs: vec!["[240e:1234::1]:42000".into()],
+                gateway_stun_addr: "203.0.113.8:42000".into(),
+                relay_udp_server: "ptp.prism.sarl:34780".into(),
+                relay_tcp_server: "ptp.prism.sarl:34781".into(),
+                relay_ip: "192.129.143.249".into(),
+                stun_ticket: "dummy".into(),
+                relay_bind_ticket: "dummy".into(),
+                ticket_expires_at: 9999999999,
+                transport_policy: "auto".into(),
+                gateway_online: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 档案 C：新建空白档案（不得污染也不得触发隧道变化）
+        let profile_c = GoLanProfile {
+            id: "blank_c".into(),
+            name: "内网 3".into(),
+            mode: Some("manual".into()),
+            ..Default::default()
+        };
+
+        let settings_ab = GoLanSettings {
+            enabled: true,
+            mode: "manual".into(),
+            profiles: vec![profile_a.clone(), profile_b.clone()],
+            active_profile_id: "office".into(),
+            ..Default::default()
+        };
+        let settings_abc = GoLanSettings {
+            profiles: vec![profile_a, profile_b.clone(), profile_c],
+            ..settings_ab.clone()
+        };
+
+        // 1. 两个有效档案各自产出独立 go-lan-* 出站且互不干扰
+        let (outbounds, warnings) = build_outbounds(&settings_abc);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(outbounds.len(), 2);
+        assert_eq!(outbounds[0]["tag"], "go-lan-jiali");
+        assert_eq!(outbounds[0]["server"], "home.example.com");
+        assert_eq!(outbounds[1]["tag"], "go-lan-gongsi");
+        assert_eq!(outbounds[1]["type"], "wireguard");
+        assert_eq!(outbounds[1]["server"], "127.0.0.1");
+        assert_eq!(outbounds[1]["mtu"], GO_LAN_RUNTIME_MTU);
+
+        // 2. 路由规则包含两路独立网段
+        let (rules, _) = go_lan_route_rules(&settings_abc);
+        assert!(rules.iter().any(|r| r["outbound"] == "go-lan-jiali"));
+        assert!(rules.iter().any(|r| r["outbound"] == "go-lan-gongsi"));
+
+        // 3. 中继服务器域名与 IP 进入直连豁免表，绝不绕道海外代理
+        let (bypass_ips, bypass_domains) =
+            crate::core::go_lan_p2p::collect_p2p_bypass_targets(&settings_abc);
+        assert!(bypass_ips.contains(&"192.129.143.249".to_string()));
+        assert!(bypass_domains.contains(&"ptp.prism.sarl".to_string()));
+
+        // 4. 新增空白档案 C 不改变有效启用隧道快照（严禁触发无意义内核重启）
+        assert_eq!(
+            valid_enabled_tunnel_snapshot(&settings_ab),
+            valid_enabled_tunnel_snapshot(&settings_abc)
+        );
+
+        // 5. 修改档案 B 的传输策略（auto → relay_only）必须被快照感知
+        let mut settings_relay = settings_ab.clone();
+        settings_relay.profiles[1]
+            .p2p_config
+            .as_mut()
+            .unwrap()
+            .transport_policy = "relay_only".into();
+        assert_ne!(
+            valid_enabled_tunnel_snapshot(&settings_ab),
+            valid_enabled_tunnel_snapshot(&settings_relay)
+        );
+
+        // 6. 情况 2：Agent 上报公网直连地址且策略为 auto（未启动 mux）→ 可直连；策略改 relay_only → 强制走回环中继桥
+        let mut settings_pub = settings_ab;
+        settings_pub.profiles[1]
+            .p2p_config
+            .as_mut()
+            .unwrap()
+            .gateway_direct = "203.0.113.9:51820".into();
+        let (obs_auto, _) = build_outbounds(&settings_pub);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        assert_eq!(obs_auto[1]["server"], "203.0.113.9");
+
+        settings_pub.profiles[1]
+            .p2p_config
+            .as_mut()
+            .unwrap()
+            .transport_policy = "relay_only".into();
+        let (obs_rel, _) = build_outbounds(&settings_pub);
+        assert_eq!(obs_rel[1]["server"], "127.0.0.1");
     }
 }

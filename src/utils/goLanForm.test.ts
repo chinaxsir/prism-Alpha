@@ -137,4 +137,50 @@ describe("Go Lan new profile blank isolation", () => {
     expect(form.managedServer).toBe("");
     expect(form.deviceCode).toBe("");
   });
+
+  it("无公网穿透档案 A（含 p2pConfig）与新建空白档案 B 完全隔离，且策略更新仅作用于自身", () => {
+    const p2pProfileA: GoLanProfile = {
+      ...profileA,
+      id: "office_p2p",
+      name: "公司无公网",
+      mode: "managed",
+      deviceCode: "PRISM-ABCD-1234",
+      managedServer: "https://prism.sarl",
+      wgConfig: null,
+      p2pConfig: {
+        sessionId: "0123456789abcdef",
+        gatewayWgPubkey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        relayUdpServer: "ptp.prism.sarl:34780",
+        relayTcpServer: "ptp.prism.sarl:34781",
+        transportPolicy: "auto",
+        gatewayOnline: true,
+        relayUsedBytes: 104857600,
+        relayQuotaBytes: 21474836480,
+      },
+    };
+    const settingsP2p: GoLanSettings = {
+      ...settingsWithA,
+      profiles: [p2pProfileA],
+      activeProfileId: "office_p2p",
+    };
+
+    const blankB = createBlankGoLanProfile("p_blank", "内网 2");
+    const formB = applyProfileToForm(blankB, settingsP2p);
+    expect(formB.mode).toBe("manual");
+    expect(formB.deviceCode).toBe("");
+    expect(formB.p2pConfig).toBeNull();
+    expect(formB.transportPolicy).toBe("auto");
+
+    const formA = applyProfileToForm(p2pProfileA, settingsP2p);
+    expect(formA.mode).toBe("managed");
+    expect(formA.p2pConfig?.sessionId).toBe("0123456789abcdef");
+    const savedA = formToProfile({ ...formA, transportPolicy: "p2p_only" }, p2pProfileA);
+    expect(savedA.p2pConfig?.transportPolicy).toBe("p2p_only");
+    expect(savedA.p2pConfig?.sessionId).toBe("0123456789abcdef");
+
+    // 更换设备识别码时丢弃旧 p2pConfig，防止错连旧网关
+    const switchedCode = formToProfile({ ...formA, deviceCode: "PRISM-NEW-9999" }, p2pProfileA);
+    expect(switchedCode.deviceCode).toBe("PRISM-NEW-9999");
+    expect(switchedCode.cachedOutbound).toBeNull();
+  });
 });

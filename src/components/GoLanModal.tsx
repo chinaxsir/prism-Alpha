@@ -14,8 +14,10 @@ import {
   testGoLanIp,
   type GoLanProbeResult,
   type GoLanProfile,
+  type GoLanProfileStatus,
   type GoLanSettings,
   type GoLanStatus,
+  type GoLanTransportPolicy,
 } from "@/api/ipc";
 import {
   MANAGED_SERVER_DEFAULT,
@@ -50,16 +52,30 @@ const WG_DEFAULTS = { mtu: 1420 };
  * 让 UI 状态必定在 2.5s 内释放。
  */
 const IPC_TIMEOUT_MS = 2500;
-function invokeWithTimeout<T>(task: () => Promise<T>, label: string): Promise<T> {
+/** 远端拉取无公网网关配置（HTTPS 往返）允许最长 15s，避免移动网络下误报超时 */
+const SYNC_IPC_TIMEOUT_MS = 15000;
+function invokeWithTimeout<T>(
+  task: () => Promise<T>,
+  label: string,
+  timeoutMs = IPC_TIMEOUT_MS,
+): Promise<T> {
   return Promise.race([
     task(),
     new Promise<never>((_, reject) =>
       setTimeout(
-        () => reject(new Error(`${label} timeout (${IPC_TIMEOUT_MS}ms)`)),
-        IPC_TIMEOUT_MS,
+        () => reject(new Error(`${label} timeout (${timeoutMs}ms)`)),
+        timeoutMs,
       ),
     ),
   ]);
+}
+
+function fmtQuotaBytes(bytes: number): string {
+  const n = Math.max(0, Number(bytes || 0));
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
 }
 
 /** 【APP52 任务3】合法 IPv4 CIDR（前端与后端 is_valid_standard_wg_config 对齐） */
@@ -407,6 +423,23 @@ export default function GoLanModal({ open, onClose }: Props) {
       toast.error(t("goLan.errNotStandardWg"));
       return;
     }
+    if (p.enabled === true && nextForm.mode === "managed") {
+      const code = cleanInput(nextForm.deviceCode);
+      if (!code) {
+        toast.error(t("goLan.errDeviceCodeRequired"));
+        return;
+      }
+      const existingProf = profiles.find((pr) => pr.id === form.id);
+      const hasSynced = Boolean(
+        nextForm.p2pConfig?.gatewayWgPubkey ||
+          existingProf?.cachedOutbound ||
+          cleanInput(nextForm.nodeUri),
+      );
+      if (!hasSynced) {
+        toast.error(t("goLan.errManagedSyncFirst"));
+        return;
+      }
+    }
     setForm(nextForm);
     const nextProfiles =
       profiles.length > 0
@@ -588,12 +621,45 @@ export default function GoLanModal({ open, onClose }: Props) {
   };
 
   const handleSyncManaged = async () => {
+    const code = cleanInput(form.deviceCode);
+    if (!code) {
+      toast.error(t("goLan.errDeviceCodeRequired"));
+      return;
+    }
+    userMutatedRef.current = true;
+    const server = cleanInput(form.managedServer) || MANAGED_SERVER_DEFAULT;
     setSyncing(true);
     try {
-      const s = await invokeWithTimeout(() => syncGoLanManaged(), "syncGoLanManaged");
+      const s = await invokeWithTimeout(
+        () =>
+          syncGoLanManaged({
+            profileId: form.id,
+            managedServer: server,
+            deviceCode: code,
+            transportPolicy: form.transportPolicy,
+          }),
+        "syncGoLanManaged",
+        SYNC_IPC_TIMEOUT_MS,
+      );
       setLoaded(s);
-      setForm(applyGoLanLoaded(s, t("goLan.defaultHomeName")));
+      const list = s.profiles;
+      const synced =
+        list.find((p) => p.id === form.id) ??
+        list.find((p) => p.id === s.activeProfileId) ??
+        list[0];
+      if (list.length > 0 && synced) {
+        setProfiles(list);
+        setActiveId(synced.id);
+        setForm(applyProfileToForm(synced, s));
+      } else {
+        setForm(applyGoLanLoaded(s, t("goLan.defaultHomeName")));
+      }
       setGoLanSettings(s);
+      setStatus(
+        await invokeWithTimeout(() => getGoLanStatus(), "getGoLanStatus").catch(
+          () => null,
+        ),
+      );
       toast.success(t("goLan.syncSuccess"));
     } catch (e) {
       toast.error(String(e));
@@ -672,7 +738,20 @@ export default function GoLanModal({ open, onClose }: Props) {
       if (form.mode === "manual" && form.method === "uri") {
         if (!form.nodeUri.trim()) return toast.error(t("goLan.errNodeUriRequired"));
       }
-      if (!form.lanCidrs.trim())
+      if (form.mode === "managed") {
+        if (!cleanInput(form.deviceCode)) {
+          return toast.error(t("goLan.errDeviceCodeRequired"));
+        }
+        if (
+          current.enabled &&
+          !current.p2pConfig?.gatewayWgPubkey &&
+          !current.cachedOutbound &&
+          !current.nodeUri.trim()
+        ) {
+          return toast.error(t("goLan.errManagedSyncFirst"));
+        }
+      }
+      if (current.enabled && !form.lanCidrs.trim())
         return toast.error(t("goLan.errLanCidrsRequired"));
     }
     setBusy(true);
@@ -796,6 +875,10 @@ export default function GoLanModal({ open, onClose }: Props) {
                   (status?.goLanProfileDirectMap?.[p.id] === true ||
                     status?.goLanProfileDirectMap?.[p.name] === true),
               );
+              const profSt: GoLanProfileStatus | undefined = status?.profiles?.find(
+                (ps) => ps.id === p.id || ps.name === p.name,
+              );
+              const tMode = profSt?.transportMode;
               const on = p.id === form.id ? form.enabled : p.enabled;
               return (
                 <button
@@ -821,8 +904,19 @@ export default function GoLanModal({ open, onClose }: Props) {
                     </span>
                   )}
                   {on && !direct && status && (
-                    <span className="whitespace-nowrap text-sky-300">
-                      {t("goLan.statusTunnel")}
+                    <span
+                      className={clsx(
+                        "whitespace-nowrap",
+                        tMode === "p2p_ipv6" || tMode === "p2p_udp"
+                          ? "text-emerald-400"
+                          : tMode === "relay_udp" || tMode === "relay_tcp"
+                            ? "text-amber-300"
+                            : "text-sky-300",
+                      )}
+                    >
+                      {tMode && tMode !== "direct_public" && tMode !== "idle"
+                        ? t(`goLan.path.${tMode}`)
+                        : t("goLan.statusTunnel")}
                     </span>
                   )}
                 </button>
@@ -1042,7 +1136,80 @@ export default function GoLanModal({ open, onClose }: Props) {
           </>
         ) : (
           <>
-            {/* 托管模式 */}
+            {/* 无公网穿透（分场景选路：同局域网直连 → 公网/IPv6 → UDP 打洞 P2P → UDP/TLS 1.3 加密中继） */}
+            <div className="rounded-lg border border-accent/25 bg-accent/5 px-3 py-2 text-[11px] leading-relaxed text-gray-300">
+              {t("goLan.p2pIntro")}
+            </div>
+
+            {(() => {
+              const liveSt = status?.profiles?.find(
+                (ps) => ps.id === form.id || ps.name === form.name,
+              );
+              const p2p = form.p2pConfig;
+              if (!p2p?.sessionId) return null;
+              const online = liveSt?.gatewayOnline ?? p2p.gatewayOnline ?? false;
+              const modeKey = liveSt?.transportMode ?? "idle";
+              const usedBytes = liveSt?.relayUsedBytes ?? p2p.relayUsedBytes ?? 0;
+              const quotaBytes = liveSt?.relayQuotaBytes ?? p2p.relayQuotaBytes ?? 0;
+              return (
+                <div className="space-y-1.5 rounded-lg border border-border bg-surface-hover/40 px-3 py-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-medium text-gray-200">
+                      <span
+                        className={clsx(
+                          "h-2 w-2 rounded-full",
+                          online ? "bg-emerald-400" : "bg-amber-400",
+                        )}
+                      />
+                      {online ? t("goLan.gatewayOnline") : t("goLan.gatewayOffline")}
+                    </span>
+                    <span
+                      className={clsx(
+                        "rounded-full px-2 py-0.5 font-medium",
+                        modeKey === "p2p_ipv6" || modeKey === "p2p_udp" || modeKey === "direct_lan" || modeKey === "direct_public"
+                          ? "bg-emerald-500/15 text-emerald-400"
+                          : modeKey === "relay_udp" || modeKey === "relay_tcp"
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-sky-500/15 text-sky-300",
+                      )}
+                    >
+                      {t(`goLan.path.${modeKey}`)}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-gray-400">
+                    {p2p.gatewayDirect && (
+                      <span className="rounded bg-surface px-1.5 py-0.5 font-mono">
+                        Public
+                      </span>
+                    )}
+                    {(p2p.gatewayIpv6Addrs?.length ?? 0) > 0 && (
+                      <span className="rounded bg-surface px-1.5 py-0.5 font-mono">
+                        IPv6
+                      </span>
+                    )}
+                    {p2p.gatewayStunAddr && (
+                      <span className="rounded bg-surface px-1.5 py-0.5 font-mono">
+                        STUN
+                      </span>
+                    )}
+                    {p2p.relayUdpServer && (
+                      <span className="rounded bg-surface px-1.5 py-0.5 font-mono">
+                        UDP/TLS Relay
+                      </span>
+                    )}
+                  </div>
+                  {quotaBytes > 0 && (
+                    <div className="text-[10px] text-gray-400">
+                      {t("goLan.quotaText", {
+                        used: fmtQuotaBytes(usedBytes),
+                        total: fmtQuotaBytes(quotaBytes),
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <label className="block">
               <span className="mb-1 block text-xs text-gray-400">
                 {t("goLan.managedServer")}
@@ -1061,9 +1228,48 @@ export default function GoLanModal({ open, onClose }: Props) {
               <input
                 value={form.deviceCode}
                 onChange={(e) => patch({ deviceCode: e.target.value })}
-                className="w-full rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-gray-200 focus:border-accent focus:outline-none"
+                placeholder={t("goLan.deviceCodePlaceholder")}
+                className="w-full rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-gray-200 placeholder-gray-600 focus:border-accent focus:outline-none"
               />
             </label>
+
+            {/* 分场景穿透选路策略 */}
+            <div className="space-y-1.5">
+              <span className="block text-xs text-gray-400">
+                {t("goLan.policyLabel")}
+              </span>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-surface-hover p-1 text-[11px]">
+                {(
+                  [
+                    ["auto", "goLan.policy.auto"],
+                    ["p2p_only", "goLan.policy.p2pOnly"],
+                    ["relay_only", "goLan.policy.relayOnly"],
+                  ] as [GoLanTransportPolicy, string][]
+                ).map(([val, key]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => patch({ transportPolicy: val })}
+                    className={clsx(
+                      "rounded py-1.5 font-medium transition-colors",
+                      form.transportPolicy === val
+                        ? "bg-accent text-white"
+                        : "text-gray-400 hover:text-gray-200",
+                    )}
+                  >
+                    {t(key)}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] leading-snug text-gray-500">
+                {form.transportPolicy === "p2p_only"
+                  ? t("goLan.policyHint.p2pOnly")
+                  : form.transportPolicy === "relay_only"
+                    ? t("goLan.policyHint.relayOnly")
+                    : t("goLan.policyHint.auto")}
+              </p>
+            </div>
+
             <label className="block">
               <span className="mb-1 block text-xs text-gray-400">
                 {t("goLan.lanCidrs")}
@@ -1071,14 +1277,16 @@ export default function GoLanModal({ open, onClose }: Props) {
               <textarea
                 value={form.lanCidrs}
                 onChange={(e) => patch({ lanCidrs: e.target.value })}
+                placeholder={t("goLan.lanCidrsPlaceholder")}
                 rows={2}
-                className="w-full resize-none rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-gray-200 focus:border-accent focus:outline-none"
+                className="w-full resize-none rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-gray-200 placeholder-gray-600 focus:border-accent focus:outline-none"
               />
             </label>
             <button
+              type="button"
               onClick={handleSyncManaged}
               disabled={syncing}
-              className="w-full rounded-md border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs font-medium text-accent transition-colors hover:bg-accent/20 disabled:opacity-50"
+              className="w-full rounded-md border border-accent/40 bg-accent/10 px-3 py-2 text-xs font-medium text-accent transition-colors hover:bg-accent/20 disabled:opacity-50"
             >
               {syncing ? t("goLan.syncing") : t("goLan.syncNow")}
             </button>
