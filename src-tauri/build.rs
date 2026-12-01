@@ -137,4 +137,8 @@ fn generate_obf_seed() {
     std::fs::write(out_dir.join("obf_seed.rs"), src).expect("write obf_seed.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PRISM_OBF_SALT");
+    // tauri-build 2.7.x 未对 TAURI_ANDROID_PROJECT_PATH 输出 rerun-if-env-changed：
+    // 若预构建或缓存命中时该变量曾为空，后续设置该变量时 Cargo 会跳过 build.rs，
+    // 导致 gen/android/tauri.settings.gradle 与 app/tauri.build.gradle.kts 未生成。
+    println!("cargo:rerun-if-env-changed=TAURI_ANDROID_PROJECT_PATH");
 }

@@ -64,7 +64,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       # APK-3：仅构建 aarch64（arm64-v8a）真机架构。同时编译 armv7/i686/
@@ -81,7 +81,7 @@ jobs:
           workspaces: src-tauri
 
       - name: Setup JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -257,7 +257,11 @@ jobs:
         run: npm ci
 
       - name: Init Android project
-        run: npx tauri android init
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          rm -rf src-tauri/gen/android
+          npx tauri android init
 
       # 动态对齐 tauri android init 实际生成的 compileSdk（如 @tauri-apps/cli 2.12+ 的 compileSdk=37 / AGP 9.3.1）：
       # 自动补齐对应的 platforms;android-<N>* 与 build-tools;<N>* 并接收全部 SDK 许可，
@@ -277,7 +281,7 @@ jobs:
               yes | sdkmanager "${PKG:-platforms;android-$COMPILE_SDK}"
             fi
             if ! ls -d "$ANDROID_HOME/build-tools/${COMPILE_SDK}."* >/dev/null 2>&1; then
-              BT_PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+" | sort -V | tail -1 || true)
+              BT_PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?" | sort -V | tail -1 || true)
               if [ -n "$BT_PKG" ]; then
                 echo "Installing matching build-tools package: $BT_PKG"
                 yes | sdkmanager "$BT_PKG"
@@ -394,6 +398,7 @@ jobs:
         shell: bash
         run: |
           BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
           failed=0
 
           build() {
@@ -401,7 +406,7 @@ jobs:
             cc_name="$2"
             upper="$(echo "$triple" | tr 'a-z-' 'A-Z_')"
             export "CC_${upper}"="$BIN/$cc_name"
-            export "CXX_${upper}"="$BIN/$cc_name"
+            export "CXX_${upper}"="$BIN/${cc_name}++"
             export "AR_${upper}"="$BIN/llvm-ar"
             export "CARGO_TARGET_${upper}_LINKER"="$BIN/$cc_name"
 
@@ -456,6 +461,35 @@ jobs:
           echo "Uploaded log artifact: android-prebuild-logs"
           exit 1
 
+      # 硬校验：确保 tauri-build 真实生成了含 :tauri-android 的 Gradle 脚本（绝不用空占位敷衍）；
+      # 若因旧 Rust cache 命中跳过了 build.rs，自动 touch src-tauri/build.rs 强制补生成一次。
+      - name: Verify Tauri Android Gradle scripts
+        shell: bash
+        run: |
+          set -e
+          SETTINGS_F="src-tauri/gen/android/tauri.settings.gradle"
+          BUILD_F="src-tauri/gen/android/app/tauri.build.gradle.kts"
+          if ! grep -q "tauri-android" "$SETTINGS_F" 2>/dev/null || ! grep -q "tauri-android" "$BUILD_F" 2>/dev/null; then
+            echo "Tauri Android Gradle scripts missing or placeholder after prebuild; touching build.rs to regenerate..."
+            touch src-tauri/build.rs
+            TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android" \
+              cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
+          fi
+          grep -q "tauri-android" "$SETTINGS_F" || {
+            echo "::error::$SETTINGS_F missing :tauri-android after regeneration"
+            cat "$SETTINGS_F" 2>/dev/null || true
+            exit 1
+          }
+          grep -q "tauri-android" "$BUILD_F" || {
+            echo "::error::$BUILD_F missing :tauri-android after regeneration"
+            cat "$BUILD_F" 2>/dev/null || true
+            exit 1
+          }
+          echo "--- tauri.settings.gradle ---"
+          cat "$SETTINGS_F"
+          echo "--- app/tauri.build.gradle.kts ---"
+          cat "$BUILD_F"
+
       # 开启详细日志，以便定位移动端编译具体报错；APK-3：--target aarch64 单架构
       # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动，
       # 同时保留完整日志并在失败时上传 artifact，便于精确排障。
@@ -464,6 +498,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
           LOGF="src-tauri/android-build.log"
           for attempt in 1 2 3; do
             echo "=== Building Android APK (attempt $attempt/3) ==="
@@ -472,8 +507,13 @@ jobs:
             fi
             if [ "$attempt" -eq 3 ]; then
               echo "::error::Android APK build failed after 3 attempts"
-              echo "--- last 80 lines of $LOGF ---"
-              tail -80 "$LOGF" || true
+              grep -iE '(^e: |error:|exception:|failure:|could not |unresolved reference|what went wrong)' "$LOGF" \
+                | head -30 | while IFS= read -r line; do
+                  safe="$(printf '%s' "$line" | tr -d '\r' | sed 's/::/: :/g' | cut -c1-500)"
+                  echo "::error title=Android APK Build::${safe}"
+                done || true
+              echo "--- last 120 lines of $LOGF ---"
+              tail -120 "$LOGF" || true
               exit 1
             fi
             wait_sec=$((attempt * 15))
@@ -546,7 +586,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Setup Rust
@@ -595,10 +635,27 @@ jobs:
             src-tauri/mobile-src/ios/PrismVPN/PacketTunnelProvider.swift
           echo "✅ PacketTunnelProvider.swift typecheck passed"
 
-          # 【APP27 任务3.2】Swift 与 Rust iOS 目标双重编译器验真（前 15 秒）：
-          # iOS 专属 cfg 代码在 Windows/Linux 上无法编译，必须在此强制
-          # cargo check --target aarch64-apple-ios，绝不允许带病进入耗时
-          # 的 Go 内核编译与 Xcode Archive 阶段。
+      # iOS 无 sidecar：geoip/geosite 数据库作为 bundle resources 随包分发
+      # （tauri.ios.conf.json resources；内核启动时从 resource_dir 拷贝到工作目录）
+      - name: Fetch geo databases
+        run: node scripts/fetch-kernel.cjs --geo-only
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      # 【APP27 任务3.2】Swift 与 Rust iOS 目标双重编译器验真（在 geoip/geosite 与 dist 就位后执行）：
+      # iOS 专属 cfg 代码在 Windows/Linux 上无法编译，必须在此强制
+      # cargo check --target aarch64-apple-ios，绝不允许带病进入耗时的 Go 内核编译与 Xcode Archive 阶段。
+      - name: Pre-check Rust iOS target (Fail-Fast)
+        shell: bash
+        run: |
+          set -e
+          test -f src-tauri/binaries/geoip.db
+          test -f src-tauri/binaries/geosite.db
+          test -d dist
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --lib
           echo "✅ Rust aarch64-apple-ios check passed"
 
@@ -606,11 +663,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-
-      # iOS 无 sidecar：geoip/geosite 数据库作为 bundle resources 随包分发
-      # （tauri.ios.conf.json resources；内核启动时从 resource_dir 拷贝到工作目录）
-      - name: Fetch geo databases
-        run: node scripts/fetch-kernel.cjs --geo-only
 
       # iOS 内核内嵌：sing-box 编译为 c-archive 静态库，
       # src-tauri/build.rs 在 iOS target 下链接 libprismkernel.a，
@@ -636,9 +688,6 @@ jobs:
             -o libprismkernel.a .
           ls -lh libprismkernel.a libprismkernel.h
 
-      - name: Install frontend dependencies
-        run: npm ci
-
       # 【APC8 任务7】预装 3 个 iOS Rust target（带重试与退避）：
       # RUSTUP_USE_CURL=1 规避 rustup 默认 reqwest 在 macOS Runner 上的
       # HTTP/2 stream error 断流；5 次退避重试抵御 Rust CDN 瞬时波动。
@@ -662,7 +711,11 @@ jobs:
           done
 
       - name: Init iOS project
-        run: npx tauri ios init
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          rm -rf src-tauri/gen/apple
+          npx tauri ios init
 
       # tauri ios init 只放置模板自带 Tauri 图标，不会把 src-tauri/icons/ios
       # 同步进 gen 工程；init 完成后把暂存区图标覆盖进 AppIcon.appiconset
@@ -1144,8 +1197,18 @@ jobs:
           overwrite_files: true
 
   build-macos:
-    name: Build macOS DMG
-    runs-on: macos-14
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            file_arch: arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            file_arch: x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -1155,89 +1218,135 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: |
-            aarch64-apple-darwin
-            x86_64-apple-darwin
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      - name: Pre-install macOS Rust target (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "Installing ${{ matrix.target }} (attempt $i/5)..."
+            if rustup target add "${{ matrix.target }}"; then
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "Failed to install ${{ matrix.target }} after 5 attempts"
+              exit 1
+            fi
+            sleep $((i * 5))
+          done
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          key: macos-${{ matrix.arch }}
+
+      - name: Select Xcode
+        run: sudo xcode-select -switch /Applications/Xcode.app
 
       - name: Install frontend deps
         run: npm ci
 
       # 桌面端 sing-box 以 sidecar 随包分发（bundle.externalBin），
-      # 构建前必须按目标平台抓取，否则 tauri build 会因缺少 externalBin 失败
-      - name: Fetch sing-box sidecar (aarch64)
-        run: node scripts/fetch-kernel.cjs --triplet aarch64-apple-darwin
-
-      - name: Fetch sing-box sidecar (x86_64)
-        run: node scripts/fetch-kernel.cjs --triplet x86_64-apple-darwin
-
-      # 硬校验：sidecar + geo 数据库必须就位（无 runtime 下载）
-      - name: Verify bundled kernel & geo databases
+      # 构建前必须按目标平台抓取并校验架构，否则 tauri build 会因缺少 externalBin 失败
+      - name: Fetch sing-box sidecar & geo databases (${{ matrix.arch }})
         shell: bash
         run: |
           set -e
-          test -f src-tauri/binaries/sing-box-aarch64-apple-darwin
-          test -f src-tauri/binaries/sing-box-x86_64-apple-darwin
+          node scripts/fetch-kernel.cjs --triplet ${{ matrix.target }}
+          TARGET_BIN="src-tauri/binaries/sing-box-${{ matrix.target }}"
+          test -f "$TARGET_BIN"
           test -f src-tauri/binaries/geoip.db
           test -f src-tauri/binaries/geosite.db
-          echo "all required files present"
+          chmod +x "$TARGET_BIN"
+          file "$TARGET_BIN"
+          file "$TARGET_BIN" | grep -qi "${{ matrix.file_arch }}"
+
+      - name: Ensure valid macOS entitlements.plist
+        shell: bash
+        run: |
+          set -e
+          cat > src-tauri/entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.cs.allow-jit</key>
+            <true/>
+            <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+            <true/>
+            <key>com.apple.security.cs.disable-library-validation</key>
+            <true/>
+            <key>com.apple.security.network.client</key>
+            <true/>
+            <key>com.apple.security.network.server</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint src-tauri/entitlements.plist
+          cp -f src-tauri/entitlements.plist entitlements.plist
 
       - name: Build frontend
         run: npm run build
 
-      # Apple Silicon 主分发架构
-      - name: Build aarch64 DMG
-        run: npx tauri build --bundles dmg --target aarch64-apple-darwin
-
-      # Intel 兼容
-      - name: Build x86_64 DMG
-        run: npx tauri build --bundles dmg --target x86_64-apple-darwin
-
-      - name: Rename DMGs with version
+      - name: Build macOS App and DMG (${{ matrix.arch }})
+        env:
+          CI: "true"
         shell: bash
         run: |
           set -e
-          VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          echo "version: $VERSION"
-          cd src-tauri/target
-          for TRIPLET in aarch64-apple-darwin x86_64-apple-darwin; do
-            for DMG in "$TRIPLET"/release/bundle/dmg/*.dmg; do
-              [ -f "$DMG" ] || continue
-              ARCH=$(echo "$TRIPLET" | sed 's/-apple-darwin//')
-              NEW="Prism_${VERSION}_macOS_${ARCH}.dmg"
-              mv -v "$DMG" "$NEW"
-            done
-          done
-          ls -lh *.dmg
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          npx tauri build --target ${{ matrix.target }} --bundles app --verbose
 
-      - name: Upload macOS DMG (aarch64)
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
+          test -n "$APP_BUNDLE"
+
+          xattr -crs "$APP_BUNDLE" || true
+          find "$APP_BUNDLE" -type f -name "sing-box*" -exec chmod +x {} + 2>/dev/null || true
+          codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$APP_BUNDLE"
+
+          STAGE_DIR=$(mktemp -d)
+          cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+          ln -s /Applications "$STAGE_DIR/Applications"
+
+          OUT_DMG="$PWD/Prism_${APP_VERSION}_macOS_${{ matrix.arch }}.dmg"
+          rm -f "$OUT_DMG"
+          for attempt in 1 2 3; do
+            echo "=== Creating DMG (attempt $attempt/3) ==="
+            if hdiutil create \
+              -volname "Prism" \
+              -srcfolder "$STAGE_DIR" \
+              -ov -format UDZO \
+              "$OUT_DMG"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          rm -rf "$STAGE_DIR"
+          ls -lh "$OUT_DMG"
+
+      - name: Upload macOS DMG (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: Prism-macos-dmg-aarch64
-          path: src-tauri/target/Prism_*_macOS_aarch64.dmg
+          name: Prism-macos-dmg-${{ matrix.arch }}
+          path: Prism_*_macOS_${{ matrix.arch }}.dmg
           if-no-files-found: error
 
-      - name: Upload macOS DMG (x86_64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: Prism-macos-dmg-x86_64
-          path: src-tauri/target/Prism_*_macOS_x86_64.dmg
-          if-no-files-found: warn
-
-      # tag 构建时把两套 DMG（ARM + Intel）直接追加到 Release Draft
-      - name: Upload DMG to Release
+      # tag 构建时把 DMG 直接追加到 Release Draft
+      - name: Upload macOS DMG to Release (${{ matrix.arch }})
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
-          files: |
-            src-tauri/target/Prism_*_macOS_aarch64.dmg
-            src-tauri/target/Prism_*_macOS_x86_64.dmg
+          files: Prism_*_macOS_${{ matrix.arch }}.dmg
           fail_on_unmatched_files: false
           overwrite_files: true

@@ -1,0 +1,1188 @@
+name: Mobile & macOS Build
+
+# 手动触发（支持跨仓库指定 repo/ref）或推送 main / tag v*：
+# 产出 Android APK、TrollStore（巨魔）未签名 IPA（iPhone + iPadOS）与 macOS DMG（aarch64 + x86_64）
+# tag 触发时额外作为 Release asset 上传
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'Source Repository (owner/repo)'
+        required: true
+        default: 'chinaxsir/prism-Alpha'
+      target_ref:
+        description: 'Branch or Tag to build'
+        required: true
+        default: 'main'
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  # 源码路径脱敏：全平台发布包中不残留 CI 工作目录与宿主机绝对路径
+  RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/prism
+
+jobs:
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    env:
+      NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          set +e
+          echo "--- disk before ---"; df -h / | tail -1
+          sudo docker image prune -af >/dev/null 2>&1
+          sudo rm -rf /usr/share/dotnet /usr/local/share/boost \
+            /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy /usr/local/go \
+            "$VCPKG_INSTALLATION_ROOT"
+          sudo rm -rf /usr/local/lib/android/sdk/system-images \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/ndk-bundle \
+            /usr/local/lib/android/sdk/tools
+          sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
+            ! -name "27.2.12479018" -exec rm -rf {} +
+          sudo find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 \
+            ! -name "34.*" ! -name "35.*" ! -name "36.*" ! -name "37.*" -exec rm -rf {} +
+          sudo find /usr/local/lib/android/sdk/platforms -mindepth 1 -maxdepth 1 \
+            ! -name "android-34*" ! -name "android-35*" ! -name "android-36*" ! -name "android-37*" -exec rm -rf {} +
+          sudo apt-get clean
+          echo "--- disk after ---"; df -h / | tail -1
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: ${{ github.event.inputs.target_ref || 'main' }}
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      # APK-3：仅构建 aarch64（arm64-v8a）真机架构，保留重试与 curl 兜底
+      - name: Pre-install Android Rust target (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "Installing aarch64-linux-android (attempt $i/5)..."
+            if rustup target add aarch64-linux-android; then
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "Failed to install aarch64-linux-android after 5 attempts"
+              exit 1
+            fi
+            sleep $((i * 5))
+          done
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-v2-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-v2-
+
+      # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
+      # 把 Google 官方 Maven Central 镜像置于仓库首位，同时绝不覆写删除原有的
+      # mavenCentral() / google() / gradlePluginPortal()，保证极新构件平滑回退。
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
+
+          def prependGoogleMirror = { RepositoryHandler repos ->
+              def existing = repos.find { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().startsWith(GOOGLE_MAVEN_CENTRAL)
+              }
+              if (existing == null) {
+                  existing = repos.maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = uri(GOOGLE_MAVEN_CENTRAL)
+                  }
+              }
+              if (repos.size() > 0 && repos.get(0) != existing) {
+                  repos.remove(existing)
+                  repos.addFirst(existing)
+              }
+          }
+
+          def applyPluginMirror = { RepositoryHandler repos ->
+              def hasPortal = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().contains("plugins.gradle.org")
+              }
+              if (!hasPortal) {
+                  repos.gradlePluginPortal()
+              }
+              def hasGoogle = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().contains("dl.google.com")
+              }
+              if (!hasGoogle) {
+                  repos.google()
+              }
+              def hasCentral = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && (
+                      repo.url.toString().startsWith("https://repo.maven.apache.org/maven2") ||
+                      repo.url.toString().startsWith("https://repo1.maven.org/maven2")
+                  )
+              }
+              if (!hasCentral) {
+                  repos.mavenCentral()
+              }
+              prependGoogleMirror(repos)
+          }
+
+          def applyDepMirror = { RepositoryHandler repos, boolean onlyIfNonEmpty ->
+              if (!onlyIfNonEmpty || !repos.isEmpty()) {
+                  prependGoogleMirror(repos)
+              }
+          }
+
+          gradle.settingsEvaluated { settings ->
+              try {
+                  applyPluginMirror(settings.pluginManagement.repositories)
+              } catch (Throwable ignored) {
+                  // Plugin repositories finalized
+              }
+              try {
+                  applyDepMirror(settings.dependencyResolutionManagement.repositories, true)
+              } catch (Throwable ignored) {
+                  // Repository container finalized or restricted
+              }
+          }
+
+          gradle.afterProject { proj ->
+              try {
+                  applyDepMirror(proj.buildscript.repositories, true)
+              } catch (Throwable ignored) {
+                  // Buildscript repositories finalized
+              }
+              try {
+                  applyDepMirror(proj.repositories, true)
+              } catch (Throwable ignored) {
+                  // FAIL_ON_PROJECT_REPOS mode or finalized repositories
+              }
+          }
+          EOF
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          org.gradle.workers.max=4
+          EOF
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-34
+            platforms;android-35
+            build-tools;34.0.0
+            build-tools;35.0.0
+            ndk;27.2.12479018
+
+      - name: Accept SDK licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: src-tauri/ios-kernel/go.sum
+
+      - name: Configure cargo NDK toolchain globally
+        shell: bash
+        run: |
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          mkdir -p "$(dirname "$CFG")"
+          if grep -q "prism-android-ndk" "$CFG" 2>/dev/null; then
+            echo "NDK toolchain already configured"
+            exit 0
+          fi
+          cat >> "$CFG" <<EOF
+
+          # prism-android-ndk
+          [target.aarch64-linux-android]
+          linker = "$BIN/aarch64-linux-android24-clang"
+          [target.armv7-linux-androideabi]
+          linker = "$BIN/armv7a-linux-androideabi24-clang"
+          [target.i686-linux-android]
+          linker = "$BIN/i686-linux-android24-clang"
+          [target.x86_64-linux-android]
+          linker = "$BIN/x86_64-linux-android24-clang"
+
+          [env]
+          CC_aarch64_linux_android = "$BIN/aarch64-linux-android24-clang"
+          CXX_aarch64_linux_android = "$BIN/aarch64-linux-android24-clang++"
+          AR_aarch64_linux_android = "$BIN/llvm-ar"
+          CC_armv7_linux_androideabi = "$BIN/armv7a-linux-androideabi24-clang"
+          CXX_armv7_linux_androideabi = "$BIN/armv7a-linux-androideabi24-clang++"
+          AR_armv7_linux_androideabi = "$BIN/llvm-ar"
+          CC_i686_linux_android = "$BIN/i686-linux-android24-clang"
+          CXX_i686_linux_android = "$BIN/i686-linux-android24-clang++"
+          AR_i686_linux_android = "$BIN/llvm-ar"
+          CC_x86_64_linux_android = "$BIN/x86_64-linux-android24-clang"
+          CXX_x86_64_linux_android = "$BIN/x86_64-linux-android24-clang++"
+          AR_x86_64_linux_android = "$BIN/llvm-ar"
+          EOF
+          cat "$CFG"
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      # 清空残留的 gen/android 目录后再 init，确保完整生成当前 CLI 版本对应的工程骨架
+      - name: Init Android project
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          rm -rf src-tauri/gen/android
+          npx tauri android init
+
+      # 动态对齐 tauri android init 实际生成的 compileSdk（如 @tauri-apps/cli 2.12+ 的 compileSdk=37 / AGP 9.3.1）
+      - name: Ensure compileSdk platform & build-tools installed
+        shell: bash
+        run: |
+          set -e
+          F=src-tauri/gen/android/app/build.gradle.kts
+          COMPILE_SDK=$(grep -Eo 'compileSdk\s*=\s*[0-9]+' "$F" | grep -Eo '[0-9]+' | head -1)
+          echo "Detected compileSdk=${COMPILE_SDK:-unknown}"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if [ -n "$COMPILE_SDK" ]; then
+            if [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK" ] && [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK.0" ]; then
+              PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "platforms;android-${COMPILE_SDK}(\.[0-9]+)?" | sort -V | tail -1 || true)
+              echo "Installing missing platform package: ${PKG:-platforms;android-$COMPILE_SDK}"
+              yes | sdkmanager "${PKG:-platforms;android-$COMPILE_SDK}"
+            fi
+            if ! ls -d "$ANDROID_HOME/build-tools/${COMPILE_SDK}."* >/dev/null 2>&1; then
+              BT_PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?" | sort -V | tail -1 || true)
+              if [ -n "$BT_PKG" ]; then
+                echo "Installing matching build-tools package: $BT_PKG"
+                yes | sdkmanager "$BT_PKG"
+              fi
+            fi
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          fi
+          echo "--- installed platforms ---"; ls -1 "$ANDROID_HOME/platforms"
+          echo "--- installed build-tools ---"; ls -1 "$ANDROID_HOME/build-tools"
+
+      - name: Inject Android VPN components
+        run: node scripts/inject-android-vpn.cjs
+
+      - name: Force-disable R8 minify (belt & suspenders)
+        shell: bash
+        run: |
+          set -e
+          F=src-tauri/gen/android/app/build.gradle.kts
+          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g' "$F"
+          sed -i 's/isShrinkResources = true/isShrinkResources = false/g' "$F"
+          sed -i '/optimization/,/}/ s/enable = true/enable = false/' "$F"
+          echo "--- release buildType ---"
+          sed -n '/getByName("release")/,/^        }/p' "$F"
+          head -c1 src-tauri/gen/android/app/proguard-rules.pro | od -An -tx1
+
+      - name: Sync Android launcher icons
+        run: |
+          set -e
+          RES=src-tauri/gen/android/app/src/main/res
+          test -d "$RES"
+          cp -rfv src-tauri/icons/android/. "$RES"/ | tail -20
+          echo "--- ic_launcher_background ---"
+          cat "$RES/values/ic_launcher_background.xml"
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Fetch geo databases
+        run: node scripts/fetch-kernel.cjs --geo-only
+
+      - name: Build embedded Android kernels
+        working-directory: src-tauri/ios-kernel
+        shell: bash
+        run: |
+          set -e
+          go mod tidy
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          build() {
+            arch="$1"; goarch="$2"; cc="$3"; target="$4"
+            CGO_ENABLED=1 GOOS=android GOARCH="$goarch" \
+              CC="$BIN/$cc" \
+              CGO_CFLAGS="--target=$target" \
+              CGO_LDFLAGS="--target=$target" \
+              go build -buildmode=c-shared \
+                -tags "with_gvisor,with_quic,with_grpc,with_wireguard,with_ech,with_utls,with_clash_api" \
+                -trimpath -ldflags="-s -w" \
+                -o "libprismkernel-$arch.so" .
+          }
+          build arm64 arm64 aarch64-linux-android24-clang aarch64-linux-android24
+          ls -lh libprismkernel-*.so
+
+      - name: Stage Android kernel .so into jniLibs
+        shell: bash
+        run: |
+          set -e
+          JNI="src-tauri/gen/android/app/src/main/jniLibs"
+          mkdir -p "$JNI/arm64-v8a"
+          cp src-tauri/ios-kernel/libprismkernel-arm64.so "$JNI/arm64-v8a/"
+          ls -lhR "$JNI"
+
+      # 必须设置 TAURI_ANDROID_PROJECT_PATH，让 tauri-build 在 build.rs 阶段自动生成
+      # 真实的 gen/android/tauri.settings.gradle 与 app/tauri.build.gradle.kts（含 :tauri-android 及插件依赖），
+      # 否则后续 Gradle 配置期会因缺少 tauri.build.gradle.kts 直接报错退出。
+      - name: Pre-build Rust for all Android targets
+        id: prebuild
+        shell: bash
+        run: |
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          failed=0
+
+          build() {
+            triple="$1"
+            cc_name="$2"
+            upper="$(echo "$triple" | tr 'a-z-' 'A-Z_')"
+            export "CC_${upper}"="$BIN/$cc_name"
+            export "CXX_${upper}"="$BIN/${cc_name}++"
+            export "AR_${upper}"="$BIN/llvm-ar"
+            export "CARGO_TARGET_${upper}_LINKER"="$BIN/$cc_name"
+
+            logf="src-tauri/cargo-${triple}.log"
+            echo "::group::cargo build $triple"
+            set +e
+            cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target "$triple" 2>&1 | tee "$logf"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "::endgroup::"
+
+            if [ "$rc" -ne 0 ]; then
+              failed=1
+              grep -E 'error(\[E[0-9]+\])?[: ]|undefined (symbol|reference)|ld(\.lld)?: error|cannot find -l|note: .*' "$logf" \
+                | head -40 | while IFS= read -r line; do
+                  safe="$(printf '%s' "$line" | tr -d '\r' | sed 's/::/: :/g' | cut -c1-500)"
+                  echo "::error file=src-tauri,title=cargo ${triple}::${safe}"
+                done
+              true
+            fi
+          }
+
+          set +e
+          build aarch64-linux-android aarch64-linux-android24-clang
+
+          if [ "$failed" -ne 0 ]; then
+            echo "prebuild-failed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload pre-build logs
+        if: steps.prebuild.outputs.prebuild-failed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-prebuild-logs
+          path: src-tauri/cargo-*.log
+          if-no-files-found: warn
+
+      - name: Assert pre-build result
+        if: steps.prebuild.outputs.prebuild-failed == 'true'
+        shell: bash
+        run: |
+          set +e
+          echo "=== Android pre-build FAILED ==="
+          echo "--- full cargo logs ---"
+          for f in src-tauri/cargo-*.log; do
+            echo "===== $f ====="
+            cat "$f"
+          done
+          echo
+          echo "Uploaded log artifact: android-prebuild-logs"
+          exit 1
+
+      # 硬校验：确保 tauri-build 真实生成了含 :tauri-android 的 Gradle 脚本（绝不用空占位敷衍）；
+      # 若因旧 Rust cache 命中跳过了 build.rs，自动 touch src-tauri/build.rs 强制补生成一次。
+      - name: Verify Tauri Android Gradle scripts
+        shell: bash
+        run: |
+          set -e
+          SETTINGS_F="src-tauri/gen/android/tauri.settings.gradle"
+          BUILD_F="src-tauri/gen/android/app/tauri.build.gradle.kts"
+          if ! grep -q "tauri-android" "$SETTINGS_F" 2>/dev/null || ! grep -q "tauri-android" "$BUILD_F" 2>/dev/null; then
+            echo "Tauri Android Gradle scripts missing or placeholder after prebuild; touching build.rs to regenerate..."
+            touch src-tauri/build.rs
+            TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android" \
+              cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
+          fi
+          grep -q "tauri-android" "$SETTINGS_F" || {
+            echo "::error::$SETTINGS_F missing :tauri-android after regeneration"
+            cat "$SETTINGS_F" 2>/dev/null || true
+            exit 1
+          }
+          grep -q "tauri-android" "$BUILD_F" || {
+            echo "::error::$BUILD_F missing :tauri-android after regeneration"
+            cat "$BUILD_F" 2>/dev/null || true
+            exit 1
+          }
+          echo "--- tauri.settings.gradle ---"
+          cat "$SETTINGS_F"
+          echo "--- app/tauri.build.gradle.kts ---"
+          cat "$BUILD_F"
+
+      # 开启详细日志；APK-3：--target aarch64 单架构，最多 3 次退避重试并保留日志与错误注解
+      - name: Build APK
+        id: build_apk
+        shell: bash
+        run: |
+          set -o pipefail
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          LOGF="src-tauri/android-build.log"
+          for attempt in 1 2 3; do
+            echo "=== Building Android APK (attempt $attempt/3) ==="
+            if npx tauri android build --apk --target aarch64 --verbose 2>&1 | tee "$LOGF"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Android APK build failed after 3 attempts"
+              grep -iE '(^e: |error:|exception:|failure:|could not |unresolved reference|what went wrong)' "$LOGF" \
+                | head -30 | while IFS= read -r line; do
+                  safe="$(printf '%s' "$line" | tr -d '\r' | sed 's/::/: :/g' | cut -c1-500)"
+                  echo "::error title=Android APK Build::${safe}"
+                done || true
+              echo "--- last 120 lines of $LOGF ---"
+              tail -120 "$LOGF" || true
+              exit 1
+            fi
+            wait_sec=$((attempt * 15))
+            echo "Build attempt $attempt failed, retrying in ${wait_sec}s..."
+            sleep "$wait_sec"
+          done
+
+      - name: Upload Android build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: src-tauri/android-build.log
+          if-no-files-found: ignore
+
+      - name: Sign APK
+        shell: bash
+        run: |
+          set -e
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          echo "build-tools: $BT"
+          test -x "$BT/apksigner"
+
+          KS="$HOME/.android/prism-ci.keystore"
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+            -alias prism -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Prism, OU=Mobile, O=Prism, L=NA, ST=NA, C=CN"
+
+          find src-tauri/gen/android/app/build/outputs/apk -name "*-unsigned.apk" -type f \
+            | while IFS= read -r apk; do
+              ALIGNED="${apk%-unsigned.apk}-aligned.apk"
+              SIGNED="${apk%-unsigned.apk}.apk"
+              "$BT/zipalign" -p -f 4 "$apk" "$ALIGNED"
+              "$BT/apksigner" sign --ks "$KS" \
+                --ks-pass pass:android --key-pass pass:android \
+                --ks-key-alias prism --out "$SIGNED" "$ALIGNED"
+              rm -f "$apk" "$ALIGNED"
+              "$BT/apksigner" verify --print-certs "$SIGNED" | head -3
+              echo "signed: $SIGNED"
+            done
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-android-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+      - name: Upload APK to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          fail_on_unmatched_files: false
+          overwrite_files: true
+
+  ios:
+    name: Build TrollStore IPA
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: ${{ github.event.inputs.target_ref || 'main' }}
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      - name: Pre-install iOS Rust targets (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for target in aarch64-apple-ios x86_64-apple-ios aarch64-apple-ios-sim; do
+            for i in 1 2 3 4 5; do
+              echo "Installing $target (attempt $i/5)..."
+              if rustup target add "$target"; then
+                break
+              fi
+              if [ "$i" -eq 5 ]; then
+                echo "Failed to install $target after 5 attempts"
+                exit 1
+              fi
+              sleep $((i * 5))
+            done
+          done
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Select Xcode
+        run: sudo xcode-select -switch /Applications/Xcode.app
+
+      - name: Pre-check Swift sources against iPhoneOS SDK (Fail-Fast in 3s)
+        shell: bash
+        run: |
+          set -e
+          node scripts/verify-ios-ready.mjs
+
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos swiftc -typecheck \
+            -target arm64-apple-ios15.0 -sdk "$SDK" \
+            src-tauri/mobile-src/ios/App/PrismTunnelController.swift
+          echo "✅ PrismTunnelController.swift typecheck passed"
+
+          STUB=/tmp/prism_vpn_bridge_stub.h
+          printf '%s\n' \
+            '#include <stdlib.h>' \
+            'typedef struct prism_vpn_cbs { int (*open_tun)(const char* options_json); int (*protect_socket)(int fd); int (*under_extension)(void); } prism_vpn_cbs;' \
+            'static inline char* PrismVPNStart(char* configContent, char* workDir) { (void)configContent; (void)workDir; return NULL; }' \
+            'static inline void PrismVPNStop(void) {}' \
+            'static inline void PrismVPNSetCallbacks(prism_vpn_cbs cbs) { (void)cbs; }' \
+            'static inline void PrismKernelFree(char* p) { (void)p; }' \
+            > "$STUB"
+
+          xcrun -sdk iphoneos swiftc -typecheck \
+            -target arm64-apple-ios15.0 -sdk "$SDK" \
+            -application-extension -parse-as-library \
+            -import-objc-header "$STUB" \
+            src-tauri/mobile-src/ios/PrismVPN/PacketTunnelProvider.swift
+          echo "✅ PacketTunnelProvider.swift typecheck passed"
+
+      - name: Fetch geo databases
+        run: node scripts/fetch-kernel.cjs --geo-only
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Pre-check Rust iOS target (Fail-Fast)
+        shell: bash
+        run: |
+          set -e
+          test -f src-tauri/binaries/geoip.db
+          test -f src-tauri/binaries/geosite.db
+          test -d dist
+          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --lib
+          echo "✅ Rust aarch64-apple-ios check passed"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build embedded iOS kernel
+        working-directory: src-tauri/ios-kernel
+        shell: bash
+        run: |
+          set -e
+          go mod tidy
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CC="$(xcrun -sdk iphoneos --find clang)" \
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+          CGO_CFLAGS="-isysroot $SDK -arch arm64 -miphoneos-version-min=13.0" \
+          CGO_LDFLAGS="-isysroot $SDK -arch arm64" \
+          go build -buildmode=c-archive \
+            -tags "netgo,with_gvisor,with_quic,with_grpc,with_wireguard,with_ech,with_utls,with_clash_api" \
+            -trimpath -ldflags="-s -w" \
+            -o libprismkernel.a .
+          ls -lh libprismkernel.a libprismkernel.h
+
+      - name: Init iOS project
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          rm -rf src-tauri/gen/apple
+          npx tauri ios init
+
+      - name: Sync iOS app icons
+        shell: bash
+        run: |
+          set -e
+          ICONSET=$(find src-tauri/gen/apple -type d -name AppIcon.appiconset | head -1)
+          test -n "$ICONSET"
+          echo "appiconset: $ICONSET"
+          cp -fv src-tauri/icons/ios/*.png "$ICONSET"/
+          echo "icons synced: $(ls "$ICONSET"/*.png | wc -l | tr -d ' ')"
+
+      - name: Inject iOS VPN extension
+        run: |
+          gem list xcodeproj -i >/dev/null 2>&1 || sudo gem install xcodeproj --no-document
+          ruby scripts/inject-ios-vpn.rb
+
+      - name: Typecheck injected gen/apple Swift sources (fail-fast)
+        shell: bash
+        run: |
+          set -e
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+
+          xcrun -sdk iphoneos swiftc -typecheck \
+            -target arm64-apple-ios15.0 -sdk "$SDK" \
+            src-tauri/gen/apple/PrismTunnelController.swift
+          echo "✅ gen/apple/PrismTunnelController.swift typecheck passed"
+
+          STUB=/tmp/prism_vpn_bridge_stub.h
+          printf '%s\n' \
+            '#include <stdlib.h>' \
+            'typedef struct prism_vpn_cbs { int (*open_tun)(const char* options_json); int (*protect_socket)(int fd); int (*under_extension)(void); } prism_vpn_cbs;' \
+            'static inline char* PrismVPNStart(char* configContent, char* workDir) { (void)configContent; (void)workDir; return NULL; }' \
+            'static inline void PrismVPNStop(void) {}' \
+            'static inline void PrismVPNSetCallbacks(prism_vpn_cbs cbs) { (void)cbs; }' \
+            'static inline void PrismKernelFree(char* p) { (void)p; }' \
+            > "$STUB"
+
+          xcrun -sdk iphoneos swiftc -typecheck \
+            -target arm64-apple-ios15.0 -sdk "$SDK" \
+            -application-extension -parse-as-library \
+            -import-objc-header "$STUB" \
+            src-tauri/gen/apple/PrismVPN/PacketTunnelProvider.swift
+          echo "✅ gen/apple/PrismVPN/PacketTunnelProvider.swift typecheck passed"
+
+      - name: Build unsigned IPA
+        run: npx tauri ios build --no-sign --verbose
+
+      - name: Prepare TrollStore IPA
+        id: ipa
+        run: |
+          set -e
+          IPA=$(find src-tauri/gen/apple -name "*.ipa" -type f | head -1)
+          test -n "$IPA"
+          echo "built ipa: $IPA"
+
+          WORK=$(mktemp -d)
+          unzip -q "$IPA" -d "$WORK"
+          APP=$(find "$WORK/Payload" -maxdepth 1 -name "*.app" -type d | head -1)
+          EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          APPEX=$(find "$APP/PlugIns" -maxdepth 1 -name "*.appex" -type d 2>/dev/null | head -1)
+          APPEX_EXEC=""
+          if [ -n "$APPEX" ]; then
+            APPEX_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APPEX/Info.plist" 2>/dev/null || true)
+          fi
+          echo "app: $APP  exec: $EXEC  appex: $APPEX"
+
+          # 0. 强制竖屏双重保险（iPhone + iPadOS）
+          for KEY in UISupportedInterfaceOrientations UISupportedInterfaceOrientations~ipad; do
+            plutil -remove "$KEY" "$APP/Info.plist" >/dev/null 2>&1 || true
+            plutil -insert "$KEY" -json '["UIInterfaceOrientationPortrait"]' "$APP/Info.plist"
+            echo "locked $KEY = portrait"
+          done
+          plutil -lint "$APP/Info.plist"
+
+          # 1. 深度清理（必须在签名前）
+          if [ -n "$APPEX" ]; then
+            rm -rf "$APPEX/Frameworks"
+            echo "Removed appex Frameworks (if any)"
+          fi
+
+          find "$APP" -name "*.dylib.original" -delete -print
+          find "$APP/Frameworks" -maxdepth 1 -type f -name "libswift*.dylib" \
+            ! -name "libswift_Concurrency.dylib" -delete -print 2>/dev/null || true
+          if [ ! -f "$APP/Frameworks/libswift_Concurrency.dylib" ]; then
+            echo "::error::archive did not contain back-deploy libswift_Concurrency.dylib"
+            exit 1
+          fi
+          echo "--- Frameworks swift libs (expect only _Concurrency) ---"
+          ls -1 "$APP/Frameworks"/libswift*.dylib
+
+          for f in geoip.db geosite.db; do
+            if [ ! -f "src-tauri/binaries/$f" ]; then
+              echo "::error::$f missing from src-tauri/binaries (compile-time embedding source)"
+              exit 1
+            fi
+            echo "embedded source: $f ($(du -h "src-tauri/binaries/$f" | cut -f1))"
+          done
+
+          # 2. 属性对齐（必须在签名前）
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          RUN_NUM=${GITHUB_RUN_NUMBER:-$(date +%s)}
+          BUILD_NUM=$((200 + RUN_NUM))
+          MAIN_BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Info.plist"
+
+          if [ -n "$APPEX" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APPEX/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $BUILD_NUM" "$APPEX/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APPEX/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$APPEX/Info.plist"
+            SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VER" "$APPEX/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $SHORT_VER" "$APPEX/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $MAIN_BUNDLE.PrismVPN" "$APPEX/Info.plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion 14.0" "$APPEX/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 14.0" "$APPEX/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundlePackageType XPC!" "$APPEX/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string XPC!" "$APPEX/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :NSExtension:NSExtensionPointIdentifier com.apple.networkextension.packet-tunnel" "$APPEX/Info.plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Set :NSExtension:NSExtensionPrincipalClass PrismVPN.PacketTunnelProvider" "$APPEX/Info.plist" 2>/dev/null || true
+            echo "AppEx: ver=$BUILD_NUM pkg=XPC! id=$MAIN_BUNDLE.PrismVPN minOS=14.0"
+          fi
+          echo "build tag: $BUILD_NUM"
+
+          # 3. RPATH 重排（仅限主程序）
+          MAIN_EXEC_PATH="$APP/$EXEC"
+          chmod +x "$MAIN_EXEC_PATH"
+          echo "Rewriting rpaths for: $MAIN_EXEC_PATH"
+          RPATHS_RAW=$(mktemp)
+          otool -l "$MAIN_EXEC_PATH" | awk '
+            /cmd LC_RPATH/ { want=1; next }
+            want && /path / { sub(/^ *path /,""); sub(/ \(offset [0-9]+\).*/,""); print; want=0 }
+          ' > "$RPATHS_RAW"
+          echo "--- rpaths before rewrite ---"; cat "$RPATHS_RAW"
+          while IFS= read -r rp; do
+            install_name_tool -delete_rpath "$rp" "$MAIN_EXEC_PATH"
+          done < "$RPATHS_RAW"
+          install_name_tool -add_rpath /usr/lib/swift "$MAIN_EXEC_PATH"
+          while IFS= read -r rp; do
+            [ "$rp" = "/usr/lib/swift" ] && continue
+            install_name_tool -add_rpath "$rp" "$MAIN_EXEC_PATH"
+          done < "$RPATHS_RAW"
+          echo "--- rpaths after rewrite ---"
+          otool -l "$MAIN_EXEC_PATH" | grep -A2 LC_RPATH | grep path
+
+          # 3.2 appex RPATH 校验（只校验不重写）
+          if [ -n "$APPEX" ] && [ -n "$APPEX_EXEC" ]; then
+            APPEX_FIRST_RPATH=$(otool -l "$APPEX/$APPEX_EXEC" | awk '
+              /cmd LC_RPATH/ { want=1; next }
+              want && /path / { sub(/^ *path /,""); sub(/ \(offset [0-9]+\).*/,""); print; exit }
+            ')
+            echo "appex first rpath: $APPEX_FIRST_RPATH"
+            if [ "$APPEX_FIRST_RPATH" != "/usr/lib/swift" ]; then
+              echo "::error::appex first LC_RPATH must be /usr/lib/swift, got: $APPEX_FIRST_RPATH (check inject-ios-vpn.rb LD_RUNPATH_SEARCH_PATHS)"
+              exit 1
+            fi
+          fi
+
+          # 3.5 编译 PrismHelper（随包 root helper）
+          HELPER_SRC="$PWD/src-tauri/mobile-src/ios/Helper/PrismHelper.swift"
+          HELPER_BIN="$APP/PrismHelper"
+          if xcrun -sdk iphoneos swiftc -O \
+            -target arm64-apple-ios15.0 \
+            -parse-as-library \
+            -Xlinker -rpath -Xlinker /usr/lib/swift \
+            -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+            -framework Foundation -framework CoreServices -framework Security \
+            -o "$HELPER_BIN" "$HELPER_SRC" 2>&1; then
+            strip -x "$HELPER_BIN" 2>/dev/null || true
+            chmod +x "$HELPER_BIN"
+            file "$HELPER_BIN"
+            echo "PrismHelper compiled: $(du -h "$HELPER_BIN" | cut -f1)"
+          else
+            echo "::error::PrismHelper compile failed (required for pkd plugin registration)"
+            exit 1
+          fi
+
+          # 4. 最终签名封印（必须在所有修改完成后）
+          LIST=$(mktemp)
+          find "$APP" -type f | while IFS= read -r f; do
+            if file "$f" | grep -q "Mach-O"; then echo "$f"; fi
+          done > "$LIST"
+          echo "mach-o count: $(wc -l < "$LIST" | tr -d ' ')"
+
+          while IFS= read -r bin; do
+            if [[ "$bin" == *".appex/"* ]]; then
+              continue
+            fi
+            if [ "$bin" = "$APP/$EXEC" ]; then
+              codesign --force --sign - \
+                --entitlements "$PWD/src-tauri/TrollStore.entitlements.plist" \
+                "$bin"
+            elif [ "$bin" = "$APP/PrismHelper" ]; then
+              codesign --force --sign - \
+                --entitlements "$PWD/src-tauri/TrollStore.entitlements.plist" \
+                --generate-entitlement-der \
+                "$bin"
+            else
+              codesign --force --sign - "$bin"
+            fi
+          done < "$LIST"
+
+          if [ -n "$APPEX" ] && [ -n "$APPEX_EXEC" ]; then
+            chmod +x "$APPEX/$APPEX_EXEC"
+            codesign --force --sign - \
+              --entitlements "$PWD/src-tauri/gen/apple/PrismVPN/PrismVPN.entitlements.plist" \
+              "$APPEX/$APPEX_EXEC"
+            rm -rf "$APPEX/_CodeSignature"
+            echo "--- appex binary codesign (no CodeResources, FlClash-style): $APPEX ---"
+            if [ -e "$APPEX/_CodeSignature" ]; then
+              echo "::error::appex _CodeSignature still present (must be absent)"; exit 1
+            fi
+            if codesign -d --entitlements - "$APPEX/$APPEX_EXEC" 2>&1 | grep -q "networkextension"; then
+              echo "appex embedded entitlements: OK"
+            else
+              echo "::error::appex binary missing networkextension entitlement"; exit 1
+            fi
+          fi
+
+          echo "--- main executable entitlements ---"
+          codesign -d --entitlements - "$APP/$EXEC" 2>&1 | head -40 || true
+
+          rm -f "$APP/embedded.mobileprovision" "$APPEX/embedded.mobileprovision" 2>/dev/null || true
+
+          # 硬校验（签名后只读检查）
+          if [ -z "$APPEX" ]; then
+            echo "::error::PrismVPN.appex missing from PlugIns"
+            exit 1
+          fi
+          EP=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$APPEX/Info.plist" 2>/dev/null || true)
+          if [ "$EP" != "com.apple.networkextension.packet-tunnel" ]; then
+            echo "::error::appex NSExtensionPointIdentifier wrong: '$EP'"
+            exit 1
+          fi
+          if [ -f "$APP/embedded.mobileprovision" ]; then
+            echo "::error::main app must NOT contain embedded.mobileprovision (TrollStore sign conflict)"
+            exit 1
+          fi
+          if [ -f "$APPEX/embedded.mobileprovision" ]; then
+            echo "::error::appex must NOT contain embedded.mobileprovision (TrollStore sign conflict)"
+            exit 1
+          fi
+          echo "embedded.mobileprovision absent: app+appex OK"
+
+          codesign -d --entitlements - "$APPEX/$APPEX_EXEC" 2>&1 \
+            | grep -q "packet-tunnel-provider" || {
+            echo "::error::appex binary lacks packet-tunnel-provider entitlement"
+            exit 1
+          }
+          codesign -d --entitlements - "$APP/$EXEC" 2>&1 \
+            | grep -q "group.com.prism.proxy" || {
+            echo "::error::main app lacks application-groups entitlement"
+            exit 1
+          }
+          codesign -d --entitlements - "$APPEX/$APPEX_EXEC" 2>&1 \
+            | grep -q "group.com.prism.proxy" || {
+            echo "::error::appex lacks application-groups entitlement"
+            exit 1
+          }
+          codesign -d --entitlements - "$APPEX/$APPEX_EXEC" 2>&1 \
+            | grep -q "TROLLTROLL.com.prism.proxy.PrismVPN" || {
+            echo "::error::appex application-identifier team prefix mismatches"
+            exit 1
+          }
+          echo "appex OK: point=$EP entitlement=present group=present team=matched"
+
+          FIRST_RPATH=$(otool -l "$APP/$EXEC" | awk '
+            /cmd LC_RPATH/ { want=1; next }
+            want && /path / { sub(/^ *path /,""); sub(/ \(offset [0-9]+\).*/,""); print; exit }
+          ')
+          echo "first LC_RPATH: $FIRST_RPATH"
+          if [ "$FIRST_RPATH" != "/usr/lib/swift" ]; then
+            echo "::error::first LC_RPATH must be /usr/lib/swift (got '$FIRST_RPATH')"
+            exit 1
+          fi
+
+          bad=0
+          while IFS= read -r bin; do
+            ents=$(codesign -d --entitlements - "$bin" 2>&1 || true)
+            if echo "$ents" | grep -qE 'get-task-allow|task_for_pid-allow|com\.apple\.private\.cs\.debugger|com\.apple\.system-task-ports'; then
+              echo "::error file=${bin#$PWD/}::restricted developer-mode entitlement present"
+              bad=1
+            fi
+          done < "$LIST"
+          if [ "$bad" -ne 0 ]; then
+            echo "TrollStore IPA would require Developer Mode; aborting"
+            exit 1
+          fi
+          echo "no restricted entitlements; Developer Mode not required"
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SYS_SWIFT="$SDK_PATH/usr/lib/swift"
+          echo "sdk swift stub dir: $SYS_SWIFT ($(ls -1 "$SYS_SWIFT" 2>/dev/null | wc -l | tr -d ' ') entries)"
+          unresolved=0
+          while IFS= read -r bin; do
+            otool -L "$bin" 2>/dev/null \
+              | grep -oE '@rpath/libswift[A-Za-z0-9_.]*\.dylib' | sort -u \
+              | while IFS= read -r ref; do
+                  lib="${ref#@rpath/}"
+                  if [ -f "$APP/Frameworks/$lib" ]; then
+                    echo "embedded (old-OS fallback): $lib"
+                    continue
+                  fi
+                  if ls "$SYS_SWIFT/${lib%.dylib}.tbd" "$SYS_SWIFT/$lib" \
+                       >/dev/null 2>&1; then
+                    echo "system-provided swift lib: $lib"
+                    continue
+                  fi
+                  case "$lib" in
+                    libswiftCore.dylib|\
+                    libswiftDataDetection.dylib|\
+                    libswiftOSLog.dylib|\
+                    libswiftUniformTypeIdentifiers.dylib|\
+                    libswiftXPC.dylib)
+                      echo "dyld-shared-cache resident (no SDK stub): $lib"
+                      ;;
+                    *)
+                      echo "::error file=${bin#$PWD/}::$lib neither embedded, SDK stub, nor known OS-resident swift lib"
+                      exit 1
+                      ;;
+                  esac
+                done || unresolved=1
+          done < "$LIST"
+          if [ "$unresolved" -ne 0 ]; then
+            echo "Swift runtime resolution unverified; aborting"
+            exit 1
+          fi
+          echo "all referenced Swift runtime libraries resolve (system-first rpath)"
+
+          # 5. 压缩出包
+          chmod +x "$APP/$EXEC"
+          find "$APP/PlugIns" -maxdepth 1 -name "*.appex" -type d | while IFS= read -r appex; do
+            chmod +x "$appex/$(plutil -extract CFBundleExecutable raw "$appex/Info.plist")"
+          done
+
+          OUT="$PWD/Prism-$APP_VERSION-TrollStore.ipa"
+          rm -f "$OUT"
+          (cd "$WORK" && zip -qry "$OUT" Payload)
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-TrollStore-ipa
+          path: Prism-*-TrollStore.ipa
+          if-no-files-found: error
+
+      - name: Upload IPA to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: Prism-*-TrollStore.ipa
+          fail_on_unmatched_files: false
+          overwrite_files: true
+
+  build-macos:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+            file_arch: arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            file_arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: ${{ github.event.inputs.target_ref || 'main' }}
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      - name: Pre-install macOS Rust target (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "Installing ${{ matrix.target }} (attempt $i/5)..."
+            if rustup target add "${{ matrix.target }}"; then
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "Failed to install ${{ matrix.target }} after 5 attempts"
+              exit 1
+            fi
+            sleep $((i * 5))
+          done
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: macos-${{ matrix.arch }}
+
+      - name: Select Xcode
+        run: sudo xcode-select -switch /Applications/Xcode.app
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      # 桌面端 sing-box 以 sidecar 随包分发（bundle.externalBin）
+      - name: Fetch sing-box sidecar & geo databases (${{ matrix.arch }})
+        shell: bash
+        run: |
+          set -e
+          node scripts/fetch-kernel.cjs --triplet ${{ matrix.target }}
+          TARGET_BIN="src-tauri/binaries/sing-box-${{ matrix.target }}"
+          test -f "$TARGET_BIN"
+          test -f src-tauri/binaries/geoip.db
+          test -f src-tauri/binaries/geosite.db
+          chmod +x "$TARGET_BIN"
+          file "$TARGET_BIN"
+          file "$TARGET_BIN" | grep -qi "${{ matrix.file_arch }}"
+
+      - name: Ensure valid macOS entitlements.plist
+        shell: bash
+        run: |
+          set -e
+          cat > src-tauri/entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.cs.allow-jit</key>
+            <true/>
+            <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+            <true/>
+            <key>com.apple.security.cs.disable-library-validation</key>
+            <true/>
+            <key>com.apple.security.network.client</key>
+            <true/>
+            <key>com.apple.security.network.server</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint src-tauri/entitlements.plist
+          cp -f src-tauri/entitlements.plist entitlements.plist
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build macOS App and DMG (${{ matrix.arch }})
+        env:
+          CI: "true"
+        shell: bash
+        run: |
+          set -e
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          npx tauri build --target ${{ matrix.target }} --bundles app --verbose
+
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
+          test -n "$APP_BUNDLE"
+
+          xattr -crs "$APP_BUNDLE" || true
+          find "$APP_BUNDLE" -type f -name "sing-box*" -exec chmod +x {} + 2>/dev/null || true
+          codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$APP_BUNDLE"
+
+          STAGE_DIR=$(mktemp -d)
+          cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+          ln -s /Applications "$STAGE_DIR/Applications"
+
+          OUT_DMG="$PWD/Prism_${APP_VERSION}_macOS_${{ matrix.arch }}.dmg"
+          rm -f "$OUT_DMG"
+          for attempt in 1 2 3; do
+            echo "=== Creating DMG (attempt $attempt/3) ==="
+            if hdiutil create \
+              -volname "Prism" \
+              -srcfolder "$STAGE_DIR" \
+              -ov -format UDZO \
+              "$OUT_DMG"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          rm -rf "$STAGE_DIR"
+          ls -lh "$OUT_DMG"
+
+      - name: Upload macOS DMG (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-macos-dmg-${{ matrix.arch }}
+          path: Prism_*_macOS_${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS DMG to Release (${{ matrix.arch }})
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: Prism_*_macOS_${{ matrix.arch }}.dmg
+          fail_on_unmatched_files: false
+          overwrite_files: true
