@@ -399,6 +399,11 @@ jobs:
         run: |
           BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           failed=0
 
           build() {
@@ -469,11 +474,16 @@ jobs:
           set -e
           SETTINGS_F="src-tauri/gen/android/tauri.settings.gradle"
           BUILD_F="src-tauri/gen/android/app/tauri.build.gradle.kts"
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           if ! grep -q "tauri-android" "$SETTINGS_F" 2>/dev/null || ! grep -q "tauri-android" "$BUILD_F" 2>/dev/null; then
             echo "Tauri Android Gradle scripts missing or placeholder after prebuild; touching build.rs to regenerate..."
             touch src-tauri/build.rs
-            TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android" \
-              cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
+            cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
           fi
           grep -q "tauri-android" "$SETTINGS_F" || {
             echo "::error::$SETTINGS_F missing :tauri-android after regeneration"
@@ -489,6 +499,8 @@ jobs:
           cat "$SETTINGS_F"
           echo "--- app/tauri.build.gradle.kts ---"
           cat "$BUILD_F"
+          echo "--- generated kotlin files ---"
+          ls -1 "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
 
       # 开启详细日志，以便定位移动端编译具体报错；APK-3：--target aarch64 单架构
       # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动，
@@ -499,6 +511,11 @@ jobs:
         run: |
           set -o pipefail
           export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           LOGF="src-tauri/android-build.log"
           for attempt in 1 2 3; do
             echo "=== Building Android APK (attempt $attempt/3) ==="

@@ -359,15 +359,20 @@ jobs:
           cp src-tauri/ios-kernel/libprismkernel-arm64.so "$JNI/arm64-v8a/"
           ls -lhR "$JNI"
 
-      # 必须设置 TAURI_ANDROID_PROJECT_PATH，让 tauri-build 在 build.rs 阶段自动生成
-      # 真实的 gen/android/tauri.settings.gradle 与 app/tauri.build.gradle.kts（含 :tauri-android 及插件依赖），
-      # 否则后续 Gradle 配置期会因缺少 tauri.build.gradle.kts 直接报错退出。
+      # 必须同时设置 TAURI_ANDROID_* 与 WRY_ANDROID_* 全套环境变量，让 tauri / wry / tauri-build
+      # 在 build.rs 阶段生成真实的 gen/android/tauri.settings.gradle、app/tauri.build.gradle.kts、
+      # app/proguard-tauri.pro 以及 generated/{TauriActivity,WryActivity,...}.kt。
       - name: Pre-build Rust for all Android targets
         id: prebuild
         shell: bash
         run: |
           BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           failed=0
 
           build() {
@@ -436,11 +441,16 @@ jobs:
           set -e
           SETTINGS_F="src-tauri/gen/android/tauri.settings.gradle"
           BUILD_F="src-tauri/gen/android/app/tauri.build.gradle.kts"
+          export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           if ! grep -q "tauri-android" "$SETTINGS_F" 2>/dev/null || ! grep -q "tauri-android" "$BUILD_F" 2>/dev/null; then
             echo "Tauri Android Gradle scripts missing or placeholder after prebuild; touching build.rs to regenerate..."
             touch src-tauri/build.rs
-            TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android" \
-              cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
+            cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-linux-android
           fi
           grep -q "tauri-android" "$SETTINGS_F" || {
             echo "::error::$SETTINGS_F missing :tauri-android after regeneration"
@@ -456,6 +466,8 @@ jobs:
           cat "$SETTINGS_F"
           echo "--- app/tauri.build.gradle.kts ---"
           cat "$BUILD_F"
+          echo "--- generated kotlin files ---"
+          ls -1 "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
 
       # 开启详细日志；APK-3：--target aarch64 单架构，最多 3 次退避重试并保留日志与错误注解
       - name: Build APK
@@ -464,6 +476,11 @@ jobs:
         run: |
           set -o pipefail
           export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
+          export WRY_ANDROID_PACKAGE="com.prism.proxy"
+          export WRY_ANDROID_LIBRARY="prism_proxy_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/src-tauri/gen/android/app/src/main/java/com/prism/proxy/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           LOGF="src-tauri/android-build.log"
           for attempt in 1 2 3; do
             echo "=== Building Android APK (attempt $attempt/3) ==="
