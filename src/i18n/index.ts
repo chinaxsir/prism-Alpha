@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 
 import { usePrefsStore, type Language } from "@/stores/prefs";
+import { translateAimText } from "@/utils/aimI18n";
 import common from "./parts/common";
 import dashboard from "./parts/dashboard";
 import proxies from "./parts/proxies";
@@ -204,5 +205,5 @@ export function translateBackendMessage(
   for (const [re, en] of aimRules) {
     out = out.replace(re, en);
   }
-  return out;
+  return translateAimText(out, lang);
 }

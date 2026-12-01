@@ -68,6 +68,8 @@ describe("formatStandardNodeAimReport", () => {
     expect(text).toContain("Overall Score: 44 / 140");
     expect(text).toContain("Probe Version: v4");
     expect(text).toContain("- GPT: PARTIAL | HTTP 200 | 320ms | Basis:");
+    expect(text).toContain("Normal first-hop redirect");
+    expect(text).not.toContain("首跳正常重定向");
   });
 
   it("无平台数据时也给出可读占位", () => {

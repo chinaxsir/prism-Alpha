@@ -14,9 +14,9 @@ export function delayClass(delay: Delay): string {
   return "text-latency-bad";
 }
 
-/** 延迟的人类可读文本 */
-export function delayText(delay: Delay): string {
-  if (delay === undefined) return "未测速";
-  if (delay === 0) return "超时";
+/** 延迟的人类可读文本（按语言切换，默认中文保持兼容） */
+export function delayText(delay: Delay, lang: "zh" | "en" = "zh"): string {
+  if (delay === undefined) return lang === "en" ? "Untested" : "未测速";
+  if (delay === 0) return lang === "en" ? "Timeout" : "超时";
   return `${delay} ms`;
 }

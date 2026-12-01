@@ -22,6 +22,11 @@ import { useCoreStore, isDummyNodeName, ensureAimListenersRegistered, syncAimSna
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
 import { delayClass, delayText, type Delay } from "@/utils/latency";
+import {
+  formatAimOverallStatus,
+  formatAimVerdict,
+  translateAimText,
+} from "@/utils/aimI18n";
 import { formatStandardNodeAimReport } from "@/utils/aimReport";
 import { useTranslation } from "@/i18n";
 import { currentUiLang, sanitizeUiError } from "@/utils/errorSanitizer";
@@ -125,7 +130,7 @@ function AimNodeDetailModal({
       await exportSingleNodeReport(node, text);
       toast.success(t("proxies.aimDetail.exported"));
     } catch (e) {
-      toast.error(String(e));
+      toast.error(translateAimText(String(e), resolved));
     } finally {
       setExporting(false);
     }
@@ -154,8 +159,12 @@ function AimNodeDetailModal({
         <div className="text-[11px] text-gray-400">
           {t("proxies.aimDetail.egress")}: {result?.egressIp ?? "—"}
           {result?.egressCountry ? ` (${result.egressCountry})` : ""}
-          {result?.egressAsn ? ` · AS${result.egressAsn}` : ""} · score{" "}
-          {result?.score ?? 0} · {result?.delayMs ?? 0}ms
+          {result?.egressAsn ? ` · AS${result.egressAsn}` : ""} ·{" "}
+          {t("proxies.aimDetail.score", { score: result?.score ?? 0 })} ·{" "}
+          {result?.delayMs ?? 0}ms
+          {result?.overallStatus
+            ? ` · ${formatAimOverallStatus(result.overallStatus, resolved)}`
+            : ""}
         </div>
         {rows.length === 0 ? (
           <div className="rounded-lg bg-glass px-3 py-4 text-center text-[11px] text-gray-500">
@@ -164,7 +173,8 @@ function AimNodeDetailModal({
         ) : (
           rows.map((service) => {
             const r = services[service];
-            const basis = r.verdictBasis || r.evidence || r.failureReason || "—";
+            const rawBasis = r.verdictBasis || r.evidence || r.failureReason || "";
+            const basis = translateAimText(rawBasis, resolved) || "—";
             return (
               <div
                 key={service}
@@ -173,12 +183,13 @@ function AimNodeDetailModal({
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-gray-200">{service}</span>
                   <span
+                    title={r.verdict}
                     className={clsx(
                       "rounded border px-1.5 py-0.5 font-mono text-[10px]",
                       AIM_VERDICT_STYLE[r.verdict] ?? AIM_VERDICT_STYLE.UNKNOWN,
                     )}
                   >
-                    {r.verdict}
+                    {formatAimVerdict(r.verdict, resolved)}
                   </span>
                 </div>
                 <div className="mt-0.5 flex flex-wrap gap-x-2 text-gray-400">
@@ -212,7 +223,7 @@ function AimNodeDetailModal({
 }
 
 export default function Proxies() {
-  const { t } = useTranslation();
+  const { t, resolved } = useTranslation();
 
   const protocolTag = (type: string): string => {
     if (type === "Direct") return t("proxies.proto.direct");
@@ -576,8 +587,8 @@ export default function Proxies() {
       // 展示真实进度，完成后 3.5s 自动淡出，避免提示一直残留不消失。
       await runGoAimProbe();
     } catch (e) {
-      // 含 "Pro" 的错误为门控/授权类错误，直接原样提示
-      toast.error(String(e));
+      // 含 "Pro" 的错误为门控/授权类错误，直接按当前语言翻译提示
+      toast.error(translateAimText(String(e), resolved));
     }
   };
 
@@ -962,11 +973,15 @@ export default function Proxies() {
               )}
               {activeServiceLines.length > 0 && (
                 <div className="truncate text-gray-500">
-                  {activeServiceLines.join(" · ")}
+                  {activeServiceLines
+                    .map((line) => translateAimText(line, resolved))
+                    .join(" · ")}
                 </div>
               )}
               {aimBoardError && (
-                <div className="text-[#FF453A] dark:text-[#FF6961]">{aimBoardError}</div>
+                <div className="text-[#FF453A] dark:text-[#FF6961]">
+                  {translateAimText(aimBoardError, resolved)}
+                </div>
               )}
             </div>
           )}
@@ -1029,13 +1044,13 @@ export default function Proxies() {
                       {t("proxies.aimRecommended")}
                     </span>
                   )}
-                  {/* 【APP75 任务3.3】PROXY_FAILED 显示「代理不可用」红标 */}
+                  {/* 【APP75 任务3.3】PROXY_FAILED 显示「代理不可用」红标（跟随 APP 语言切换） */}
                   {proxyFailed && (
                     <span
-                      title="PROXY_FAILED"
+                      title={formatAimOverallStatus("PROXY_FAILED", resolved)}
                       className="shrink-0 px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/30 text-[10px] tracking-wide"
                     >
-                      代理不可用
+                      {t("proxies.aimDetail.proxyFailed")}
                     </span>
                   )}
                   {/* 无 AIM 平台徽章时保持紧凑单行：协议标签内联显示 */}
@@ -1052,7 +1067,7 @@ export default function Proxies() {
                       delayClass(delay)
                     )}
                   >
-                    {delayText(delay)}
+                    {delayText(delay, resolved)}
                   </span>
                   <ChevronRight size={14} className="shrink-0 text-gray-600" />
                 </div>
@@ -1071,7 +1086,7 @@ export default function Proxies() {
                     return (
                       <span
                         key={tag}
-                        title={`${tag}: ${verdict}`}
+                        title={`${tag}: ${formatAimVerdict(verdict, resolved)}`}
                         className={clsx(
                           "px-1.5 py-0.5 rounded border text-[11px] font-medium",
                           AIM_VERDICT_STYLE[verdict] ?? AIM_VERDICT_STYLE.UNKNOWN,

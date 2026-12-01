@@ -16,47 +16,32 @@ import {
   type GoLanProfile,
   type GoLanSettings,
   type GoLanStatus,
-  type WgManualConfig,
 } from "@/api/ipc";
+import {
+  MANAGED_SERVER_DEFAULT,
+  WG_DEFAULT_PORT,
+  applyGoLanLoaded,
+  applyProfileToForm,
+  cleanGoLanInput as cleanInput,
+  createBlankGoLanForm,
+  createBlankGoLanProfile,
+  formToProfile,
+  splitCidrsText,
+  splitLocalAddresses,
+  type GoLanForm,
+} from "@/utils/goLanForm";
 
 /** 【APP-12 任务2.1】Go Lan 独立配置弹窗
  *
  * 替代 Settings.tsx 内嵌大表单，提供：
  * - 一键粘贴 WireGuard .conf 自动识别填充所有字段
- * - 手动 WG / 托管 Managed 双模式
+ * - 手动 WG / 托管 Managed 双模式（逐档案严格隔离，新建档案 100% 空白）
  * - 统一净化 \u2060 等零宽隐形字符
  * - 保存后立即热重载（内核运行中时由后端 restart_core 处理）
  */
 
-type GoLanMethod = "wg" | "uri";
-
-interface GoLanForm {
-  /** 【APP40 任务2】档案标识 / 名称 / 本档案启用状态 */
-  id: string;
-  name: string;
-  enabled: boolean;
-  bypassOnLocalLan: boolean;
-  probeTarget: string;
-  mode: "manual" | "managed";
-  method: GoLanMethod;
-  nodeUri: string;
-  wgServer: string;
-  wgServerPort: number;
-  wgPrivateKey: string;
-  wgPeerPublicKey: string;
-  wgPreSharedKey: string;
-  wgLocalIp: string;
-  wgMtu: number;
-  lanCidrs: string; // 多行文本，保存时拆分
-  lanDns: string;
-  lanDomains: string; // 多行文本
-  managedServer: string;
-  deviceCode: string;
-}
-
-// 【APP14 任务1】MTU 默认值改为 WireGuard 标准值 1420，严禁再写死 1280。
-const WG_DEFAULTS = { localIp: "10.0.0.2/24", mtu: 1420 };
-const MANAGED_SERVER_DEFAULT = "https://prism.sarl";
+// 【APP14 任务1】MTU 默认值（WireGuard 标准值 1420，解析 .conf 缺省时使用）
+const WG_DEFAULTS = { mtu: 1420 };
 
 /** 【APP63 任务3.2】所有 Go Lan IPC 统一 2500ms 超时。
  *
@@ -77,51 +62,6 @@ function invokeWithTimeout<T>(task: () => Promise<T>, label: string): Promise<T>
   ]);
 }
 
-/** 【APP6 任务2.3】从 WireGuard local_address（如 10.1.8.2/24）推导
- *  对端家庭网关（同网段 .1），作为「内网连通性检测」默认目标。
- *  【APP21 任务3.1】多地址（逗号分隔）时取第 1 个地址推导。 */
-function deriveGateway(localIp: string): string {
-  const first = localIp.trim().split(/[\r\n,;，；\s]+/)[0] ?? "";
-  const m = first.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?:\/\d{1,2})?$/);
-  if (!m) return "";
-  const parts = m[1].split(".");
-  parts[3] = "1";
-  return parts.join(".");
-}
-
-const EMPTY_GO_LAN: GoLanForm = {
-  id: "home",
-  name: "家里",
-  enabled: false,
-  // 【APP45 任务1.1】On-Demand 默认关闭
-  bypassOnLocalLan: false,
-  probeTarget: "",
-  mode: "manual",
-  method: "wg",
-  nodeUri: "",
-  wgServer: "",
-  wgServerPort: 51820,
-  wgPrivateKey: "",
-  wgPeerPublicKey: "",
-  wgPreSharedKey: "",
-  // 【APP51 任务4】空白档案：本机虚拟地址必须为空，绝不预填 10.0.0.2
-  wgLocalIp: "",
-  // 【APP51 任务4】新档案展示默认 MTU 1380（运行时仍由 go_lan 锁定 1280）
-  wgMtu: 1380,
-  lanCidrs: "",
-  lanDns: "",
-  lanDomains: "",
-  managedServer: MANAGED_SERVER_DEFAULT,
-  deviceCode: "",
-};
-
-/** 网段文本拆分（换行/逗号/分号/空格混输），逐个净化隐形字符 */
-const splitCidrsText = (raw: string): string[] =>
-  raw
-    .split(/[\r\n,;，；\s]+/)
-    .map((l) => cleanInput(l))
-    .filter(Boolean);
-
 /** 【APP52 任务3】合法 IPv4 CIDR（前端与后端 is_valid_standard_wg_config 对齐） */
 const IPV4_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 /** Base64 解码后是否严格 32 字节（WireGuard Curve25519 密钥） */
@@ -138,7 +78,7 @@ function isBase64Key32(v: string): boolean {
 /** 【APP52 任务3】标准 WireGuard 表单完整性校验：任一项不满足 → 禁止启用，
  *  绝不允许自动重启底层内核（后端快照比对 + 前端前置拦截双保险）。 */
 function isStandardWgForm(f: GoLanForm): boolean {
-  if (!f.wgServer.trim() || f.wgServerPort <= 0) return false;
+  if (!f.wgServer.trim() || (f.wgServerPort || WG_DEFAULT_PORT) <= 0) return false;
   if (!IPV4_CIDR_RE.test(f.wgLocalIp.trim())) return false;
   if (!isBase64Key32(f.wgPrivateKey) || !isBase64Key32(f.wgPeerPublicKey))
     return false;
@@ -146,105 +86,11 @@ function isStandardWgForm(f: GoLanForm): boolean {
   return splitCidrsText(f.lanCidrs).some((c) => IPV4_CIDR_RE.test(c));
 }
 
-/// 【APP40 任务2】把一路档案 + 全局设置填入编辑表单
-function applyProfileToForm(p: GoLanProfile, s: GoLanSettings): GoLanForm {
-  const wg = p.wgConfig ?? null;
-  const method: GoLanMethod = wg && wg.server ? "wg" : p.nodeUri ? "uri" : "wg";
-  return {
-    id: p.id,
-    name: p.name,
-    enabled: p.enabled,
-    bypassOnLocalLan: p.bypassOnLocalLan,
-    // 未保存过检测目标时，用 local_address 推导的网关作为默认值
-    probeTarget: p.probeTarget || deriveGateway(wg?.localIp ?? ""),
-    mode: s.mode,
-    method,
-    nodeUri: p.nodeUri ?? "",
-    wgServer: wg?.server ?? "",
-    wgServerPort: wg?.serverPort ?? 51820,
-    wgPrivateKey: wg?.privateKey ?? "",
-    wgPeerPublicKey: wg?.peerPublicKey ?? "",
-    wgPreSharedKey: wg?.preSharedKey ?? "",
-    // 【APP51 任务4】严禁回退到默认 10.0.0.2/24：空档案必须显示为空
-    wgLocalIp: wg?.localIp ?? "",
-    wgMtu: wg?.mtu || WG_DEFAULTS.mtu,
-    lanCidrs: (p.lanCidrs ?? []).join("\n"),
-    lanDns: s.lanDns ?? "",
-    lanDomains: (s.lanDomains ?? []).join("\n"),
-    managedServer: s.managedServer || MANAGED_SERVER_DEFAULT,
-    deviceCode: s.deviceCode ?? "",
-  };
-}
-
-/// 后端设置 → 本地编辑表单（旧版兼容：无档案时用顶层字段）
-function applyGoLanLoaded(s: GoLanSettings): GoLanForm {
-  if (s.profiles.length > 0) {
-    const active = s.profiles.find((p) => p.id === s.activeProfileId) ?? s.profiles[0];
-    return applyProfileToForm(active, s);
-  }
-  const wg = s.wgConfig ?? null;
-  return {
-    ...EMPTY_GO_LAN,
-    name: s.homeName || "家里",
-    enabled: s.enabled,
-    bypassOnLocalLan: s.bypassOnLocalLan,
-    mode: s.mode,
-    method: wg && wg.server ? "wg" : s.nodeUri ? "uri" : "wg",
-    nodeUri: s.nodeUri ?? "",
-    wgServer: wg?.server ?? "",
-    wgServerPort: wg?.serverPort ?? 51820,
-    wgPrivateKey: wg?.privateKey ?? "",
-    wgPeerPublicKey: wg?.peerPublicKey ?? "",
-    wgPreSharedKey: wg?.preSharedKey ?? "",
-    // 【APP51 任务4】空档案本地地址保持空白
-    wgLocalIp: wg?.localIp ?? "",
-    wgMtu: wg?.mtu || WG_DEFAULTS.mtu,
-    lanCidrs: (s.lanCidrs ?? []).join("\n"),
-    lanDns: s.lanDns ?? "",
-    lanDomains: (s.lanDomains ?? []).join("\n"),
-    managedServer: s.managedServer || MANAGED_SERVER_DEFAULT,
-    deviceCode: s.deviceCode ?? "",
-  };
-}
-
-/// 【APP-11B / APP-12】零宽隐形字符正则（U+200B-200F / U+202A-202E /
-/// U+2060-206F / U+FEFF / 空白符）。iOS 剪贴板从微信/网页复制时常带入
-/// \u2060 Word Joiner，trim 无法去除，会导致内核 netip.ParsePrefix 崩溃。
-const INVISIBLE_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\s]/g;
-const cleanInput = (s: string): string => s.replace(INVISIBLE_CHARS, "");
-
 /** 零宽隐形字符（保留空白与换行，供逐行解析使用） */
 const INVISIBLE_ONLY = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 
 /** 中文字符检测：后端 message 为中文时，英文界面改用结构化字段拼英文 */
 const CJK_RE = /[\u4e00-\u9fff]/;
-
-/** 【APP21 任务3.1】解析 WireGuard Local Address（支持逗号/分号/中文标点/
- *  换行/空白分隔）：
- *  - addresses：**完整保留全部合法地址**（用英文逗号连接写回输入框，如
- *    "10.196.0.2/32, 192.168.10.222/24"）——第 2 个地址是服务端分配的
- *    同网段源 IP，访问 192.168.10.253 时内核按最长前缀匹配自动选用
- *    192.168.10.222，严禁只取第 1 个地址而删掉后面的地址；
- *    掩码缺失补 /24，输入框截断的小掩码（<8，如 /2）自动还原 /24。
- *  - cidrs：每个 IPv4 地址对应的 /24 网段，需并入「回家内网网段」。 */
-function splitLocalAddresses(raw: string): { addresses: string[]; cidrs: string[] } {
-  const addresses: string[] = [];
-  const cidrs: string[] = [];
-  for (const token of raw.split(/[\r\n,;，；\s]+/)) {
-    const tok = cleanInput(token);
-    if (!tok) continue;
-    const m = tok.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?:\/(\d{1,2}))?$/);
-    if (!m) continue;
-    let prefix = m[2] ? parseInt(m[2], 10) : 24;
-    if (Number.isNaN(prefix) || prefix < 8 || prefix > 32) prefix = 24;
-    const addr = `${m[1]}/${prefix}`;
-    if (!addresses.includes(addr)) addresses.push(addr);
-    const parts = m[1].split(".");
-    const net = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
-    if (!cidrs.includes(net)) cidrs.push(net);
-  }
-  return { addresses, cidrs };
-}
 
 const WG_KNOWN_KEYS =
   /^(PrivateKey|Address|DNS|MTU|ListenPort|Table|PublicKey|PresharedKey|PreSharedKey|AllowedIPs|Endpoint|PersistentKeepalive)\s*=/i;
@@ -360,40 +206,6 @@ function parseWgConf(text: string): Partial<GoLanForm> | null {
   return out;
 }
 
-/** 【APP40 任务2】编辑表单 → 单路档案（保存/切标签时统一走这里） */
-function formToProfile(f: GoLanForm, prev?: GoLanProfile): GoLanProfile {
-  const localAddr = splitLocalAddresses(f.wgLocalIp);
-  // 【APP51 任务4】WG 模式即使全空也写入「完整空对象」（server/私钥等为空串、
-  // 端口 51820、MTU 1380），绝不返回 null 让后端回填旧顶层配置。
-  const wgConfig: WgManualConfig | null =
-    f.mode === "manual" && f.method === "wg"
-      ? {
-          server: cleanInput(f.wgServer),
-          serverPort: f.wgServerPort || 51820,
-          privateKey: cleanInput(f.wgPrivateKey),
-          peerPublicKey: cleanInput(f.wgPeerPublicKey),
-          preSharedKey: cleanInput(f.wgPreSharedKey) || null,
-          // 空档案保持空串，严禁默认 10.0.0.2/24
-          localIp: localAddr.addresses.join(", "),
-          mtu: f.wgMtu || 1380,
-        }
-      : null;
-  return {
-    id: f.id,
-    name: f.name.trim() || "内网",
-    enabled: f.enabled,
-    bypassOnLocalLan: f.bypassOnLocalLan,
-    localWifiSsid: prev?.localWifiSsid ?? "",
-    // 【APP15 任务1.1】Local Address 拆分出的附加地址 /24 一并并入回家网段
-    lanCidrs: Array.from(
-      new Set([...splitCidrsText(f.lanCidrs), ...localAddr.cidrs]),
-    ),
-    wgConfig,
-    nodeUri: cleanInput(f.nodeUri),
-    probeTarget: f.probeTarget.trim(),
-  };
-}
-
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -404,7 +216,9 @@ export default function GoLanModal({ open, onClose }: Props) {
   const goLanCached = useCoreStore((s) => s.goLanSettings);
   const setGoLanSettings = useCoreStore((s) => s.setGoLanSettings);
   const [form, setForm] = useState<GoLanForm>(() =>
-    goLanCached ? applyGoLanLoaded(goLanCached) : EMPTY_GO_LAN,
+    goLanCached
+      ? applyGoLanLoaded(goLanCached, t("goLan.defaultHomeName"))
+      : createBlankGoLanForm("home", t("goLan.defaultHomeName")),
   );
   const [loaded, setLoaded] = useState<GoLanSettings | null>(goLanCached);
   // 【APP40 任务2】多路内网档案：profiles 为全部档案，activeId 为当前编辑档案
@@ -429,21 +243,45 @@ export default function GoLanModal({ open, onClose }: Props) {
   /** 【APP63 任务3.3】弹窗打开瞬间只初始化一次，打开期间忽略外部
    *  goLanSettings store 轮询回写造成的表单漂移 / 假死。 */
   const prevIsOpenRef = useRef(false);
+  /** 用户在本次弹窗打开期间已主动操作（新建/切换/编辑/清空/删除）时置 true，
+   *  防止初始 getGoLanSettings() 晚到回包把新建空白档案 B 覆盖成已有档案 A。 */
+  const userMutatedRef = useRef(false);
+  const probeSeqRef = useRef(0);
+
+  /** 切换 / 新建 / 清空 / 删除档案时彻底复位瞬态 UI 与输入焦点，
+   *  防止移动端 WebView 输入法/自动填充残留把档案 A 的内容带入档案 B。 */
+  const resetTransientUiState = () => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    probeSeqRef.current += 1;
+    setProbing(false);
+    setPasteBuf("");
+    setPasteHint("");
+    setProbeMsg("");
+    setProbeOk(null);
+    setShowPrivKey(false);
+    setWgHint(false);
+  };
 
   /** 把当前表单回写进 profiles（切换标签/保存前调用） */
-  const mergeActiveForm = (list: GoLanProfile[]): GoLanProfile[] =>
-    list.map((p) => (p.id === form.id ? formToProfile(form, p) : p));
+  const mergeActiveForm = (list: GoLanProfile[]): GoLanProfile[] => {
+    if (list.length === 0) {
+      return [formToProfile(form, undefined, t("goLan.defaultHomeName"))];
+    }
+    return list.map((p) =>
+      p.id === form.id ? formToProfile(form, p, t("goLan.defaultHomeName")) : p,
+    );
+  };
 
   const switchProfile = (id: string) => {
-    if (id === form.id) return;
+    if (id === form.id && id === activeId) return;
+    userMutatedRef.current = true;
     const merged = mergeActiveForm(profiles);
     setProfiles(merged);
     const target = merged.find((p) => p.id === id);
     if (!target) return;
     setActiveId(id);
-    setForm(applyProfileToForm(target, loaded ?? ({} as GoLanSettings)));
-    setProbeMsg("");
-    setProbeOk(null);
+    setForm(applyProfileToForm(target, loaded));
+    resetTransientUiState();
   };
 
   /** 【APP51 任务4】统一落盘：档案列表 + 全局字段一起保存并回读，
@@ -455,20 +293,30 @@ export default function GoLanModal({ open, onClose }: Props) {
   ) => {
     const base: GoLanSettings = loaded ?? ({} as GoLanSettings);
     const active = list.find((p) => p.id === f.id) ?? list[0];
+    const hasCustomManaged =
+      f.mode === "managed" &&
+      (Boolean(cleanInput(f.managedServer)) || Boolean(cleanInput(f.deviceCode)));
     const payload: GoLanSettings = {
       ...base,
       enabled: list.some((p) => p.enabled),
       bypassOnLocalLan: f.bypassOnLocalLan,
       profiles: list,
       activeProfileId: active?.id ?? "",
-      mode: f.mode,
+      mode: hasCustomManaged ? "managed" : (base.mode ?? "manual"),
       nodeUri: active?.nodeUri ?? "",
       wgConfig: active?.wgConfig ?? null,
       lanCidrs: active?.lanCidrs ?? [],
-      lanDns: cleanInput(f.lanDns) || null,
-      lanDomains: splitCidrsText(f.lanDomains),
-      managedServer: cleanInput(f.managedServer) || MANAGED_SERVER_DEFAULT,
-      deviceCode: cleanInput(f.deviceCode),
+      lanDns: cleanInput(f.lanDns) || base.lanDns || null,
+      lanDomains:
+        splitCidrsText(f.lanDomains).length > 0
+          ? splitCidrsText(f.lanDomains)
+          : (base.lanDomains ?? []),
+      managedServer: hasCustomManaged
+        ? cleanInput(f.managedServer) || MANAGED_SERVER_DEFAULT
+        : base.managedServer || MANAGED_SERVER_DEFAULT,
+      deviceCode: hasCustomManaged
+        ? cleanInput(f.deviceCode)
+        : (base.deviceCode ?? ""),
     };
     try {
       await invokeWithTimeout(() => saveGoLanSettings(payload), "saveGoLanSettings");
@@ -486,74 +334,42 @@ export default function GoLanModal({ open, onClose }: Props) {
     }
   };
 
-  /** 【APP51 任务4】空白档案工厂：wgConfig 为完整空对象（端口 51820 / MTU 1380），
-   *  严禁复用任何旧档案字段（normalizeGoLanProfile 不得参与新建）。 */
-  const blankProfile = (id: string, name: string): GoLanProfile => ({
-    id,
-    name,
-    enabled: false,
-    bypassOnLocalLan: false,
-    localWifiSsid: "",
-    lanCidrs: [],
-    nodeUri: "",
-    probeTarget: "",
-    wgConfig: {
-      server: "",
-      serverPort: 51820,
-      privateKey: "",
-      peerPublicKey: "",
-      preSharedKey: null,
-      localIp: "",
-      mtu: 1380,
-    },
-  });
-
   const addProfile = async () => {
+    userMutatedRef.current = true;
     const merged = mergeActiveForm(profiles);
     const id = `p${Date.now().toString(36)}`;
-    // 【APP51 任务4】新档案 100% 空白，并立即落盘
-    const created = blankProfile(id, `内网 ${merged.length + 1}`);
+    // 新建内网配置 B 必须 100% 空白，严禁复制已有配置 A 或全局配置中的任何字段
+    const created = createBlankGoLanProfile(
+      id,
+      t("goLan.defaultProfileName", { n: merged.length + 1 }),
+    );
     const next = [...merged, created];
-    const nextForm = applyProfileToForm(created, loaded ?? ({} as GoLanSettings));
+    // 显式传 null：物理杜绝从 loaded / A 继承任何字段
+    const nextForm = applyProfileToForm(created, null);
     setProfiles(next);
     setActiveId(id);
     setForm(nextForm);
-    // 同步重置粘贴识别框与检测状态，杜绝残留上一条隧道的任何一个字符
-    setPasteBuf("");
-    setPasteHint("");
-    setProbeMsg("");
-    setProbeOk(null);
+    resetTransientUiState();
     await persistProfiles(next, nextForm, { silent: true });
   };
 
   /** 【APP51 任务4】清空当前配置：单击立即执行并落盘（无二次确认）。 */
   const clearCurrentProfile = async () => {
-    const clearedForm: GoLanForm = {
-      ...EMPTY_GO_LAN,
-      id: form.id,
-      name: form.name,
-      enabled: false,
-      // 清空即真正清空：隧道地址留空、MTU 1380（运行时仍锁 1280）
-      wgLocalIp: "",
-      wgMtu: 1380,
-      // 全局字段（局域网 DNS / 域名后缀 / 托管参数 / 模式）不属于单档案，保持原值
-      mode: form.mode,
-      lanDns: form.lanDns,
-      lanDomains: form.lanDomains,
-      managedServer: form.managedServer,
-      deviceCode: form.deviceCode,
-    };
+    userMutatedRef.current = true;
+    const clearedForm: GoLanForm = createBlankGoLanForm(form.id, form.name);
     const prev = profiles.find((p) => p.id === form.id);
-    const clearedProfile = formToProfile(clearedForm, prev);
-    const nextProfiles = profiles.map((p) =>
-      p.id === form.id ? clearedProfile : p,
+    const clearedProfile = formToProfile(
+      clearedForm,
+      prev,
+      t("goLan.defaultHomeName"),
     );
+    const nextProfiles =
+      profiles.length > 0
+        ? profiles.map((p) => (p.id === form.id ? clearedProfile : p))
+        : [clearedProfile];
     setForm(clearedForm);
     setProfiles(nextProfiles);
-    setPasteBuf("");
-    setPasteHint("");
-    setProbeMsg("");
-    setProbeOk(null);
+    resetTransientUiState();
     await persistProfiles(nextProfiles, clearedForm, {
       successMsg: t("goLan.cleared"),
     });
@@ -561,25 +377,24 @@ export default function GoLanModal({ open, onClose }: Props) {
 
   /** 【APP51 任务4】删除内网：单击立即删除并落盘；删光后自动生成一个空白默认档案 */
   const deleteProfile = async () => {
+    userMutatedRef.current = true;
     let next = profiles.filter((p) => p.id !== form.id);
     if (next.length === 0) {
-      const fallback = blankProfile("home", "家里");
+      const fallback = createBlankGoLanProfile("home", t("goLan.defaultHomeName"));
       next = [fallback];
     }
     const target = next[0];
-    const nextForm = applyProfileToForm(target, loaded ?? ({} as GoLanSettings));
+    const nextForm = applyProfileToForm(target, loaded);
     setProfiles(next);
     setActiveId(target.id);
     setForm(nextForm);
-    setPasteBuf("");
-    setPasteHint("");
-    setProbeMsg("");
-    setProbeOk(null);
+    resetTransientUiState();
     await persistProfiles(next, nextForm, { successMsg: t("goLan.saved") });
   };
 
   /** 【APP51 任务4】开关 0ms 乐观切换 + 自动落盘（启用 / On-Demand 共用） */
   const patchAndSave = (p: Partial<GoLanForm>) => {
+    userMutatedRef.current = true;
     const nextForm = { ...form, ...p };
     // 【APP52 任务3】非标准 WG 配置严禁启用，绝不触发后端内核重启
     if (
@@ -596,27 +411,31 @@ export default function GoLanModal({ open, onClose }: Props) {
     const nextProfiles =
       profiles.length > 0
         ? profiles.map((pr) =>
-            pr.id === form.id ? formToProfile(nextForm, pr) : pr,
+            pr.id === form.id
+              ? formToProfile(nextForm, pr, t("goLan.defaultHomeName"))
+              : pr,
           )
-        : [formToProfile(nextForm)];
+        : [formToProfile(nextForm, undefined, t("goLan.defaultHomeName"))];
     setProfiles(nextProfiles);
     void persistProfiles(nextProfiles, nextForm, { silent: true });
   };
 
   // 每次打开都从后端拉取最新配置（防止 Settings 页与 Dashboard 双入口数据漂移）
   // 【APP63 任务3.3】用 prevIsOpenRef 保证「打开瞬间只初始化一次」，
-  // 弹窗打开期间外部 goLanSettings store 轮询回写不再覆盖正在编辑的表单。
+  // 同时用 userMutatedRef 防止用户已点击「新增内网」后旧回包覆盖空白档案 B。
   useEffect(() => {
     if (!open) {
       prevIsOpenRef.current = false;
+      userMutatedRef.current = false;
       return;
     }
     if (prevIsOpenRef.current) return;
     prevIsOpenRef.current = true;
+    userMutatedRef.current = false;
     let cancelled = false;
     invokeWithTimeout(() => getGoLanSettings(), "getGoLanSettings")
       .then((s) => {
-        if (cancelled) return;
+        if (cancelled || userMutatedRef.current) return;
         setLoaded(s);
         let list = s.profiles;
         if (list.length === 0) {
@@ -631,25 +450,26 @@ export default function GoLanModal({ open, onClose }: Props) {
             normalizeGoLanProfile(
               {
                 id: "home",
-                name: s.homeName || "家里",
+                name: s.homeName || t("goLan.defaultHomeName"),
                 enabled: s.enabled,
                 bypassOnLocalLan: s.bypassOnLocalLan,
                 lanCidrs: s.lanCidrs,
                 wgConfig: s.wgConfig ?? null,
                 nodeUri: s.nodeUri,
                 probeTarget: legacyProbe,
+                mode: s.mode,
+                managedServer: s.mode === "managed" ? s.managedServer : "",
+                deviceCode: s.mode === "managed" ? s.deviceCode : "",
               },
               0,
             ),
           ];
         }
+        const target =
+          list.find((p) => p.id === s.activeProfileId) ?? list[0];
         setProfiles(list);
-        setForm(applyGoLanLoaded(s));
-        setActiveId((prev) =>
-          list.some((p) => p.id === prev)
-            ? prev
-            : (list.find((p) => p.id === s.activeProfileId) ?? list[0]).id,
-        );
+        setActiveId(target.id);
+        setForm(applyProfileToForm(target, s));
         setGoLanSettings(s);
         invokeWithTimeout(() => getGoLanStatus(), "getGoLanStatus")
           .then((v) => {
@@ -663,7 +483,7 @@ export default function GoLanModal({ open, onClose }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [open, setGoLanSettings]);
+  }, [open, setGoLanSettings, t]);
 
   // 【IPA9 任务2】锁屏唤醒 / 切后台回来时复位视口并重置 saving 状态，
   // 修复 iOS 锁屏解锁后键盘收起导致 WKWebView 视口触摸坐标偏移、
@@ -689,7 +509,10 @@ export default function GoLanModal({ open, onClose }: Props) {
     };
   }, []);
 
-  const patch = (p: Partial<GoLanForm>) => setForm((f) => ({ ...f, ...p }));
+  const patch = (p: Partial<GoLanForm>) => {
+    userMutatedRef.current = true;
+    setForm((f) => ({ ...f, ...p }));
+  };
 
   /** 关闭弹窗：主动失焦，避免 iOS 保留输入框撤销栈 */
   const closeModal = () => {
@@ -769,7 +592,7 @@ export default function GoLanModal({ open, onClose }: Props) {
     try {
       const s = await invokeWithTimeout(() => syncGoLanManaged(), "syncGoLanManaged");
       setLoaded(s);
-      setForm(applyGoLanLoaded(s));
+      setForm(applyGoLanLoaded(s, t("goLan.defaultHomeName")));
       setGoLanSettings(s);
       toast.success(t("goLan.syncSuccess"));
     } catch (e) {
@@ -783,7 +606,6 @@ export default function GoLanModal({ open, onClose }: Props) {
   // IP:端口、域名:端口与 http(s):// 完整 URL，后端逐个尝试常用 Web 端口。
   // 【APP66 任务2.1】请求计数 ID：只有最新一次检测的结果才允许回写 UI，
   // 连续点击不会互相覆盖；probing 仅影响「检测内网」按钮，绝不禁用其它控件。
-  const probeSeqRef = useRef(0);
   const handleProbe = async () => {
     const target = form.probeTarget.trim();
     if (!target) return;
@@ -816,7 +638,11 @@ export default function GoLanModal({ open, onClose }: Props) {
   };
 
   const handleSave = async () => {
-    const current = formToProfile(form, profiles.find((p) => p.id === form.id));
+    const current = formToProfile(
+      form,
+      profiles.find((p) => p.id === form.id),
+      t("goLan.defaultHomeName"),
+    );
     // 「一键清空」后无档案：仅在用户重新填写内容时才合成新档案
     const list =
       profiles.length > 0
@@ -852,6 +678,9 @@ export default function GoLanModal({ open, onClose }: Props) {
     setBusy(true);
     try {
       const base: GoLanSettings = loaded ?? ({} as GoLanSettings);
+      const hasCustomManaged =
+        form.mode === "managed" &&
+        (Boolean(cleanInput(form.managedServer)) || Boolean(cleanInput(form.deviceCode)));
       const payload: GoLanSettings = {
         ...base,
         // 顶层旧字段与首个档案保持一致（100% 向下兼容旧版读取方）
@@ -859,14 +688,21 @@ export default function GoLanModal({ open, onClose }: Props) {
         bypassOnLocalLan: form.bypassOnLocalLan,
         profiles: list,
         activeProfileId: form.id,
-        mode: form.mode,
+        mode: hasCustomManaged ? "managed" : form.mode,
         nodeUri: current.nodeUri,
         wgConfig: current.wgConfig ?? null,
         lanCidrs: current.lanCidrs,
-        lanDns: cleanInput(form.lanDns) || null,
-        lanDomains: splitCidrsText(form.lanDomains),
-        managedServer: cleanInput(form.managedServer) || MANAGED_SERVER_DEFAULT,
-        deviceCode: cleanInput(form.deviceCode),
+        lanDns: cleanInput(form.lanDns) || base.lanDns || null,
+        lanDomains:
+          splitCidrsText(form.lanDomains).length > 0
+            ? splitCidrsText(form.lanDomains)
+            : (base.lanDomains ?? []),
+        managedServer: hasCustomManaged
+          ? cleanInput(form.managedServer) || MANAGED_SERVER_DEFAULT
+          : base.managedServer || MANAGED_SERVER_DEFAULT,
+        deviceCode: hasCustomManaged
+          ? cleanInput(form.deviceCode)
+          : (base.deviceCode ?? ""),
       };
       // 【APP63 任务3.2】统一 2500ms IPC 超时，saving 状态最多 2.5s 释放
       const warnings = await invokeWithTimeout(
@@ -1007,6 +843,9 @@ export default function GoLanModal({ open, onClose }: Props) {
           )}
         </div>
 
+        {/* 逐档案独立编辑区：key={activeId} 强制切换/新建档案时卸载重建全部 DOM 输入控件，
+            物理杜绝移动端 WebView 输入法或自动填充把档案 A 的值串染到新建空白档案 B */}
+        <div key={activeId} className="space-y-2.5">
         {/* 档案名称 + 删除该档案 */}
         {profiles.length > 0 && (
           <div className="flex gap-2">
@@ -1211,7 +1050,8 @@ export default function GoLanModal({ open, onClose }: Props) {
               <input
                 value={form.managedServer}
                 onChange={(e) => patch({ managedServer: e.target.value })}
-                className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-gray-200 focus:border-accent focus:outline-none"
+                placeholder={MANAGED_SERVER_DEFAULT}
+                className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-gray-200 placeholder-gray-600 focus:border-accent focus:outline-none"
               />
             </label>
             <label className="block">
@@ -1311,6 +1151,7 @@ export default function GoLanModal({ open, onClose }: Props) {
               {probeMsg}
             </div>
           )}
+        </div>
         </div>
         </div>
 

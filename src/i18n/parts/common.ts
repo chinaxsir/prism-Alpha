@@ -188,6 +188,8 @@ const zh: Record<string, string> = {
   "goLan.deleteProfile": "删除该档案",
   "goLan.profileName": "档案名称",
   "goLan.profileNamePlaceholder": "如 家里 / 公司 / 工作室",
+  "goLan.defaultProfileName": "内网 {n}",
+  "goLan.defaultHomeName": "家里",
   "goLan.profilesEmpty": "暂无内网档案，点击「+ 新增内网」开始配置",
   "goLan.bypassTitle": "On-Demand 局域网直连",
   "goLan.bypassHint":
@@ -569,6 +571,8 @@ const en: Record<string, string> = {
   "goLan.deleteProfile": "Delete Profile",
   "goLan.profileName": "Profile Name",
   "goLan.profileNamePlaceholder": "e.g. Home / Office / Studio",
+  "goLan.defaultProfileName": "LAN {n}",
+  "goLan.defaultHomeName": "Home",
   "goLan.profilesEmpty": "No profiles yet. Tap \"+ Add Profile\" to start.",
   "goLan.bypassTitle": "On-Demand LAN Bypass",
   "goLan.bypassHint":

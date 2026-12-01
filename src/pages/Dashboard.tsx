@@ -636,7 +636,11 @@ export default function Dashboard() {
     try {
       await runGoAimProbe();
     } catch (e) {
-      toast.error(t("dashboard.aim.retestFailed", { error: String(e) }));
+      toast.error(
+        t("dashboard.aim.retestFailed", {
+          error: translateBackendMessage(String(e), lang),
+        })
+      );
     }
   };
 
@@ -725,7 +729,7 @@ export default function Dashboard() {
                   delayClass(currentDelay)
                 )}
               >
-                {delayText(currentDelay)}
+                {delayText(currentDelay, lang)}
               </span>
             )}
             {nodes.length > 0 && (
@@ -921,7 +925,7 @@ export default function Dashboard() {
                         delayClass(d)
                       )}
                     >
-                      {delayText(d)}
+                      {delayText(d, lang)}
                     </span>
                   </button>
                 );

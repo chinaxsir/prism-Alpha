@@ -116,6 +116,16 @@ pub struct GoLanProfile {
     /// 该档案保存的内网检测目标（如 "192.168.10.253:8001"）
     #[serde(default)]
     pub probe_target: String,
+    /// 单档案独立模式（"manual" | "managed"）；缺省 None 表示兼容旧版 JSON，
+    /// 新建空白档案显式写入 Some("manual")，严禁继承其他档案的 mode / managed 参数。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// 单档案独立的托管服务器地址（Managed 模式）
+    #[serde(default)]
+    pub managed_server: String,
+    /// 单档案独立的设备识别码（Managed 模式）
+    #[serde(default)]
+    pub device_code: String,
 }
 
 impl Default for GoLanProfile {
@@ -130,6 +140,9 @@ impl Default for GoLanProfile {
             wg_config: None,
             node_uri: String::new(),
             probe_target: String::new(),
+            mode: None,
+            managed_server: String::new(),
+            device_code: String::new(),
         }
     }
 }
@@ -220,13 +233,34 @@ impl GoLanSettings {
 
 impl GoLanProfile {
     pub fn is_empty(&self) -> bool {
-        self.node_uri.is_empty() && self.wg_config.is_none() && self.lan_cidrs.is_empty()
+        let wg_empty = self
+            .wg_config
+            .as_ref()
+            .map(|wg| {
+                wg.server.trim().is_empty()
+                    && wg.private_key.trim().is_empty()
+                    && wg.peer_public_key.trim().is_empty()
+                    && wg.local_ip.trim().is_empty()
+            })
+            .unwrap_or(true);
+        self.node_uri.trim().is_empty()
+            && wg_empty
+            && self.lan_cidrs.is_empty()
+            && self.device_code.trim().is_empty()
     }
 
     /// 单路档案是否配置完整（与前端 isGoLanConfigured 对齐）。
-    pub fn is_configured(&self, mode: &str, device_code: &str) -> bool {
-        if mode == "managed" {
-            return !device_code.trim().is_empty() && !self.lan_cidrs.is_empty();
+    pub fn is_configured(&self, fallback_mode: &str, fallback_device_code: &str) -> bool {
+        let effective_mode = self.mode.as_deref().unwrap_or(fallback_mode);
+        if effective_mode == "managed" {
+            let code = if !self.device_code.trim().is_empty() {
+                self.device_code.trim()
+            } else if self.mode.is_none() {
+                fallback_device_code.trim()
+            } else {
+                ""
+            };
+            return !code.is_empty() && !self.lan_cidrs.is_empty();
         }
         let has_cidrs = !self.lan_cidrs.is_empty();
         let has_uri = !self.node_uri.trim().is_empty();
@@ -419,6 +453,9 @@ fn legacy_profile(lan: &GoLanSettings) -> GoLanProfile {
         wg_config: lan.wg_config.clone(),
         node_uri: lan.node_uri.clone(),
         probe_target: String::new(),
+        mode: Some(lan.mode.clone()),
+        managed_server: lan.managed_server.clone(),
+        device_code: lan.device_code.clone(),
     }
 }
 
@@ -533,6 +570,9 @@ pub fn normalize_go_lan_settings(settings: &mut GoLanSettings) {
             wg_config: settings.wg_config.clone(),
             node_uri: settings.node_uri.clone(),
             probe_target: String::new(),
+            mode: Some(settings.mode.clone()),
+            managed_server: settings.managed_server.clone(),
+            device_code: settings.device_code.clone(),
         });
     }
     // 档案 id 去重 / 补齐（前端旧数据或手改 JSON 的兜底）
@@ -3657,10 +3697,24 @@ pub async fn sync_managed(app: &AppHandle) -> Result<GoLanSettings, String> {
         (lan, creds)
     };
     let license_key = creds.ok_or("尚未激活授权，无法拉取回家配置")?;
-    if lan.device_code.trim().is_empty() {
+    let active_prof = lan
+        .profiles
+        .iter()
+        .find(|p| p.id == lan.active_profile_id);
+    let device_code = active_prof
+        .map(|p| p.device_code.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lan.device_code.trim())
+        .to_string();
+    if device_code.is_empty() {
         return Err("请先填写设备识别码".into());
     }
-    let server = lan.managed_server.trim().trim_end_matches('/').to_string();
+    let server = active_prof
+        .map(|p| p.managed_server.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lan.managed_server.trim())
+        .trim_end_matches('/')
+        .to_string();
     if server.is_empty() {
         return Err("请先填写授权服务器地址".into());
     }
@@ -3676,7 +3730,7 @@ pub async fn sync_managed(app: &AppHandle) -> Result<GoLanSettings, String> {
         .header("Content-Type", "application/json")
         .header("X-Request-Source", "prism-app")
         .json(&serde_json::json!({
-            "device_code": lan.device_code.trim(),
+            "device_code": device_code,
             "device_id": device_id,
             "license_key": license_key,
         }))
@@ -4667,6 +4721,7 @@ mod tests {
             wg_config: Some(sample_wg(seed, local_ip)),
             node_uri: String::new(),
             probe_target: String::new(),
+            ..Default::default()
         }
     }
 
@@ -5090,6 +5145,7 @@ mod tests {
             wg_config: None,
             node_uri: String::new(),
             probe_target: String::new(),
+            ..Default::default()
         };
         assert!(!is_valid_standard_wg_config(&blank));
 
@@ -5157,6 +5213,7 @@ mod tests {
             wg_config: None,
             node_uri: String::new(),
             probe_target: String::new(),
+            ..Default::default()
         });
         let after = valid_enabled_tunnel_snapshot(&lan);
         assert_eq!(before, after, "空白档案不得改变有效启用隧道快照");
@@ -5278,6 +5335,7 @@ mod tests {
                 }),
                 node_uri: String::new(),
                 probe_target: String::new(),
+                ..Default::default()
             }],
             active_profile_id: "p1".into(),
             ..Default::default()
@@ -5306,5 +5364,80 @@ mod tests {
         assert!(!p.bypass_on_local_lan);
         let s: GoLanSettings = serde_json::from_str("{}").unwrap();
         assert!(!s.bypass_on_local_lan);
+    }
+
+    /// 已有完整配置 A（含手动 WG 与托管参数），新建空白配置 B 时，
+    /// B 的全部配置字段（含 mode/wg/lan_cidrs/probe_target/managed_server/device_code）
+    /// 在规范化与序列化往返后必须始终保持空白，绝不复制 A。
+    #[test]
+    fn test_new_profile_b_stays_blank_alongside_active_profile_a() {
+        let mut profile_a = sample_profile(
+            "home",
+            "内网 A",
+            &["192.168.10.0/24"],
+            "10.196.0.2/32",
+            88,
+        );
+        profile_a.probe_target = "192.168.10.1:80".into();
+        profile_a.mode = Some("managed".into());
+        profile_a.managed_server = "https://lan-a.example.com".into();
+        profile_a.device_code = "DEV-AAA-111".into();
+
+        let profile_b = GoLanProfile {
+            id: "p_new_b".into(),
+            name: "内网 2".into(),
+            enabled: false,
+            bypass_on_local_lan: false,
+            local_wifi_ssid: String::new(),
+            lan_cidrs: Vec::new(),
+            wg_config: Some(WgManualConfig {
+                server: String::new(),
+                server_port: 0,
+                private_key: String::new(),
+                peer_public_key: String::new(),
+                pre_shared_key: None,
+                local_ip: String::new(),
+                mtu: 0,
+            }),
+            node_uri: String::new(),
+            probe_target: String::new(),
+            mode: Some("manual".into()),
+            managed_server: String::new(),
+            device_code: String::new(),
+        };
+
+        let mut settings = GoLanSettings {
+            enabled: true,
+            mode: "managed".into(),
+            managed_server: "https://lan-a.example.com".into(),
+            device_code: "DEV-AAA-111".into(),
+            profiles: vec![profile_a, profile_b],
+            active_profile_id: "p_new_b".into(),
+            ..Default::default()
+        };
+        normalize_go_lan_settings(&mut settings);
+        let json = serde_json::to_string(&settings).unwrap();
+        let roundtrip: GoLanSettings = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(roundtrip.profiles.len(), 2);
+        let b = &roundtrip.profiles[1];
+        assert_eq!(b.id, "p_new_b");
+        assert!(!b.enabled);
+        assert!(!b.bypass_on_local_lan);
+        assert!(b.lan_cidrs.is_empty());
+        assert!(b.node_uri.is_empty());
+        assert!(b.probe_target.is_empty());
+        assert_eq!(b.mode.as_deref(), Some("manual"));
+        assert!(b.managed_server.is_empty());
+        assert!(b.device_code.is_empty());
+        let wg_b = b.wg_config.as_ref().unwrap();
+        assert_eq!(wg_b.server, "");
+        assert_eq!(wg_b.server_port, 0);
+        assert_eq!(wg_b.private_key, "");
+        assert_eq!(wg_b.peer_public_key, "");
+        assert_eq!(wg_b.local_ip, "");
+        assert_eq!(wg_b.mtu, 0);
+        assert!(!b.is_configured(&roundtrip.mode, &roundtrip.device_code));
+        assert!(b.is_empty());
     }
 }

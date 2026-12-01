@@ -491,6 +491,12 @@ export interface GoLanProfile {
   nodeUri: string;
   /** 该档案保存的内网检测目标（如 192.168.10.253:8001） */
   probeTarget: string;
+  /** 单档案独立模式（"manual" | "managed"）；缺省表示旧版数据 */
+  mode?: "manual" | "managed";
+  /** 单档案独立的托管服务器地址 */
+  managedServer?: string;
+  /** 单档案独立的设备识别码 */
+  deviceCode?: string;
   /** 【APP54 任务1】后端注入的运行时直连状态（不参与保存） */
   isDirect?: boolean;
 }
@@ -529,6 +535,14 @@ export const normalizeGoLanProfile = (raw: Partial<GoLanProfile> | null, index: 
     wgConfig: p.wgConfig ?? null,
     nodeUri: typeof p.nodeUri === "string" ? p.nodeUri : "",
     probeTarget: typeof p.probeTarget === "string" ? p.probeTarget : "",
+    mode:
+      p.mode === "managed"
+        ? "managed"
+        : p.mode === "manual"
+          ? "manual"
+          : undefined,
+    managedServer: typeof p.managedServer === "string" ? p.managedServer : "",
+    deviceCode: typeof p.deviceCode === "string" ? p.deviceCode : "",
     isDirect: p.isDirect === true,
   };
 };
@@ -693,8 +707,10 @@ export const isGoLanConfigured = (cfg: GoLanSettings): boolean => {
       if (p.enabled !== true) return false;
       const cidrs = Array.isArray(p.lanCidrs) ? p.lanCidrs : [];
       if (cidrs.length === 0) return false;
-      if (cfg.mode === "manual") return hasManualLink(p);
-      return true;
+      const effectiveMode = p.mode ?? cfg.mode;
+      if (effectiveMode === "manual") return hasManualLink(p);
+      const code = (p.deviceCode ?? "").trim() || (p.mode ? "" : (cfg.deviceCode ?? "").trim());
+      return code.length > 0;
     });
   }
   if (cfg.mode === "manual") {

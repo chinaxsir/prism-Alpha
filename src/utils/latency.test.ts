@@ -15,6 +15,12 @@ describe("delayText", () => {
     expect(delayText(120)).toBe("120 ms");
     expect(delayText(0 as Delay)).toBe("超时");
   });
+
+  it("英文模式下返回英文状态", () => {
+    expect(delayText(undefined, "en")).toBe("Untested");
+    expect(delayText(0, "en")).toBe("Timeout");
+    expect(delayText(88, "en")).toBe("88 ms");
+  });
 });
 
 describe("delayClass", () => {

@@ -1,4 +1,5 @@
 import type { AimNodeResult, ServiceProbeResult } from "@/api/ipc";
+import { translateAimText } from "@/utils/aimI18n";
 
 const PLATFORM_ORDER = ["GPT", "Claude", "Gemini", "NF", "YT", "Disney+", "TK"];
 
@@ -81,10 +82,13 @@ function formatRow(
   if (service.elapsedMs != null) {
     parts.push(`${service.elapsedMs}ms`);
   }
-  const basis =
+  const rawBasis =
     service.verdictBasis ||
     service.evidence ||
     service.failureReason ||
+    "";
+  const basis =
+    translateAimText(rawBasis, lang) ||
     (lang === "en" ? "No evidence" : "无明确证据");
   parts.push(`${lang === "en" ? "Basis" : "判定依据"}: ${basis}`);
   return `- ${name}: ${parts.join(" | ")}`;
