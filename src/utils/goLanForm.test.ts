@@ -6,6 +6,7 @@ import {
   createBlankGoLanProfile,
   formToProfile,
   isProfileBlank,
+  MANAGED_SERVER_DEFAULT,
 } from "./goLanForm";
 
 const profileA: GoLanProfile = {
@@ -182,5 +183,27 @@ describe("Go Lan new profile blank isolation", () => {
     const switchedCode = formToProfile({ ...formA, deviceCode: "PRISM-NEW-9999" }, p2pProfileA);
     expect(switchedCode.deviceCode).toBe("PRISM-NEW-9999");
     expect(switchedCode.cachedOutbound).toBeNull();
+  });
+
+  it("智能组网（managed）模式托管服务器默认 https://prism.sarl，同时支持自定义自建地址", () => {
+    const emptyManaged: GoLanProfile = {
+      ...createBlankGoLanProfile("p_mesh", "公司"),
+      mode: "managed",
+      managedServer: "",
+      deviceCode: "GL-ABCD-1234",
+    };
+    const formDefault = applyProfileToForm(emptyManaged, null);
+    expect(formDefault.managedServer).toBe(MANAGED_SERVER_DEFAULT);
+
+    // 用户清空托管服务器后保存仍自动回退默认官方地址
+    const savedFallback = formToProfile({ ...formDefault, managedServer: "" }, emptyManaged);
+    expect(savedFallback.managedServer).toBe(MANAGED_SERVER_DEFAULT);
+
+    // 用户输入自建托管服务器地址时完整保留自建地址
+    const customUrl = "https://my-lan-hub.corp.internal";
+    const savedCustom = formToProfile({ ...formDefault, managedServer: customUrl }, emptyManaged);
+    expect(savedCustom.managedServer).toBe(customUrl);
+    const reloadedCustom = applyProfileToForm(savedCustom, null);
+    expect(reloadedCustom.managedServer).toBe(customUrl);
   });
 });

@@ -1510,21 +1510,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return out
     }
 
-    /// 无公网穿透侧车（workDir/golan_p2p.json）提取中继服务器公网 IPv4，
-    /// 纳入 golan_wg_server.txt 排除路由，避免外层 P2P/中继流量回环进入 utun。
+    /// 无公网穿透侧车（workDir/golan_p2p.json）提取中继服务器与对端网关公网 IPv4，
+    /// 纳入 golan_wg_server.txt 排除路由，避免外层 P2P 打洞与中继流量回环进入 utun。
     private func loadGoLanP2pRelayIPs(_ workDir: URL) -> [String] {
         let url = workDir.appendingPathComponent("golan_p2p.json")
         guard let data = try? Data(contentsOf: url),
               let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         else { return [] }
         var out: [String] = []
-        for item in arr {
-            if let ip = item["relay_ip"] as? String {
-                let clean = cleanVisibleASCII(ip)
-                if isValidIPv4Literal(clean), !clean.hasPrefix("127."), !out.contains(clean) {
-                    out.append(clean)
-                }
+        func appendIPv4(_ raw: String?) {
+            guard let raw = raw else { return }
+            let clean = cleanVisibleASCII(raw)
+            let host = clean.split(separator: ":").first.map(String.init) ?? clean
+            if isValidIPv4Literal(host), !host.hasPrefix("127."), !out.contains(host) {
+                out.append(host)
             }
+        }
+        for item in arr {
+            appendIPv4(item["relay_ip"] as? String)
+            appendIPv4(item["gateway_stun_addr"] as? String)
+            appendIPv4(item["gateway_direct"] as? String)
         }
         return out
     }

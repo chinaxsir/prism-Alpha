@@ -193,7 +193,8 @@ export function applyProfileToForm(p: GoLanProfile, s?: GoLanSettings | null): G
 
   const managedServer =
     (p.managedServer ?? "").trim() ||
-    (isLegacyUnmigrated && mode === "managed" ? (s?.managedServer ?? "") : "");
+    (isLegacyUnmigrated && mode === "managed" ? (s?.managedServer ?? "") : "") ||
+    (mode === "managed" ? MANAGED_SERVER_DEFAULT : "");
   const deviceCode =
     (p.deviceCode ?? "").trim() ||
     (isLegacyUnmigrated && mode === "managed" ? (s?.deviceCode ?? "") : "");
@@ -330,7 +331,10 @@ export function formToProfile(
     nodeUri: cleanGoLanInput(f.nodeUri),
     probeTarget: f.probeTarget.trim(),
     mode: f.mode,
-    managedServer: cleanGoLanInput(f.managedServer),
+    managedServer:
+      f.mode === "managed"
+        ? cleanGoLanInput(f.managedServer) || MANAGED_SERVER_DEFAULT
+        : cleanGoLanInput(f.managedServer),
     deviceCode: cleanedCode,
     cachedOutbound: keepManagedCache ? (prev?.cachedOutbound ?? null) : null,
     p2pConfig,

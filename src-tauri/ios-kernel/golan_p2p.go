@@ -30,9 +30,76 @@ const (
 	glPktRelayPong  byte = 0x07
 	glPktP2PPunch   byte = 0x10
 	glPktP2PPunchOK byte = 0x11
+	// In-band P2P candidate discovery carried inside glPktRelayData (never collides with WireGuard headers).
+	glPktP2PDisco byte = 0x12
+
+	// 13th-byte sender role tag on P2P punch frames (backward-compatible with >=12 parsers;
+	// prevents loopback / NAT hairpin self-reflection from falsely claiming P2P upgrade).
+	glPunchRoleClient byte = 0x01
 
 	glMaxPacket = 2048
 )
+
+func glBuildClientPunch(pktType byte, sid [8]byte) [13]byte {
+	var b [13]byte
+	b[0], b[1], b[2], b[3] = 'P', 'L', 0x01, pktType
+	copy(b[4:12], sid[:])
+	b[12] = glPunchRoleClient
+	return b
+}
+
+type glDiscoMsg struct {
+	Stun  string   `json:"stun,omitempty"`
+	IPv6  []string `json:"ipv6,omitempty"`
+	LAN   []string `json:"lan,omitempty"`
+	Reply bool     `json:"reply,omitempty"`
+}
+
+func glBuildDiscoPayload(msg glDiscoMsg) []byte {
+	b, err := json.Marshal(msg)
+	if err != nil || len(b) > 900 {
+		return nil
+	}
+	out := make([]byte, 4+len(b))
+	out[0], out[1], out[2], out[3] = 'P', 'L', 0x01, glPktP2PDisco
+	copy(out[4:], b)
+	return out
+}
+
+func glParseDiscoPayload(inner []byte) (*glDiscoMsg, bool) {
+	if len(inner) < 6 || inner[0] != 'P' || inner[1] != 'L' || inner[2] != 0x01 || inner[3] != glPktP2PDisco {
+		return nil, false
+	}
+	var msg glDiscoMsg
+	if err := json.Unmarshal(inner[4:], &msg); err != nil {
+		return nil, false
+	}
+	return &msg, true
+}
+
+func glIsLikelyWireGuard(b []byte) bool {
+	return len(b) >= 32 && b[0] >= 1 && b[0] <= 4 && b[1] == 0 && b[2] == 0 && b[3] == 0
+}
+
+func glIsPrivateIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4[0] == 10 {
+		return true
+	}
+	if v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31 {
+		return true
+	}
+	if v4[0] == 192 && v4[1] == 168 {
+		return true
+	}
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 && !(v4[0] == 100 && v4[1] == 118) {
+		return true
+	}
+	return false
+}
 
 type MobileP2PTunnelSpec struct {
 	Tag               string   `json:"tag"`
@@ -91,10 +158,14 @@ type mobileP2PTunnel struct {
 	gwDirectAddr  *net.UDPAddr
 	gwStunAddr    *net.UDPAddr
 	gwV6Addrs     []*net.UDPAddr
+	gwLanAddrs    []*net.UDPAddr
 	directV4      *net.UDPAddr
 	directV6      *net.UDPAddr
 	lastDirectV4  time.Time
 	lastDirectV6  time.Time
+	lastPunchSent time.Time
+	lastDiscoSent time.Time
+	punching      bool
 	udpRelayBound bool
 	relayTicket   []byte
 	stunTicket    []byte
@@ -107,6 +178,7 @@ type mobileP2PTunnel struct {
 
 var (
 	glMu      sync.Mutex
+	glSnapMu  sync.Mutex
 	glTunnels []*mobileP2PTunnel
 	glWorkDir string
 )
@@ -170,6 +242,9 @@ func StartGoLanP2PFromWorkDir(
 	glWorkDir = workDir
 	glMu.Unlock()
 	glPersistStatusSnapshot(workDir)
+	for _, t := range started {
+		t.startLoops()
+	}
 
 	if len(portMap) == 0 {
 		return configJSON
@@ -198,6 +273,8 @@ func glPersistStatusSnapshot(workDir string) {
 	if workDir == "" {
 		return
 	}
+	glSnapMu.Lock()
+	defer glSnapMu.Unlock()
 	glMu.Lock()
 	list := append([]*mobileP2PTunnel(nil), glTunnels...)
 	glMu.Unlock()
@@ -278,7 +355,34 @@ func glListenProtectedUDP(network, addr string, protectFn func(int32)) (*net.UDP
 		_ = pc.Close()
 		return nil, fmt.Errorf("unexpected packet conn type")
 	}
+	_ = u.SetReadBuffer(2 * 1024 * 1024)
+	_ = u.SetWriteBuffer(2 * 1024 * 1024)
 	return u, nil
+}
+
+func glProtectedResolver(protectFn func(int32)) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := &net.Dialer{
+				Timeout: 3 * time.Second,
+				Control: func(_, _ string, c syscall.RawConn) error {
+					if protectFn == nil {
+						return nil
+					}
+					_ = c.Control(func(fd uintptr) {
+						protectFn(int32(fd))
+					})
+					return nil
+				},
+			}
+			// Try AliDNS then DNSPod via protected UDP 53 (both excluded from iOS utun & Android VpnService)
+			if conn, err := d.DialContext(ctx, "udp4", "223.5.5.5:53"); err == nil {
+				return conn, nil
+			}
+			return d.DialContext(ctx, "udp4", "119.29.29.29:53")
+		},
+	}
 }
 
 func startMobileP2PTunnel(
@@ -298,6 +402,9 @@ func startMobileP2PTunnel(
 	if err != nil {
 		return nil, err
 	}
+	_ = localWG.SetReadBuffer(2 * 1024 * 1024)
+	_ = localWG.SetWriteBuffer(2 * 1024 * 1024)
+
 	extV4, err := glListenProtectedUDP("udp4", "0.0.0.0:0", protectFn)
 	if err != nil {
 		_ = localWG.Close()
@@ -310,15 +417,15 @@ func startMobileP2PTunnel(
 	stunTicket, _ := base64.RawURLEncoding.DecodeString(strings.TrimSpace(spec.StunTicket))
 
 	var relayUDP *net.UDPAddr
-	if spec.RelayUDPServer != "" {
-		relayUDP, _ = net.ResolveUDPAddr("udp4", spec.RelayUDPServer)
-	}
-	if relayUDP == nil && spec.RelayIP != "" {
+	if spec.RelayIP != "" {
 		portStr := "34780"
 		if _, p, err := net.SplitHostPort(spec.RelayUDPServer); err == nil && p != "" {
 			portStr = p
 		}
 		relayUDP, _ = net.ResolveUDPAddr("udp4", net.JoinHostPort(spec.RelayIP, portStr))
+	}
+	if relayUDP == nil && spec.RelayUDPServer != "" {
+		relayUDP, _ = net.ResolveUDPAddr("udp4", spec.RelayUDPServer)
 	}
 	var gwDirect, gwStun *net.UDPAddr
 	if spec.GatewayDirect != "" {
@@ -361,13 +468,16 @@ func startMobileP2PTunnel(
 		},
 	}
 
+	return t, nil
+}
+
+func (t *mobileP2PTunnel) startLoops() {
 	go t.localReadLoop()
 	go t.extReadLoop(t.extV4, false)
 	if t.extV6 != nil {
 		go t.extReadLoop(t.extV6, true)
 	}
 	go t.controlLoop()
-	return t, nil
 }
 
 func (t *mobileP2PTunnel) close() {
@@ -386,6 +496,134 @@ func (t *mobileP2PTunnel) close() {
 			_ = c.Close()
 		}
 	})
+}
+
+func (t *mobileP2PTunnel) sendRelayInner(inner []byte) {
+	if len(inner) == 0 || 12+len(inner) > glMaxPacket {
+		return
+	}
+	frame := make([]byte, 12+len(inner))
+	frame[0], frame[1], frame[2], frame[3] = 'P', 'L', 0x01, glPktRelayData
+	copy(frame[4:12], t.sid[:])
+	copy(frame[12:], inner)
+
+	t.mu.RLock()
+	tcpConn := t.tcpConn
+	relayUDP := t.relayUDPAddr
+	t.mu.RUnlock()
+
+	if tcpConn != nil {
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(frame)))
+		t.tcpMu.Lock()
+		_ = tcpConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		_, _ = tcpConn.Write(hdr[:])
+		_, _ = tcpConn.Write(frame)
+		t.tcpMu.Unlock()
+		return
+	}
+	if relayUDP != nil {
+		_, _ = t.extV4.WriteToUDP(frame, relayUDP)
+	}
+}
+
+func (t *mobileP2PTunnel) sendDiscoOverRelay(requestReply bool) {
+	if t.policy == "relay_only" || t.policy == "p2p_only" {
+		return
+	}
+	t.mu.Lock()
+	if requestReply && time.Since(t.lastDiscoSent) < 2*time.Second {
+		t.mu.Unlock()
+		return
+	}
+	t.lastDiscoSent = time.Now()
+	obsStun := t.status.ObservedStun
+	t.mu.Unlock()
+
+	msg := glDiscoMsg{
+		Stun:  obsStun,
+		IPv6:  t.discoverGlobalV6(),
+		LAN:   t.discoverLocalV4(),
+		Reply: requestReply,
+	}
+	if payload := glBuildDiscoPayload(msg); payload != nil {
+		t.sendRelayInner(payload)
+	}
+}
+
+func (t *mobileP2PTunnel) handleDiscoMsg(msg *glDiscoMsg) {
+	if msg == nil || t.policy == "relay_only" {
+		return
+	}
+	if t.logFn != nil {
+		t.logFn("[GoLan-P2P] %s disco rx: stun=%q ipv6=%d lan=%d reply=%v",
+			t.spec.Tag, msg.Stun, len(msg.IPv6), len(msg.LAN), msg.Reply)
+	}
+	t.mu.Lock()
+	if msg.Stun != "" {
+		if a, err := net.ResolveUDPAddr("udp4", strings.TrimSpace(msg.Stun)); err == nil {
+			t.gwStunAddr = a
+		}
+	}
+	if len(msg.IPv6) > 0 {
+		t.gwV6Addrs = nil
+		for _, raw := range msg.IPv6 {
+			if a, err := net.ResolveUDPAddr("udp6", strings.TrimSpace(raw)); err == nil {
+				t.gwV6Addrs = append(t.gwV6Addrs, a)
+			}
+		}
+	}
+	if len(msg.LAN) > 0 {
+		t.gwLanAddrs = nil
+		for _, raw := range msg.LAN {
+			if a, err := net.ResolveUDPAddr("udp4", strings.TrimSpace(raw)); err == nil {
+				t.gwLanAddrs = append(t.gwLanAddrs, a)
+			}
+		}
+	}
+	t.mu.Unlock()
+
+	if msg.Reply {
+		t.sendDiscoOverRelay(false)
+	}
+	t.launchPunchBurst()
+}
+
+func (t *mobileP2PTunnel) launchPunchBurst() {
+	if t.policy == "relay_only" {
+		return
+	}
+	t.mu.Lock()
+	if t.punching {
+		t.mu.Unlock()
+		return
+	}
+	t.punching = true
+	t.mu.Unlock()
+
+	go func() {
+		defer func() {
+			t.mu.Lock()
+			t.punching = false
+			t.mu.Unlock()
+		}()
+		punch := glBuildClientPunch(glPktP2PPunch, t.sid)
+
+		for round := 0; round < 6; round++ {
+			t.mu.RLock()
+			alreadyDirect := time.Since(t.lastDirectV6) < 10*time.Second || time.Since(t.lastDirectV4) < 10*time.Second
+			t.mu.RUnlock()
+			if alreadyDirect && round >= 2 {
+				return
+			}
+			t.sendPunchesOnly(punch[:], true)
+			select {
+			case <-t.stopCh:
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	}()
 }
 
 func (t *mobileP2PTunnel) localReadLoop() {
@@ -408,8 +646,8 @@ func (t *mobileP2PTunnel) localReadLoop() {
 		t.mu.Lock()
 		t.wgClientAddr = src
 		t.status.LastActivityUnix = now.Unix()
-		v6Fresh := t.directV6 != nil && now.Sub(t.lastDirectV6) < 30*time.Second
-		v4Fresh := t.directV4 != nil && now.Sub(t.lastDirectV4) < 30*time.Second
+		v6Fresh := t.directV6 != nil && now.Sub(t.lastDirectV6) < 22*time.Second
+		v4Fresh := t.directV4 != nil && now.Sub(t.lastDirectV4) < 22*time.Second
 		v6Addr := t.directV6
 		v4Addr := t.directV4
 		pubAddr := t.gwDirectAddr
@@ -417,6 +655,11 @@ func (t *mobileP2PTunnel) localReadLoop() {
 		tcpConn := t.tcpConn
 		t.mu.Unlock()
 
+		// Priority: Same-LAN IPv4 > IPv6 P2P > IPv4 P2P > Relay
+		if t.policy != "relay_only" && v4Fresh && glIsPrivateIPv4(v4Addr.IP) {
+			_, _ = t.extV4.WriteToUDP(buf[:n], v4Addr)
+			continue
+		}
 		if t.policy != "relay_only" && v6Fresh && t.extV6 != nil {
 			_, _ = t.extV6.WriteToUDP(buf[:n], v6Addr)
 			continue
@@ -461,6 +704,10 @@ func (t *mobileP2PTunnel) localReadLoop() {
 
 func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 	buf := make([]byte, glMaxPacket+64)
+	selfPort := 0
+	if la, ok := sock.LocalAddr().(*net.UDPAddr); ok && la != nil {
+		selfPort = la.Port
+	}
 	for {
 		n, src, err := sock.ReadFromUDP(buf)
 		if err != nil {
@@ -468,6 +715,18 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 			case <-t.stopCh:
 				return
 			default:
+				continue
+			}
+		}
+		// Self-loop / NAT hairpin guard
+		if src != nil {
+			if src.IP.IsLoopback() && src.Port == selfPort {
+				continue
+			}
+			t.mu.RLock()
+			obsStun := t.status.ObservedStun
+			t.mu.RUnlock()
+			if obsStun != "" && src.String() == obsStun {
 				continue
 			}
 		}
@@ -481,14 +740,25 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 						port := binary.BigEndian.Uint16(buf[13+ipLen : 15+ipLen])
 						obs := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
 						t.mu.Lock()
+						changed := t.status.ObservedStun != obs
 						t.status.ObservedStun = obs
+						bound := t.udpRelayBound || t.tcpConn != nil
+						directAlive := time.Since(t.lastDirectV6) < 22*time.Second || time.Since(t.lastDirectV4) < 22*time.Second
 						t.mu.Unlock()
+						if changed && t.logFn != nil {
+							t.logFn("[GoLan-P2P] %s STUN observed %s", t.spec.Tag, obs)
+						}
+						if changed && bound && !directAlive && t.policy != "relay_only" {
+							go t.sendDiscoOverRelay(true)
+						}
 					}
 				}
 			case glPktRelayBound:
 				if n >= 13 && bytes.Equal(buf[5:13], t.sid[:]) {
 					changed := false
+					wasBound := false
 					t.mu.Lock()
+					wasBound = t.udpRelayBound
 					t.udpRelayBound = true
 					t.status.LastActivityUnix = time.Now().Unix()
 					if t.status.TransportMode == "connecting" || t.status.TransportMode == "idle" {
@@ -498,30 +768,65 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 						}
 						changed = true
 					}
+					directAlive := time.Since(t.lastDirectV6) < 22*time.Second || time.Since(t.lastDirectV4) < 22*time.Second
 					t.mu.Unlock()
 					if changed && t.onChange != nil {
 						t.onChange()
 					}
+					// Immediately trigger Relay -> P2P in-band candidate exchange!
+					if !wasBound && !directAlive && t.policy != "relay_only" {
+						go func() {
+							time.Sleep(180 * time.Millisecond)
+							t.sendDiscoOverRelay(true)
+						}()
+					}
 				}
 			case glPktP2PPunch:
 				if n >= 12 && bytes.Equal(buf[4:12], t.sid[:]) {
-					var ack [12]byte
-					ack[0], ack[1], ack[2], ack[3] = 'P', 'L', 0x01, glPktP2PPunchOK
-					copy(ack[4:12], t.sid[:])
+					if n >= 13 && buf[12] == glPunchRoleClient {
+						continue
+					}
+					ack := glBuildClientPunch(glPktP2PPunchOK, t.sid)
 					_, _ = sock.WriteToUDP(ack[:], src)
-					t.recordDirectHit(src, isV6)
+
+					// Refresh existing direct keepalive or fire a reverse Punch to verify bidirectional path
+					t.mu.Lock()
+					sameV4 := !isV6 && t.directV4 != nil && t.directV4.Port == src.Port && t.directV4.IP.Equal(src.IP)
+					sameV6 := isV6 && t.directV6 != nil && t.directV6.Port == src.Port && t.directV6.IP.Equal(src.IP)
+					if sameV4 {
+						t.lastDirectV4 = time.Now()
+					} else if sameV6 {
+						t.lastDirectV6 = time.Now()
+					}
+					needRev := (!sameV4 && !sameV6) || time.Since(t.lastPunchSent) > 2*time.Second
+					if needRev {
+						t.lastPunchSent = time.Now()
+					}
+					t.mu.Unlock()
+					if needRev {
+						rev := glBuildClientPunch(glPktP2PPunch, t.sid)
+						_, _ = sock.WriteToUDP(rev[:], src)
+					}
 				}
 			case glPktP2PPunchOK:
 				if n >= 12 && bytes.Equal(buf[4:12], t.sid[:]) {
+					if n >= 13 && buf[12] == glPunchRoleClient {
+						continue
+					}
 					t.recordDirectHit(src, isV6)
 				}
 			case glPktRelayData:
 				if n > 12 && bytes.Equal(buf[4:12], t.sid[:]) {
+					inner := buf[12:n]
+					if msg, ok := glParseDiscoPayload(inner); ok {
+						t.handleDiscoMsg(msg)
+						continue
+					}
 					changed := false
 					t.mu.Lock()
 					dst := t.wgClientAddr
 					t.status.LastActivityUnix = time.Now().Unix()
-					directAlive := time.Since(t.lastDirectV6) < 30*time.Second || time.Since(t.lastDirectV4) < 30*time.Second
+					directAlive := time.Since(t.lastDirectV6) < 22*time.Second || time.Since(t.lastDirectV4) < 22*time.Second
 					if !directAlive && t.status.TransportMode != "relay_udp" {
 						t.status.TransportMode = "relay_udp"
 						t.status.PeerAddr = src.String()
@@ -529,7 +834,7 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 					}
 					t.mu.Unlock()
 					if dst != nil {
-						_, _ = t.localWG.WriteToUDP(buf[12:n], dst)
+						_, _ = t.localWG.WriteToUDP(inner, dst)
 					}
 					if changed && t.onChange != nil {
 						t.onChange()
@@ -542,8 +847,8 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 			}
 			continue
 		}
-		// Raw WireGuard packet via direct/P2P
-		if n >= 16 {
+		// Raw WireGuard packet via direct/P2P (strictly validate WireGuard header or known peer)
+		if glIsLikelyWireGuard(buf[:n]) || (n >= 16 && t.isKnownDirectPeer(src, isV6)) {
 			t.recordDirectHit(src, isV6)
 			t.mu.RLock()
 			dst := t.wgClientAddr
@@ -555,12 +860,32 @@ func (t *mobileP2PTunnel) extReadLoop(sock *net.UDPConn, isV6 bool) {
 	}
 }
 
+func (t *mobileP2PTunnel) isKnownDirectPeer(src *net.UDPAddr, isV6 bool) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if !isV6 && t.directV4 != nil && t.directV4.Port == src.Port && t.directV4.IP.Equal(src.IP) {
+		return true
+	}
+	if isV6 && t.directV6 != nil && t.directV6.Port == src.Port && t.directV6.IP.Equal(src.IP) {
+		return true
+	}
+	if t.gwDirectAddr != nil && t.gwDirectAddr.Port == src.Port && t.gwDirectAddr.IP.Equal(src.IP) {
+		return true
+	}
+	if t.gwStunAddr != nil && t.gwStunAddr.Port == src.Port && t.gwStunAddr.IP.Equal(src.IP) {
+		return true
+	}
+	return false
+}
+
 func (t *mobileP2PTunnel) recordDirectHit(src *net.UDPAddr, isV6 bool) {
 	t.mu.Lock()
 	now := time.Now()
 	t.status.LastActivityUnix = now.Unix()
 	mode := "p2p_udp"
-	if t.gwDirectAddr != nil && t.gwDirectAddr.Port == src.Port && t.gwDirectAddr.IP.Equal(src.IP) {
+	if !isV6 && glIsPrivateIPv4(src.IP) {
+		mode = "direct_lan"
+	} else if t.gwDirectAddr != nil && t.gwDirectAddr.Port == src.Port && t.gwDirectAddr.IP.Equal(src.IP) {
 		mode = "direct_public"
 	} else if isV6 {
 		mode = "p2p_ipv6"
@@ -569,8 +894,11 @@ func (t *mobileP2PTunnel) recordDirectHit(src *net.UDPAddr, isV6 bool) {
 		t.directV6 = src
 		t.lastDirectV6 = now
 	} else {
-		t.directV4 = src
-		t.lastDirectV4 = now
+		// Don't overwrite a fresh same-LAN direct_lan with an external STUN address
+		if !(t.directV4 != nil && glIsPrivateIPv4(t.directV4.IP) && now.Sub(t.lastDirectV4) < 22*time.Second && !glIsPrivateIPv4(src.IP)) {
+			t.directV4 = src
+			t.lastDirectV4 = now
+		}
 	}
 	changed := t.status.TransportMode != mode
 	t.status.TransportMode = mode
@@ -578,7 +906,7 @@ func (t *mobileP2PTunnel) recordDirectHit(src *net.UDPAddr, isV6 bool) {
 	t.mu.Unlock()
 	if changed {
 		if t.logFn != nil {
-			t.logFn("[GoLan-P2P] %s switched to %s (%s)", t.spec.Tag, mode, src.String())
+			t.logFn("[GoLan-P2P] %s upgraded to %s (%s)", t.spec.Tag, mode, src.String())
 		}
 		if t.onChange != nil {
 			t.onChange()
@@ -587,32 +915,14 @@ func (t *mobileP2PTunnel) recordDirectHit(src *net.UDPAddr, isV6 bool) {
 }
 
 func (t *mobileP2PTunnel) controlLoop() {
-	var punch [12]byte
-	punch[0], punch[1], punch[2], punch[3] = 'P', 'L', 0x01, glPktP2PPunch
-	copy(punch[4:12], t.sid[:])
+	punch := glBuildClientPunch(glPktP2PPunch, t.sid)
 
 	var ping [12]byte
 	ping[0], ping[1], ping[2], ping[3] = 'P', 'L', 0x01, glPktRelayPing
 	copy(ping[4:12], t.sid[:])
 
-	if t.policy != "relay_only" {
-		t.sendStunAndPunches(punch[:])
-		select {
-		case <-t.stopCh:
-			return
-		case <-time.After(450 * time.Millisecond):
-		}
-		t.exchangeSignal()
-		for i := 0; i < 3; i++ {
-			t.sendPunchesOnly(punch[:])
-			select {
-			case <-t.stopCh:
-				return
-			case <-time.After(120 * time.Millisecond):
-			}
-		}
-	}
-
+	// 1. Immediately bind UDP relay (if allowed) AND send STUN + initial P2P punch in parallel
+	//    so traffic flows within ~150ms ("Relay first -> auto-upgrade to P2P Direct").
 	if t.policy != "p2p_only" {
 		t.sendUDPRelayBind()
 		go func() {
@@ -625,15 +935,33 @@ func (t *mobileP2PTunnel) controlLoop() {
 		}()
 	}
 
-	ticker := time.NewTicker(25 * time.Second)
+	if t.policy != "relay_only" {
+		t.sendStunAndPunches(punch[:])
+		select {
+		case <-t.stopCh:
+			return
+		case <-time.After(350 * time.Millisecond):
+		}
+		// Trigger both in-band Relay Disco (zero DNS/HTTP!) and HTTP /api/golan/signal in parallel
+		if t.policy != "p2p_only" {
+			t.sendDiscoOverRelay(true)
+		}
+		go t.exchangeSignal()
+		t.launchPunchBurst()
+	}
+
+	// 10s maintenance loop: 10s P2P NAT keepalive; 20s Relay -> P2P automatic upgrade retry
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	tickCount := 0
 	for {
 		select {
 		case <-t.stopCh:
 			return
 		case <-ticker.C:
+			tickCount++
 			t.mu.RLock()
-			directAlive := time.Since(t.lastDirectV6) < 30*time.Second || time.Since(t.lastDirectV4) < 30*time.Second
+			directAlive := time.Since(t.lastDirectV6) < 22*time.Second || time.Since(t.lastDirectV4) < 22*time.Second
 			needRenew := time.Now().Unix()+180 >= t.ticketExpires
 			hasTCP := t.tcpConn != nil
 			relayUDP := t.relayUDPAddr
@@ -650,16 +978,17 @@ func (t *mobileP2PTunnel) controlLoop() {
 					_, _ = t.extV4.WriteToUDP(punch[:], v4)
 				}
 			}
-			if needRenew || (!directAlive && t.policy != "relay_only") {
+			// Every 20s while still on Relay (or when ticket needs renewal): re-probe STUN + in-band Disco + signal
+			if needRenew || (!directAlive && t.policy != "relay_only" && tickCount%2 == 0) {
 				if t.policy != "relay_only" {
 					t.sendStunAndPunches(punch[:])
+					if t.policy != "p2p_only" {
+						t.sendDiscoOverRelay(true)
+					}
 				}
-				t.exchangeSignal()
-				if t.policy != "relay_only" {
-					t.sendPunchesOnly(punch[:])
-				}
+				go t.exchangeSignal()
 			}
-			if !directAlive && t.policy != "p2p_only" {
+			if !directAlive && t.policy != "p2p_only" && tickCount%2 == 0 {
 				if hasTCP {
 					t.mu.RLock()
 					c := t.tcpConn
@@ -695,15 +1024,28 @@ func (t *mobileP2PTunnel) sendStunAndPunches(punch []byte) {
 	if relayUDP != nil && len(stunPkt) == 44 {
 		_, _ = t.extV4.WriteToUDP(stunPkt, relayUDP)
 	}
-	t.sendPunchesOnly(punch)
+	t.sendPunchesOnly(punch, false)
 }
 
-func (t *mobileP2PTunnel) sendPunchesOnly(punch []byte) {
+func (t *mobileP2PTunnel) sendPunchesOnly(punch []byte, sprayAdjacent bool) {
 	t.mu.RLock()
 	pubAddr := t.gwDirectAddr
 	v6List := append([]*net.UDPAddr(nil), t.gwV6Addrs...)
+	lanList := append([]*net.UDPAddr(nil), t.gwLanAddrs...)
 	stunAddr := t.gwStunAddr
+	obsStun := t.status.ObservedStun
 	t.mu.RUnlock()
+
+	selfV4Port := 0
+	if la, ok := t.extV4.LocalAddr().(*net.UDPAddr); ok && la != nil {
+		selfV4Port = la.Port
+	}
+
+	for _, a := range lanList {
+		if !(a.IP.IsLoopback() && a.Port == selfV4Port) {
+			_, _ = t.extV4.WriteToUDP(punch, a)
+		}
+	}
 	if pubAddr != nil {
 		if pubAddr.IP.To4() != nil {
 			_, _ = t.extV4.WriteToUDP(punch, pubAddr)
@@ -717,7 +1059,20 @@ func (t *mobileP2PTunnel) sendPunchesOnly(punch []byte) {
 		}
 	}
 	if stunAddr != nil {
-		_, _ = t.extV4.WriteToUDP(punch, stunAddr)
+		if obsStun == "" || stunAddr.String() != obsStun {
+			_, _ = t.extV4.WriteToUDP(punch, stunAddr)
+		}
+		if sprayAdjacent && !stunAddr.IP.IsLoopback() && stunAddr.Port > 1024 {
+			for _, delta := range []int{-2, -1, 1, 2, 3, 4} {
+				p := stunAddr.Port + delta
+				if p > 1024 && p <= 65535 {
+					cand := &net.UDPAddr{IP: stunAddr.IP, Port: p}
+					if obsStun == "" || cand.String() != obsStun {
+						_, _ = t.extV4.WriteToUDP(punch, cand)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -760,6 +1115,49 @@ func (t *mobileP2PTunnel) discoverGlobalV6() []string {
 	return out
 }
 
+func (t *mobileP2PTunnel) discoverLocalV4() []string {
+	if t.extV4 == nil {
+		return nil
+	}
+	port := t.extV4.LocalAddr().(*net.UDPAddr).Port
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ifc := range ifaces {
+		if (ifc.Flags&net.FlagUp) == 0 || (ifc.Flags&net.FlagLoopback) != 0 {
+			continue
+		}
+		lname := strings.ToLower(ifc.Name)
+		if strings.HasPrefix(lname, "utun") || strings.HasPrefix(lname, "tun") ||
+			strings.HasPrefix(lname, "wg") || strings.HasPrefix(lname, "lo") ||
+			strings.HasPrefix(lname, "pdp_ip") || strings.HasPrefix(lname, "rmnet") {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || !glIsPrivateIPv4(v4) {
+				continue
+			}
+			// Skip sing-box TUN 172.19.x.x
+			if v4[0] == 172 && v4[1] == 19 {
+				continue
+			}
+			out = append(out, net.JoinHostPort(v4.String(), fmt.Sprintf("%d", port)))
+			if len(out) >= 4 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
 func (t *mobileP2PTunnel) exchangeSignal() {
 	srv := strings.TrimRight(strings.TrimSpace(t.spec.ManagedServer), "/")
 	if srv == "" || t.spec.DeviceCode == "" || t.spec.LicenseKey == "" {
@@ -778,7 +1176,8 @@ func (t *mobileP2PTunnel) exchangeSignal() {
 		"client_stun_addr":     obsStun,
 	})
 	dialer := &net.Dialer{
-		Timeout: 5 * time.Second,
+		Timeout:  5 * time.Second,
+		Resolver: glProtectedResolver(t.protectFn),
 		Control: func(_, _ string, c syscall.RawConn) error {
 			if t.protectFn == nil {
 				return nil
@@ -803,6 +1202,9 @@ func (t *mobileP2PTunnel) exchangeSignal() {
 	req.Header.Set("X-Request-Source", "prism-app")
 	resp, err := hc.Do(req)
 	if err != nil {
+		if t.logFn != nil {
+			t.logFn("[GoLan-P2P] %s signal failed: %v", t.spec.Tag, err)
+		}
 		return
 	}
 	defer resp.Body.Close()
@@ -847,7 +1249,7 @@ func (t *mobileP2PTunnel) exchangeSignal() {
 
 func (t *mobileP2PTunnel) maybeStartTCPFallback() {
 	t.mu.Lock()
-	directAlive := time.Since(t.lastDirectV6) < 30*time.Second || time.Since(t.lastDirectV4) < 30*time.Second
+	directAlive := time.Since(t.lastDirectV6) < 22*time.Second || time.Since(t.lastDirectV4) < 22*time.Second
 	if directAlive || t.udpRelayBound || t.tcpConn != nil || t.tcpConnecting || len(t.relayTicket) != 37 || t.spec.RelayTCPServer == "" {
 		t.mu.Unlock()
 		return
@@ -855,11 +1257,20 @@ func (t *mobileP2PTunnel) maybeStartTCPFallback() {
 	t.tcpConnecting = true
 	ticket := append([]byte(nil), t.relayTicket...)
 	tcpServer := t.spec.RelayTCPServer
+	relayIP := strings.TrimSpace(t.spec.RelayIP)
 	t.mu.Unlock()
 
-	host, _, _ := net.SplitHostPort(tcpServer)
+	host, port, _ := net.SplitHostPort(tcpServer)
+	if port == "" {
+		port = "34781"
+	}
+	dialTarget := tcpServer
+	if relayIP != "" {
+		dialTarget = net.JoinHostPort(relayIP, port)
+	}
 	dialer := &net.Dialer{
-		Timeout: 6 * time.Second,
+		Timeout:  6 * time.Second,
+		Resolver: glProtectedResolver(t.protectFn),
 		Control: func(_, _ string, c syscall.RawConn) error {
 			if t.protectFn == nil {
 				return nil
@@ -870,7 +1281,7 @@ func (t *mobileP2PTunnel) maybeStartTCPFallback() {
 			return nil
 		},
 	}
-	conn, err := tls.DialWithDialer(dialer, "tcp", tcpServer, &tls.Config{
+	conn, err := tls.DialWithDialer(dialer, "tcp", dialTarget, &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		ServerName: host,
 	})
@@ -913,6 +1324,9 @@ func (t *mobileP2PTunnel) maybeStartTCPFallback() {
 	if t.onChange != nil {
 		t.onChange()
 	}
+	if t.policy != "relay_only" {
+		go t.sendDiscoOverRelay(true)
+	}
 
 	defer func() {
 		_ = conn.Close()
@@ -941,11 +1355,16 @@ func (t *mobileP2PTunnel) maybeStartTCPFallback() {
 			return
 		}
 		if buf[0] == 'P' && buf[1] == 'L' && buf[2] == 0x01 && buf[3] == glPktRelayData && bytes.Equal(buf[4:12], t.sid[:]) {
+			inner := buf[12:n]
+			if msg, ok := glParseDiscoPayload(inner); ok {
+				t.handleDiscoMsg(msg)
+				continue
+			}
 			t.mu.RLock()
 			dst := t.wgClientAddr
 			t.mu.RUnlock()
 			if dst != nil {
-				_, _ = t.localWG.WriteToUDP(buf[12:n], dst)
+				_, _ = t.localWG.WriteToUDP(inner, dst)
 			}
 		}
 	}

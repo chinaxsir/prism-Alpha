@@ -985,7 +985,18 @@ export default function GoLanModal({ open, onClose }: Props) {
           {(["manual", "managed"] as const).map((m) => (
             <button
               key={m}
-              onClick={() => patch({ mode: m })}
+              onClick={() =>
+                patch({
+                  mode: m,
+                  ...(m === "managed" && !form.managedServer.trim()
+                    ? { managedServer: MANAGED_SERVER_DEFAULT }
+                    : m === "manual" &&
+                        !form.deviceCode.trim() &&
+                        form.managedServer.trim() === MANAGED_SERVER_DEFAULT
+                      ? { managedServer: "" }
+                      : {}),
+                })
+              }
               className={clsx(
                 "flex-1 rounded py-1.5 font-medium transition-colors",
                 form.mode === m
