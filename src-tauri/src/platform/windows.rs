@@ -174,6 +174,12 @@ pub fn set_system_proxy(host: &str, port: u16) -> io::Result<()> {
         "ProxyServer",
         &RegValue::Sz(format!("{}:{}", host, port)),
     )?;
+    // 仅绕行本机回环，不绕行私有内网网段，确保 Go Lan 内网穿透流量正常命中代理内核
+    let _ = write_reg_value(
+        INTERNET_SETTINGS_KEY,
+        "ProxyOverride",
+        &RegValue::Sz("localhost;127.*;::1;<local>".to_string()),
+    );
     notify_settings_changed()
 }
 

@@ -2,12 +2,13 @@
 //! 高清模板图标 + 实时上下行网速显示 + 快捷切换节点 / 出站模式 / Pro 引擎菜单。
 //! 仅桌面端编译生效（移动端无 tray API）。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, State};
 
 use crate::core::state::{AppState, CoreStatus, OutboundMode};
 use crate::ipc::commands;
@@ -15,17 +16,21 @@ use crate::ipc::commands;
 /// 托盘唯一 ID
 const TRAY_ID: &str = "prism-mac-tray";
 
-/// 初始化 macOS 状态栏托盘：构建图标 + 菜单 + 网速刷新协程。
+/// 初始化桌面端状态栏托盘：构建图标 + 菜单 + 网速与菜单状态刷新协程。
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_tray_menu(app)?;
+    // macOS 状态栏惯例：左键直接展开菜单（Surge / ClashX Pro 体验）；
+    // Windows 托盘惯例：左键显示主窗口，右键展开菜单。
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("Prism")
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| {
             handle_menu_event(&app, event.id().as_ref());
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -35,6 +40,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         });
+    }
     // 【APC9 任务3】macOS 菜单栏必须用 Template 剪影图标（黑色 + alpha）：
     // 系统按菜单栏明暗自动反色，44x44 = 22pt@2x 保证 Retina 清晰；
     // 直接复用窗口图标（满幅渐变底）会被渲染成一块彩色方块。
@@ -50,20 +56,34 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
     }
     let _tray = builder.build(app)?;
 
-    // 后台刷新协程：每 1500ms 读取实时速率并刷新托盘标题；状态变化时重建菜单
+    // 后台刷新协程：每 1500ms 读取实时速率并刷新托盘标题；任意菜单相关状态变化时重建菜单
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut last_running = false;
-        let mut last_mode: Option<OutboundMode> = None;
-        let mut last_node: Option<String> = None;
+        type MenuFingerprint = (
+            bool,
+            OutboundMode,
+            Option<String>,
+            bool,
+            bool,
+            bool,
+            bool,
+            usize,
+        );
+        let mut last_fp: Option<MenuFingerprint> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let Some(state) = app.try_state::<AppState>() else {
                 continue;
             };
             let running = *state.status.read() == CoreStatus::Running;
-            let mode = state.settings.read().outbound_mode;
-            let node = state.settings.read().selected_node.clone();
+            let (mode, node, go_aim_enabled) = {
+                let s = state.settings.read();
+                (s.outbound_mode, s.selected_node.clone(), s.go_aim_enabled)
+            };
+            let pro_unlocked = state.is_pro_active();
+            let go_lan_enabled = state.go_lan.read().enabled;
+            let go_cus_enabled = state.go_cus.read().enabled;
+            let node_count = commands::collect_cached_proxies(state.inner()).len();
 
             // 更新网速标题
             let title = if running {
@@ -80,14 +100,19 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
                 let _ = t.set_title(if title.is_empty() { None } else { Some(title) });
             }
 
-            // 状态 / 模式 / 节点变化时重建菜单（勾选态、启停文案、节点列表）
-            let state_changed = running != last_running
-                || Some(mode) != last_mode
-                || node.as_deref() != last_node.as_deref();
-            if state_changed {
-                last_running = running;
-                last_mode = Some(mode);
-                last_node = node;
+            // 状态 / 模式 / 节点 / Pro / 三引擎开关 / 节点数量变化时重建菜单
+            let fp: MenuFingerprint = (
+                running,
+                mode,
+                node,
+                pro_unlocked,
+                go_aim_enabled,
+                go_lan_enabled,
+                go_cus_enabled,
+                node_count,
+            );
+            if last_fp.as_ref() != Some(&fp) {
+                last_fp = Some(fp);
                 if let Ok(menu) = build_tray_menu(&app) {
                     if let Some(t) = app.tray_by_id(TRAY_ID) {
                         let _ = t.set_menu(Some(menu));
@@ -182,15 +207,16 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     // 全量测速
     let test_all = MenuItem::with_id(app, "test_all_nodes", "⚡ 立即全量测速", true, None::<&str>)?;
 
-    // Pro 引擎快捷开关
-    let go_aim_enabled = state.settings.read().go_aim_enabled;
-    let go_lan_enabled = state.go_lan.read().enabled;
-    let go_cus_enabled = state.go_cus.read().enabled;
+    // Pro 引擎快捷开关（未激活 Pro 时置灰禁用，与主界面门控保持一致）
+    let pro_unlocked = state.is_pro_active();
+    let go_aim_enabled = pro_unlocked && state.settings.read().go_aim_enabled;
+    let go_lan_enabled = pro_unlocked && state.go_lan.read().enabled;
+    let go_cus_enabled = pro_unlocked && state.go_cus.read().enabled;
     let toggle_go_aim = CheckMenuItem::with_id(
         app,
         "toggle_go_aim",
-        "🎯 Go AIM 智能解锁优选",
-        true,
+        "🎯 Aim 智能解锁优选",
+        pro_unlocked,
         go_aim_enabled,
         None::<&str>,
     )?;
@@ -198,7 +224,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app,
         "toggle_go_lan",
         "🏠 Go Lan 异地组网直连",
-        true,
+        pro_unlocked,
         go_lan_enabled,
         None::<&str>,
     )?;
@@ -206,7 +232,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app,
         "toggle_go_cus",
         "🧩 Go Cus 分流覆写引擎",
-        true,
+        pro_unlocked,
         go_cus_enabled,
         None::<&str>,
     )?;
@@ -256,11 +282,12 @@ fn build_node_submenu(
     state: &State<'_, AppState>,
     selected_node: &str,
 ) -> tauri::Result<Submenu<tauri::Wry>> {
+    let pro_unlocked = state.is_pro_active();
     let aim_item = MenuItem::with_id(
         app,
         "aim_auto_select",
-        "🎯 Go AIM 自动优选最佳节点",
-        true,
+        "🎯 Aim 自动优选最佳节点",
+        pro_unlocked,
         None::<&str>,
     )?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -314,26 +341,21 @@ fn build_node_submenu(
 fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         "show_window" => show_main_window(app),
-        "quit_app" => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let _ = commands::do_stop(&state).await;
-                }
-                app.exit(0);
-            });
-        }
+        "quit_app" => crate::quit_app(app),
         "toggle_vpn" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(state) = app.try_state::<AppState>() {
                     let running = *state.status.read() == CoreStatus::Running;
-                    if running {
-                        let _ = commands::do_stop(&state).await;
+                    let res = if running {
+                        commands::stop_core(app.clone(), state).await
                     } else {
-                        let _ = commands::do_start(&app, &state).await;
+                        commands::start_core(app.clone(), state).await
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!("tray toggle_vpn failed: {e}");
+                        show_main_window(&app);
                     }
-                    let _ = app.emit("status://updated", ());
                 }
             });
         }
@@ -344,6 +366,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(state) = app.try_state::<AppState>() {
+                    if !state.is_pro_active() {
+                        return;
+                    }
                     let _ = commands::run_go_aim_probe(app.clone(), state, None).await;
                 }
             });
@@ -380,12 +405,12 @@ fn select_node(app: &AppHandle, name: String) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
-            let group = state.main_selector.read().clone().unwrap_or_default();
-            if group.is_empty() {
-                return;
-            }
+            let group = state
+                .main_selector
+                .read()
+                .clone()
+                .unwrap_or_else(|| "Proxy".to_string());
             let _ = commands::select_proxy(app.clone(), group, name, state).await;
-            let _ = app.emit("status://updated", ());
         }
     });
 }
@@ -394,6 +419,9 @@ fn toggle_go_aim(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
+            if !state.is_pro_active() {
+                return;
+            }
             let enabled = state.settings.read().go_aim_enabled;
             let _ = commands::set_go_aim_enabled(!enabled, app.clone(), state).await;
         }
@@ -404,8 +432,25 @@ fn toggle_go_lan(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
+            if !state.is_pro_active() {
+                return;
+            }
             let mut s = state.go_lan.read().clone();
-            s.enabled = !s.enabled;
+            let target = !s.enabled;
+            if target && !crate::core::go_lan::is_configured(&s) {
+                show_main_window(&app);
+                return;
+            }
+            s.enabled = target;
+            if target && !s.profiles.is_empty() && !s.profiles.iter().any(|p| p.enabled) {
+                if let Some(first) = s.profiles.first_mut() {
+                    first.enabled = true;
+                }
+            } else if !target {
+                for p in &mut s.profiles {
+                    p.enabled = false;
+                }
+            }
             if let Ok(v) = serde_json::to_value(&s) {
                 let _ = commands::save_go_lan_settings(v, app.clone(), state).await;
             }
@@ -417,8 +462,16 @@ fn toggle_go_cus(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
+            if !state.is_pro_active() {
+                return;
+            }
             let mut s = state.go_cus.read().clone();
-            s.enabled = !s.enabled;
+            let target = !s.enabled;
+            if target && s.modules.is_empty() {
+                show_main_window(&app);
+                return;
+            }
+            s.enabled = target;
             if let Ok(v) = serde_json::to_value(&s) {
                 let _ = commands::save_go_cus_settings(v, app.clone(), state).await;
             }
@@ -428,11 +481,7 @@ fn toggle_go_cus(app: &AppHandle) {
 
 /// 显示并聚焦主窗口
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::show_main_window(app);
 }
 
 /// 格式化 macOS 状态栏网速标题（紧凑等宽，例如 ↓1.2M ↑48K）
@@ -448,7 +497,3 @@ fn format_speed_title(down: u64, up: u64) -> String {
     }
     format!("↓{} ↑{}", compact(down), compact(up))
 }
-
-// 显式持有 Arc 以避免未使用警告（API 一致性预留）
-#[allow(dead_code)]
-fn _hold_arc(_a: Arc<()>) {}

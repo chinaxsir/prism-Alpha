@@ -6,14 +6,21 @@ pub mod plugins;
 pub mod tray;
 
 #[cfg(desktop)]
-use tauri::WindowEvent;
-use tauri::{AppHandle, Manager, RunEvent};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(desktop)]
+use tauri::{AppHandle, RunEvent, WindowEvent};
+use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
-/// 显示并聚焦主窗口（托盘左键 / 菜单“显示主窗口”）
+/// 桌面端退出状态守卫（防止 `app.exit(0)` 再次触发 `RunEvent::ExitRequested` 导致死循环无法退出）
 #[cfg(desktop)]
-#[allow(dead_code)]
-fn show_main_window(app: &AppHandle) {
+static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+#[cfg(desktop)]
+static EXIT_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// 显示并聚焦主窗口（托盘左键 / 菜单“显示主窗口” / macOS Dock 图标 Reopen）
+#[cfg(desktop)]
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -21,15 +28,27 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// 真正退出：先回收内核/TUN/系统代理，再退出进程
-fn quit_app(app: &AppHandle) {
+/// 桌面端真正退出：防重入 + 最长 4 秒回收内核/TUN/系统代理，完成后放行进程退出
+#[cfg(desktop)]
+pub(crate) fn quit_app(app: &AppHandle) {
+    if EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<core::state::AppState>() {
-            if let Err(e) = ipc::commands::do_stop(&state).await {
-                tracing::error!("exit cleanup failed: {e}");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                ipc::commands::do_stop(&state),
+            )
+            .await
+            {
+                Ok(Err(e)) => tracing::error!("exit cleanup failed: {e}"),
+                Err(_) => tracing::warn!("exit cleanup timed out after 4s, forcing process exit"),
+                Ok(Ok(())) => {}
             }
         }
+        EXIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
         app.exit(0);
     });
 }
@@ -385,10 +404,29 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        // 退出兜底：防止系统代理残留 / sing-box 孤儿进程
-        if let RunEvent::ExitRequested { api, .. } = event {
-            api.prevent_exit();
-            quit_app(app_handle);
+        #[cfg(desktop)]
+        match event {
+            // 退出兜底：首次收到退出请求时先回收系统代理与 sing-box 子进程；
+            // 清理完成后 EXIT_CLEANUP_DONE=true，再次触发 ExitRequested 时直接放行退出，彻底杜绝死循环。
+            RunEvent::ExitRequested { api, .. } => {
+                if !EXIT_CLEANUP_DONE.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    quit_app(app_handle);
+                }
+            }
+            // macOS 关闭主窗口隐藏到托盘后，点击程序坞（Dock）图标自动唤回主窗口
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    show_main_window(app_handle);
+                }
+            }
+            _ => {}
         }
+        #[cfg(not(desktop))]
+        let _ = (app_handle, event);
     });
 }

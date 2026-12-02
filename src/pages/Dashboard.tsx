@@ -974,13 +974,13 @@ function EngineCard({
         locked ? "select-none cursor-not-allowed" : "hover:border-accent/30"
       }`}
     >
-      {/* 顶行：图标 + 标题 + 短状态胶囊 | 操作按钮 + 开关 */}
-      <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 min-w-0 shrink">
+      {/* 顶行：图标 + 标题（永不压缩消失） + 短状态胶囊（超宽时平滑截断） | 操作按钮 + 开关 */}
+      <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <span className="shrink-0">{icon}</span>
           <span
             className={clsx(
-              "min-w-0 truncate text-[15px] font-bold tracking-tight",
+              "whitespace-nowrap text-[15px] font-bold tracking-tight",
               tone ?? "text-gray-100"
             )}
             title={name}
@@ -990,19 +990,20 @@ function EngineCard({
         </div>
         <span
           className={clsx(
-            "inline-flex shrink-0 items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap",
+            "inline-flex min-w-0 items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap overflow-hidden",
             enabled
               ? "bg-emerald-500/15 text-emerald-400"
               : "bg-gray-500/15 text-gray-400"
           )}
+          title={status}
         >
           <span
             className={clsx(
-              "w-1.5 h-1.5 rounded-full",
+              "w-1.5 h-1.5 shrink-0 rounded-full",
               enabled ? "bg-emerald-500 animate-pulse" : "bg-gray-500"
             )}
           />
-          {status}
+          <span className="truncate">{status}</span>
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {action}

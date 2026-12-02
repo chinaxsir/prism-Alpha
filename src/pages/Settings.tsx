@@ -136,7 +136,7 @@ export default function Settings() {
   // 【APP6 任务1.2】运行日志弹窗
   const [logViewerOpen, setLogViewerOpen] = useState(false);
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
-  const [appVersion, setAppVersion] = useState("0.3.91");
+  const [appVersion, setAppVersion] = useState("");
   const [kernelVersion, setKernelVersion] = useState("1.11.15");
   useEffect(() => {
     import("@tauri-apps/api/app")
@@ -672,7 +672,7 @@ export default function Settings() {
         <Row
           icon={<Layers size={14} className="text-accent" />}
           title={t("settings.appVersion")}
-          value={`v${appVersion}`}
+          value={appVersion ? `v${appVersion}` : "—"}
           valueClass="font-mono text-gray-300"
         />
         <Row

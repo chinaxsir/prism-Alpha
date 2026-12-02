@@ -19,6 +19,16 @@ export const FEATURE_LABEL: Record<Feature, string> = {
 };
 
 let cachedMobile: boolean | null = null;
+let cachedDesktopOs: "macos" | "windows" | "linux" | null | undefined = undefined;
+
+/**
+ * 是否运行在 Tauri 原生 WebView 内（兼容 Tauri v2 的 __TAURI_INTERNALS__ 与 v1/withGlobalTauri 的 __TAURI__）。
+ */
+export function isTauriRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  const w = window as unknown as Record<string, unknown>;
+  return Boolean(w.__TAURI_INTERNALS__ || w.__TAURI__);
+}
 
 /**
  * 是否移动端。移动端额外提供 StoreKit / Google Play 购买入口；
@@ -52,4 +62,44 @@ export function isMobile(): boolean {
     cachedMobile = false;
   }
   return cachedMobile;
+}
+
+/**
+ * 是否桌面端 Tauri 运行环境（macOS / Windows / Linux）。
+ * iOS / iPadOS / Android 一律返回 false，确保桌面标题栏与窗口控制绝不渗入移动端。
+ */
+export function isDesktop(): boolean {
+  return isTauriRuntime() && !isMobile();
+}
+
+/**
+ * 桌面端操作系统类型；移动端或非 Tauri 环境一律返回 null。
+ */
+export function getDesktopOs(): "macos" | "windows" | "linux" | null {
+  if (!isDesktop()) return null;
+  if (cachedDesktopOs !== undefined) return cachedDesktopOs;
+  try {
+    const p = platform();
+    if (p === "macos" || p === "windows" || p === "linux") {
+      cachedDesktopOs = p;
+      return cachedDesktopOs;
+    }
+  } catch {
+    // fallback to userAgent below
+  }
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  if (/Macintosh|Mac OS X/i.test(ua)) {
+    cachedDesktopOs = "macos";
+  } else if (/Windows/i.test(ua)) {
+    cachedDesktopOs = "windows";
+  } else if (/Linux/i.test(ua)) {
+    cachedDesktopOs = "linux";
+  } else {
+    cachedDesktopOs = null;
+  }
+  return cachedDesktopOs;
+}
+
+export function isMacOS(): boolean {
+  return getDesktopOs() === "macos";
 }

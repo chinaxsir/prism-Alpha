@@ -1493,6 +1493,11 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
             .spawn();
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+        return Ok(());
+    }
     #[allow(unreachable_code)]
     Ok(())
 }

@@ -44,7 +44,7 @@ import {
   type GoLanSettings,
   type ProbeProgress,
 } from "@/api/ipc";
-import { isMobile } from "@/pro/gating";
+import { isDesktop, isMobile } from "@/pro/gating";
 
 export default function App() {
   const { t } = useTranslation();
@@ -531,7 +531,13 @@ export default function App() {
       )}
       <div className="flex flex-1 overflow-hidden">
         <Sidebar />
-        <main className="w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
+        <main
+          className={
+            isDesktop()
+              ? "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
+              : "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+          }
+        >
           {/* APP-5 任务1：全局常驻横幅已移除。到期/解绑提示仅在激活 Pro 弹窗
               与设置 → PRISM PRO 激活区内展示，平时界面保持清爽。 */}
           <Suspense fallback={<div className="flex-1" />}>

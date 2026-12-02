@@ -8,35 +8,29 @@ use std::process::Command;
 
 use super::ProxyBackup;
 
-/// 获取所有活跃网络服务名称（如 Wi-Fi、Ethernet）
+/// 解析 `networksetup -listallnetworkservices` 输出，跳过首行说明与 `*` 开头已禁用服务
+fn parse_network_services(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('*'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 获取所有已启用的网络服务名称（如 Wi-Fi、Ethernet），自动过滤已禁用服务
 fn network_services() -> Vec<String> {
     let Ok(output) = Command::new("networksetup")
-        .arg("-listnetworkserviceorder")
+        .arg("-listallnetworkservices")
         .output()
     else {
         return vec![];
     };
-
-    let text = String::from_utf8_lossy(&output.stdout);
-
-    text.lines()
-        .filter_map(|line| {
-            // 形如：(1) Wi-Fi
-            let bytes = line.trim_start().as_bytes();
-            if bytes.first() != Some(&b'(') {
-                return None;
-            }
-            let close = line.find(')')?;
-            // ") " 之后到行尾
-            let name = line[close + 1..].trim();
-            // 过滤硬件端口说明行（它们以 '(' 开头但不以序号开头的情况已被排除）
-            if name.is_empty() || name.starts_with('(') {
-                return None;
-            }
-            Some(name.to_string())
-        })
-        .collect()
+    parse_network_services(&String::from_utf8_lossy(&output.stdout))
 }
+
+/// 仅绕行本机回环与 mDNS，绝不绕行私有内网段，确保 Go Lan 内网穿透正常走代理内核
+const BYPASS_DOMAINS: [&str; 4] = ["127.0.0.1", "localhost", "::1", "*.local"];
 
 fn run_networksetup(args: &[&str]) -> io::Result<()> {
     let status = Command::new("networksetup").args(args).status()?;
@@ -90,20 +84,39 @@ pub fn get_system_proxy() -> io::Result<ProxyBackup> {
 
 pub fn set_system_proxy(host: &str, port: u16) -> io::Result<()> {
     let port = port.to_string();
+    let services = network_services();
+    let mut succeeded = 0usize;
+    let mut last_err: Option<io::Error> = None;
 
-    for service in network_services() {
-        run_networksetup(&["-setwebproxy", &service, host, &port])?;
-        run_networksetup(&["-setsecurewebproxy", &service, host, &port])?;
-        run_networksetup(&["-setsocksfirewallproxy", &service, host, &port])?;
+    for service in services {
+        let r1 = run_networksetup(&["-setwebproxy", &service, host, &port]);
+        let r2 = run_networksetup(&["-setsecurewebproxy", &service, host, &port]);
+        let r3 = run_networksetup(&["-setsocksfirewallproxy", &service, host, &port]);
+        let mut bypass_args = vec!["-setproxybypassdomains", service.as_str()];
+        bypass_args.extend_from_slice(&BYPASS_DOMAINS);
+        let _ = run_networksetup(&bypass_args);
+        match r1.and(r2).and(r3) {
+            Ok(()) => succeeded += 1,
+            Err(e) => {
+                tracing::warn!("macOS set_system_proxy skipped service '{service}': {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+    if succeeded == 0 {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
     }
     Ok(())
 }
 
 pub fn clear_system_proxy() -> io::Result<()> {
+    // 逐个清理全部启用网卡，绝不因某个虚拟网卡失败中断 Wi-Fi/Ethernet 清理（防退出后断网）
     for service in network_services() {
-        run_networksetup(&["-setwebproxystate", &service, "off"])?;
-        run_networksetup(&["-setsecurewebproxystate", &service, "off"])?;
-        run_networksetup(&["-setsocksfirewallproxystate", &service, "off"])?;
+        let _ = run_networksetup(&["-setwebproxystate", &service, "off"]);
+        let _ = run_networksetup(&["-setsecurewebproxystate", &service, "off"]);
+        let _ = run_networksetup(&["-setsocksfirewallproxystate", &service, "off"]);
     }
     Ok(())
 }
@@ -161,4 +174,22 @@ pub fn set_auto_start(enabled: bool) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_network_services;
+
+    #[test]
+    fn test_parse_network_services_skips_header_and_disabled() {
+        let sample = "An asterisk (*) denotes that a network service is disabled.\n\
+                      Wi-Fi\n\
+                      *Thunderbolt Bridge\n\
+                      USB 10/100/1000 LAN\n\
+                      *iPhone USB\n";
+        assert_eq!(
+            parse_network_services(sample),
+            vec!["Wi-Fi".to_string(), "USB 10/100/1000 LAN".to_string()]
+        );
+    }
 }
