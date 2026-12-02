@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ClipboardPaste, Home, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { CheckCircle2, ClipboardPaste, Home, Plus, RotateCcw, Trash2, X, XCircle } from "lucide-react";
 import { toast } from "@/components/ui/Toast";
 import Switch from "@/components/ui/Switch";
 import { useCoreStore } from "@/stores/core";
@@ -245,6 +245,10 @@ export default function GoLanModal({ open, onClose }: Props) {
   const [status, setStatus] = useState<GoLanStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [pasteBuf, setPasteBuf] = useState("");
   // 【APP-4 任务4】内联黄色提示（替代遮挡状态栏的顶部 Toast 报错）
   const [pasteHint, setPasteHint] = useState("");
@@ -270,6 +274,7 @@ export default function GoLanModal({ open, onClose }: Props) {
     (document.activeElement as HTMLElement | null)?.blur();
     probeSeqRef.current += 1;
     setProbing(false);
+    setSyncFeedback(null);
     setPasteBuf("");
     setPasteHint("");
     setProbeMsg("");
@@ -460,6 +465,7 @@ export default function GoLanModal({ open, onClose }: Props) {
     if (!open) {
       prevIsOpenRef.current = false;
       userMutatedRef.current = false;
+      setSyncFeedback(null);
       return;
     }
     if (prevIsOpenRef.current) return;
@@ -544,6 +550,13 @@ export default function GoLanModal({ open, onClose }: Props) {
 
   const patch = (p: Partial<GoLanForm>) => {
     userMutatedRef.current = true;
+    if (
+      p.managedServer !== undefined ||
+      p.deviceCode !== undefined ||
+      p.mode !== undefined
+    ) {
+      setSyncFeedback(null);
+    }
     setForm((f) => ({ ...f, ...p }));
   };
 
@@ -623,11 +636,14 @@ export default function GoLanModal({ open, onClose }: Props) {
   const handleSyncManaged = async () => {
     const code = cleanInput(form.deviceCode);
     if (!code) {
-      toast.error(t("goLan.errDeviceCodeRequired"));
+      const msg = t("goLan.errDeviceCodeRequired");
+      setSyncFeedback({ ok: false, message: msg });
+      toast.error(msg);
       return;
     }
     userMutatedRef.current = true;
     const server = cleanInput(form.managedServer) || MANAGED_SERVER_DEFAULT;
+    setSyncFeedback(null);
     setSyncing(true);
     try {
       const s = await invokeWithTimeout(
@@ -660,9 +676,13 @@ export default function GoLanModal({ open, onClose }: Props) {
           () => null,
         ),
       );
-      toast.success(t("goLan.syncSuccess"));
+      const okMsg = t("goLan.syncSuccess");
+      setSyncFeedback({ ok: true, message: okMsg });
+      toast.success(okMsg);
     } catch (e) {
-      toast.error(String(e));
+      const errMsg = String(e).replace(/^Error:\s*/i, "").trim() || String(e);
+      setSyncFeedback({ ok: false, message: errMsg });
+      toast.error(errMsg);
     } finally {
       setSyncing(false);
     }
@@ -1290,6 +1310,27 @@ export default function GoLanModal({ open, onClose }: Props) {
             >
               {syncing ? t("goLan.syncing") : t("goLan.syncNow")}
             </button>
+            {syncFeedback && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={clsx(
+                  "flex items-start gap-1.5 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed break-words",
+                  syncFeedback.ok
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                    : "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400",
+                )}
+              >
+                {syncFeedback.ok ? (
+                  <CheckCircle2 size={14} className="mt-0.5 shrink-0" />
+                ) : (
+                  <XCircle size={14} className="mt-0.5 shrink-0" />
+                )}
+                <span className="min-w-0 flex-1 whitespace-pre-wrap">
+                  {syncFeedback.message}
+                </span>
+              </div>
+            )}
           </>
         )}
 

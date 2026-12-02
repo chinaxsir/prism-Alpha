@@ -17,24 +17,24 @@ const zh: Record<string, string> = {
     "检测逐节点进行，结果会实时刷新到列表中；检测期间可继续浏览「全部」节点。",
   "proxies.proto.direct": "直连",
   "proxies.proto.block": "阻断",
-  "proxies.goAim.guard": "请先激活 Pro 授权以使用 Go AIM 智能筛选与检测",
+  "proxies.goAim.guard": "请先激活 Pro 授权以使用 Go Aim 智能筛选与检测",
   "proxies.autoSelected": "已自动选择延迟最低节点：{name}",
   "proxies.err.noMainGroup": "未找到主选择组，请先启动内核",
   "proxies.err.noNodesToTest": "当前没有可测速的节点",
   "proxies.err.testFailed": "测速失败：{error}",
   "proxies.err.coreNotRunningProbe": "内核未运行，无法探测",
-  "proxies.goAim.probeStarted": "Go AIM 探测已启动，结果将实时更新",
-  "proxies.aimBanner.running": "Go AIM 正在检测中（{done}/{total}），结果实时更新…",
-  "proxies.aimBanner.runningSolo": "Go AIM 正在检测中，结果实时更新…",
-  "proxies.aimBanner.done": "Go AIM 检测已完成，已自动优选最佳节点：{name}",
-  "proxies.aimBanner.doneNoNode": "Go AIM 检测已完成，本轮未找到可用节点",
+  "proxies.goAim.probeStarted": "Go Aim 探测已启动，结果将实时更新",
+  "proxies.aimBanner.running": "Go Aim 正在检测中（{done}/{total}），结果实时更新…",
+  "proxies.aimBanner.runningSolo": "Go Aim 正在检测中，结果实时更新…",
+  "proxies.aimBanner.done": "Go Aim 检测已完成，已自动优选最佳节点：{name}",
+  "proxies.aimBanner.doneNoNode": "Go Aim 检测已完成，本轮未找到可用节点",
   "proxies.empty.noNodes": "暂无节点",
   "proxies.empty.noNodesDesc":
     "请导入订阅或更新已导入的订阅；启动内核后可在此测速、切换节点。",
   "proxies.manageSub": "管理订阅",
   "proxies.goDashboard": "前往仪表盘启动",
   "proxies.goAim.lockedTip": "Pro 功能：激活授权后可用",
-  "proxies.goAim.probeTip": "运行 Go AIM 解锁探测（AI / 流媒体）",
+  "proxies.goAim.probeTip": "运行 Go Aim 解锁探测（AI / 流媒体）",
   "proxies.goAim.probeNeedCore": "启动内核后可探测",
   "proxies.goAim.detect": "AIM检测",
   "proxies.searchNodes": "搜索节点…",
@@ -57,8 +57,8 @@ const zh: Record<string, string> = {
   "proxies.progress.aimTesting": "AIM 检测中 {done}/{total} ({percent}%)",
   "proxies.progress.aimIdle": "AIM {aim}/{total} 个节点",
   "proxies.progress.nodesIdle": "{tested}/{total} 节点已测速",
-  "proxies.progress.aimChip": "Go AIM · {done}/{total} ({percent}%)",
-  "proxies.progress.goAimIdle": "Go AIM ({aim}/{total})",
+  "proxies.progress.aimChip": "Go Aim · {done}/{total} ({percent}%)",
+  "proxies.progress.goAimIdle": "Go Aim ({aim}/{total})",
   // 【APP56 任务1.2】蓝框 / 绿框状态文案与上下两行进度条
   "proxies.kernelRunning": "内核运行中",
   "proxies.kernelStoppedPreview": "内核未运行 (预览模式)",
@@ -345,7 +345,7 @@ const zh: Record<string, string> = {
     "为局域网设备配置本地域名解析（如 printer.lan），仅影响本机 Host，不改变代理路由",
 
   // ---- 【APP71】Go AIM 双阶段看板 / 单节点详情 ----
-  "proxies.aimBoard.start": "Go AIM 启动中…",
+  "proxies.aimBoard.start": "Go Aim 启动中…",
   "proxies.aimBoard.screen": "阶段一 · 极速存活快筛",
   "proxies.aimBoard.deep": "阶段二 · 7 平台深度探测",
   "proxies.aimBoard.finished": "检测完成",
@@ -386,7 +386,7 @@ const en: Record<string, string> = {
   "proxies.proto.direct": "Direct",
   "proxies.proto.block": "Block",
   "proxies.goAim.guard":
-    "Please activate Pro to use Go AIM smart filtering and probing",
+    "Please activate Pro to use Go Aim smart filtering and probing",
   "proxies.autoSelected": "Auto-selected the lowest-latency node: {name}",
   "proxies.err.noMainGroup":
     "Main selector group not found, please start the core first",
@@ -394,22 +394,22 @@ const en: Record<string, string> = {
   "proxies.err.testFailed": "Speed test failed: {error}",
   "proxies.err.coreNotRunningProbe": "Core is not running, cannot probe",
   "proxies.goAim.probeStarted":
-    "Go AIM probe started, results will update in real time",
+    "Go Aim probe started, results will update in real time",
   "proxies.aimBanner.running":
-    "Go AIM is probing ({done}/{total}), results update in real time…",
+    "Go Aim is probing ({done}/{total}), results update in real time…",
   "proxies.aimBanner.runningSolo":
-    "Go AIM is probing, results update in real time…",
+    "Go Aim is probing, results update in real time…",
   "proxies.aimBanner.done":
-    "Go AIM finished — best node selected automatically: {name}",
+    "Go Aim finished — best node selected automatically: {name}",
   "proxies.aimBanner.doneNoNode":
-    "Go AIM finished — no usable node found in this round",
+    "Go Aim finished — no usable node found in this round",
   "proxies.empty.noNodes": "No nodes",
   "proxies.empty.noNodesDesc":
     "Import a subscription or update existing ones; once the core is running you can speed-test and switch nodes here.",
   "proxies.manageSub": "Manage Subscriptions",
   "proxies.goDashboard": "Go to Dashboard to start",
   "proxies.goAim.lockedTip": "Pro feature: available after activation",
-  "proxies.goAim.probeTip": "Run Go AIM unlock probe (AI / streaming)",
+  "proxies.goAim.probeTip": "Run Go Aim unlock probe (AI / streaming)",
   "proxies.goAim.probeNeedCore": "Probe available after starting the core",
   "proxies.goAim.detect": "AIM Probe",
   "proxies.searchNodes": "Search nodes…",
@@ -434,8 +434,8 @@ const en: Record<string, string> = {
   "proxies.progress.aimTesting": "AIM {done}/{total} ({percent}%)",
   "proxies.progress.aimIdle": "AIM {aim}/{total} nodes",
   "proxies.progress.nodesIdle": "{tested}/{total} nodes tested",
-  "proxies.progress.aimChip": "Go AIM · {done}/{total} ({percent}%)",
-  "proxies.progress.goAimIdle": "Go AIM ({aim}/{total})",
+  "proxies.progress.aimChip": "Go Aim · {done}/{total} ({percent}%)",
+  "proxies.progress.goAimIdle": "Go Aim ({aim}/{total})",
   // 【APP56 任务1.2】Status text and two-line progress area
   "proxies.kernelRunning": "Kernel Running",
   "proxies.kernelStoppedPreview": "Kernel Stopped (Preview)",
@@ -741,7 +741,7 @@ const en: Record<string, string> = {
     "Map local domains for LAN devices (e.g. printer.lan); affects local host resolution only, not proxy routing",
 
   // ---- 【APP71】Go AIM dual-phase board / node detail ----
-  "proxies.aimBoard.start": "Go AIM starting…",
+  "proxies.aimBoard.start": "Go Aim starting…",
   "proxies.aimBoard.screen": "Phase 1 · Fast alive screening",
   "proxies.aimBoard.deep": "Phase 2 · 7-platform deep probe",
   "proxies.aimBoard.finished": "Completed",

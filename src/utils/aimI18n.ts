@@ -309,11 +309,11 @@ const EXACT_AIM_ZH_TO_EN: Array<[string, string]> = [
   ["首跳正常重定向", "Normal first-hop redirect"],
   [
     "Go AIM 功能未启用，请先在仪表盘开启",
-    "Go AIM is disabled. Please enable it on the Dashboard first.",
+    "Go Aim is disabled. Please enable it on the Dashboard first.",
   ],
   [
     "已有 Go AIM 检测任务在运行，请稍候",
-    "A Go AIM probe is already running, please wait",
+    "A Go Aim probe is already running, please wait",
   ],
   [
     "本轮 0 个节点存活，探测结束（可能节点全部失效或网络不可用）",
@@ -321,14 +321,14 @@ const EXACT_AIM_ZH_TO_EN: Array<[string, string]> = [
   ],
   [
     "探测中止（Go AIM 已关闭、VPN 已停止或订阅已变更）",
-    "Probe cancelled (Go AIM disabled, VPN stopped, or subscription changed)",
+    "Probe cancelled (Go Aim disabled, VPN stopped, or subscription changed)",
   ],
   ["阶段1 快筛后无存活节点", "No alive nodes after Stage 1 screening"],
   ["节点列表为空，请先刷新订阅", "Node list is empty; please refresh subscriptions first"],
   ["节点列表为空，无可探测节点", "Node list is empty; no nodes to probe"],
   ["全部探针客户端构建失败", "Failed to initialize probe clients"],
-  ["Go AIM 检测已中止", "Go AIM probe cancelled"],
-  ["Go AIM 检测已启动", "Go AIM probe started"],
+  ["Go AIM 检测已中止", "Go Aim probe cancelled"],
+  ["Go AIM 检测已启动", "Go Aim probe started"],
   ["当前未连接 VPN，仅完成真实延迟测速；AI / 流媒体解锁需经隧道验证，请先启动代理后重新检测", "VPN not connected — only latency tested. Start VPN and re-probe to verify AI & streaming unlock."],
   ["无明确证据", "No clear evidence"],
   ["代理不可用", "Proxy Unavailable"],
@@ -473,7 +473,8 @@ export function translateAimText(
         /^(节点「[^」]+」完成检测[：:]\s*)([A-Z_]+)$/,
         (_, prefix: string, st: string) =>
           `${prefix}${formatAimOverallStatus(st, "zh")}`,
-      );
+      )
+      .replace(/\bGo AIM\b/g, "Go Aim");
   }
 
   let out = input;

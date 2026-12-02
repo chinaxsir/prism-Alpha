@@ -125,7 +125,8 @@ export function translateBackendMessage(
   raw: string | null | undefined,
   lang: ResolvedLang,
 ): string {
-  if (!raw || lang !== "en") return raw ?? "";
+  if (!raw) return "";
+  if (lang !== "en") return raw.replace(/\bGo AIM\b/g, "Go Aim");
   const replacements: Array<[string, string]> = [
     ["尚未导入订阅：请先在「订阅」页添加订阅", "No subscription imported: Please add a subscription on the 'Subs' page first"],
     ["请先在「订阅」页添加订阅", "Please add a subscription on the 'Subs' page first"],
@@ -141,7 +142,7 @@ export function translateBackendMessage(
     ["本地代理端口未就绪", "Local proxy port is not ready"],
     ["请先启动代理以执行真实隧道 AI/流媒体解锁验证", "Please start the proxy first to run real-tunnel AI & streaming verification"],
     ["所有候选节点快筛均超时不可达", "All candidate nodes timed out during fast screening"],
-    ["已有 Go AIM 检测任务在运行，请稍候", "A Go AIM inspection task is already running, please wait"],
+    ["已有 Go AIM 检测任务在运行，请稍候", "A Go Aim inspection task is already running, please wait"],
     ["该内测授权已绑定其他设备", "This license is already bound to another device"],
     ["License Key 与邮箱不匹配，或授权已失效", "License Key does not match email, or license has expired"],
     ["激活失败", "Activation failed"],
