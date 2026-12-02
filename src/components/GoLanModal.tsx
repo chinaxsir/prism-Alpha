@@ -885,7 +885,7 @@ export default function GoLanModal({ open, onClose }: Props) {
               <span>{t("goLan.clearCurrent")}</span>
             </button>
           </div>
-          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto touch-pan-x pb-0.5">
             {profiles.map((p) => {
               // 【APP55 任务3 / APP57 任务1.3】多隧道精准直连：只读本档案
               // 自身的直连结果，兼容 id / 名称双键，禁止全局状态串染

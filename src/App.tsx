@@ -519,7 +519,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex flex-col h-screen bg-surface text-gray-200 overflow-hidden">
+    <div className="flex flex-col h-full bg-surface text-gray-200 overflow-hidden">
       <TitleBar />
       {/* 移动端顶部状态栏独立安全区（ipa-8）：占位条固定不滚动，页面标题
           不会与系统时间/信号栏重叠，滚动时内容也不会穿透到状态栏下方 */}
@@ -529,13 +529,13 @@ export default function App() {
           style={{ height: "max(env(safe-area-inset-top, 0px), 48px)" }}
         />
       )}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         <Sidebar />
         <main
           className={
             isDesktop()
-              ? "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
-              : "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+              ? "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-contain [-webkit-overflow-scrolling:touch] box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
+              : "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-contain [-webkit-overflow-scrolling:touch] box-border px-4 pt-3 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
           }
         >
           {/* APP-5 任务1：全局常驻横幅已移除。到期/解绑提示仅在激活 Pro 弹窗

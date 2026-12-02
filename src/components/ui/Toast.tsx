@@ -48,7 +48,8 @@ export default function ToastViewport() {
 
   return (
     // 【APP-4 任务4.2】顶部安全区偏移：iPhone 刘海屏/灵动岛下不遮挡状态栏
-    <div className="fixed top-[calc(env(safe-area-inset-top,24px)+12px)] inset-x-4 md:inset-x-auto md:right-4 md:w-80 z-[1100] space-y-2">
+    // pointer-events-none 确保空容器或空白缝隙绝不阻挡页面触摸滚动
+    <div className="pointer-events-none fixed top-[calc(env(safe-area-inset-top,24px)+12px)] inset-x-4 md:inset-x-auto md:right-4 md:w-80 z-[1100] space-y-2">
       {/* 【APP21 任务1】渲染层双保险：空消息绝不渲染（防历史脏数据入队） */}
       {toasts
         .filter((t) => t.message.trim().length > 0)
@@ -81,7 +82,7 @@ function ToastCard({ item }: { item: ToastItem }) {
   return (
     <div
       className={clsx(
-        "flex items-start gap-2 rounded-lg border px-4 py-3 text-sm shadow-lg transition-all duration-200",
+        "pointer-events-auto flex items-start gap-2 rounded-lg border px-4 py-3 text-sm shadow-lg transition-all duration-200",
         success
           ? "border-accent/50 bg-surface-card"
           : info

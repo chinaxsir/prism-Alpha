@@ -363,7 +363,7 @@ export default function Settings() {
   const runModes = MODES.filter((m) => (mobile ? m.key === "tun" : true));
 
   return (
-    <div className="space-y-5 max-w-3xl">
+    <div className="w-full max-w-3xl shrink-0 space-y-5 pb-4 touch-pan-y">
       <div className="flex items-center justify-between">
         <h1 className="text-[22px] font-bold tracking-tight">{t("settings.title")}</h1>
         {/* 【APP45 任务3】全量自动保存：彻底移除右上角「保存」按钮，
@@ -439,7 +439,7 @@ export default function Settings() {
                 key={m.key}
                 onClick={() => chooseMode(m.key)}
                 disabled={disabled}
-                className={`w-full text-left disabled:opacity-60 ${
+                className={`w-full touch-pan-y text-left disabled:opacity-60 ${
                   m.key === "tun" && tunGated ? "opacity-50 cursor-not-allowed" : ""
                 }`}
               >
@@ -479,12 +479,12 @@ export default function Settings() {
 
       {/* 本地入站 */}
       <SettingsGroup title={t("settings.inbound")} icon={<Network size={18} />} iconColor="text-surge-teal">
-        <div className="flex items-center justify-between overflow-hidden px-3 py-3 border-b border-border">
-          <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border touch-pan-y">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <RowIcon><Network size={16} className="text-gray-400" /></RowIcon>
-            <div>
-              <div className="text-sm">{t("settings.mixedPort")}</div>
-              <div className="text-[11px] text-gray-500">{t("settings.mixedPortDesc")}</div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm truncate">{t("settings.mixedPort")}</div>
+              <div className="text-[11px] text-gray-500 truncate">{t("settings.mixedPortDesc")}</div>
             </div>
           </div>
           <input
@@ -494,10 +494,11 @@ export default function Settings() {
             value={portDraft ?? String(form.mixedPort)}
             onChange={(e) => setPortDraft(e.target.value)}
             onBlur={commitPort}
+            onWheel={(e) => (e.currentTarget as HTMLInputElement).blur()}
             onKeyDown={(e) => {
               if (e.key === "Enter") (e.target as HTMLInputElement).blur();
             }}
-            className="w-24 px-3 py-1.5 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm text-right"
+            className="w-24 shrink-0 px-3 py-1.5 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm text-right"
           />
         </div>
         <ToggleRow
@@ -535,7 +536,7 @@ export default function Settings() {
           与下方各设置板块完全一致（浅色主题下同为白色卡片） */}
       <div
         id="go-lan-card"
-        className="rounded-xl border border-border bg-surface-card px-4 py-3 flex items-center justify-between gap-3"
+        className="rounded-xl border border-border bg-surface-card px-4 py-3 flex items-center justify-between gap-3 touch-pan-y"
       >
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -697,7 +698,7 @@ export default function Settings() {
               boxShadow: "none",
               outline: "none",
             }}
-            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left last:border-0 hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+            className="flex w-full touch-pan-y select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left last:border-0 hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
           >
             <div className="flex items-center gap-3 flex-1 min-w-0">
               <RowIcon>
@@ -769,7 +770,7 @@ export default function Settings() {
         <button
           type="button"
           onClick={() => setProManageOpen(true)}
-          className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-emerald-500/30"
+          className="flex w-full touch-pan-y items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-emerald-500/30"
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
@@ -903,7 +904,7 @@ function SettingsGroup({
           {desc}
         </p>
       )}
-      <div className="card-sheen rounded-xl bg-surface-card border border-border overflow-hidden">
+      <div className="card-sheen rounded-xl bg-surface-card border border-border overflow-clip">
         {children}
       </div>
     </section>
@@ -912,7 +913,7 @@ function SettingsGroup({
 
 function RowIcon({ children }: { children: React.ReactNode }) {
   return (
-    <span className="flex h-7 w-7 items-center justify-center rounded-md bg-glass">
+    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-glass">
       {children}
     </span>
   );
@@ -934,7 +935,7 @@ function Row({
   chevron?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 overflow-hidden px-3 py-3 border-b border-border last:border-0">
+    <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border last:border-0 touch-pan-y">
       <div className="flex items-center gap-3 flex-1 min-w-0">
         <span
           className={clsx(
@@ -968,14 +969,14 @@ function ToggleRow({
   onChange: (v: boolean) => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 overflow-hidden px-3 py-3 border-b border-border last:border-0">
+    <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border last:border-0 touch-pan-y">
       <div className="flex items-center gap-3 flex-1 min-w-0">
         {icon && (
           <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-glass">
             {icon}
           </span>
         )}
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="text-sm truncate">{title}</div>
           <div className="text-[11px] text-gray-500 truncate">{desc}</div>
         </div>
