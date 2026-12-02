@@ -49,7 +49,7 @@ export default function Switch({
       disabled={disabled}
       onClick={() => !disabled && onChange?.(!checked)}
       style={{ WebkitAppearance: "none", padding: 0 }}
-      className={`inline-flex shrink-0 touch-pan-y items-center justify-center border-0 bg-transparent align-middle focus:outline-none ${
+      className={`inline-flex shrink-0 items-center justify-center border-0 bg-transparent align-middle focus:outline-none ${
         disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
       }`}
     >
@@ -59,7 +59,7 @@ export default function Switch({
         viewBox="0 0 44 24"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
-        className="block shrink-0 rounded-lg"
+        className="block shrink-0 overflow-hidden rounded-lg"
       >
         {/* 圆角矩形轨道 */}
         <rect

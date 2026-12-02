@@ -51,6 +51,11 @@ import { isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { useTranslation } from "@/i18n";
+import {
+  clampScrollTop,
+  shouldPreventTouchOverscroll,
+  shouldPreventWheelOverscroll,
+} from "@/utils/settingsScrollBounds";
 import clsx from "clsx";
 
 /// 【APP58 任务2.2 / APP59 任务2.1】关于帮助：官方入口（全部走原生打开，
@@ -168,6 +173,86 @@ export default function Settings() {
   const themePref = usePrefsStore((s) => s.theme);
   const setLanguage = usePrefsStore((s) => s.setLanguage);
   const setThemePref = usePrefsStore((s) => s.setTheme);
+
+  // 仅作用于设置页自身的独立滚动容器：
+  // - 向下滑最多到「设置」刚好贴住顶部可视边缘（scrollTop = 0）；
+  // - 向上滑最多到「Prism Pro」刚好贴住底部可视边缘（scrollTop = maxScroll）；
+  // - 零全局容器改动，绝不影响其他页面或窗口切换。
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const mainEl = el.closest("main");
+    if (mainEl && mainEl.scrollTop !== 0) {
+      mainEl.scrollTop = 0;
+    }
+
+    let lastTouchX: number | null = null;
+    let lastTouchY: number | null = null;
+
+    const clampNow = () => {
+      const clamped = clampScrollTop(el.scrollTop, el.scrollHeight, el.clientHeight);
+      if (el.scrollTop !== clamped) {
+        el.scrollTop = clamped;
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 1) {
+        lastTouchX = e.touches[0].clientX;
+        lastTouchY = e.touches[0].clientY;
+      } else {
+        lastTouchX = null;
+        lastTouchY = null;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || lastTouchX === null || lastTouchY === null) return;
+      const curX = e.touches[0].clientX;
+      const curY = e.touches[0].clientY;
+      const dx = curX - lastTouchX;
+      const dy = curY - lastTouchY;
+      lastTouchX = curX;
+      lastTouchY = curY;
+
+      // 水平手势（如系统边缘返回）一律放行，绝不干扰日常操作逻辑
+      if (Math.abs(dx) > Math.abs(dy)) return;
+
+      if (shouldPreventTouchOverscroll(el.scrollTop, el.scrollHeight, el.clientHeight, dy)) {
+        if (e.cancelable) e.preventDefault();
+      }
+    };
+
+    const onTouchEnd = () => {
+      lastTouchX = null;
+      lastTouchY = null;
+      clampNow();
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (shouldPreventWheelOverscroll(el.scrollTop, el.scrollHeight, el.clientHeight, e.deltaY)) {
+        if (e.cancelable) e.preventDefault();
+      }
+    };
+
+    el.addEventListener("scroll", clampNow, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
+
+    return () => {
+      el.removeEventListener("scroll", clampNow);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   // ipa-8：仪表盘 Go Lan 卡片「配置」跳转锚点——进入设置页后滚动定位到回家网络卡片
   const [searchParams] = useSearchParams();
@@ -363,7 +448,12 @@ export default function Settings() {
   const runModes = MODES.filter((m) => (mobile ? m.key === "tun" : true));
 
   return (
-    <div className="w-full max-w-3xl shrink-0 space-y-5 pb-4 touch-pan-y">
+    <>
+      <div
+        ref={scrollRef}
+        className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-none"
+      >
+        <div className="space-y-5 max-w-3xl">
       <div className="flex items-center justify-between">
         <h1 className="text-[22px] font-bold tracking-tight">{t("settings.title")}</h1>
         {/* 【APP45 任务3】全量自动保存：彻底移除右上角「保存」按钮，
@@ -439,7 +529,7 @@ export default function Settings() {
                 key={m.key}
                 onClick={() => chooseMode(m.key)}
                 disabled={disabled}
-                className={`w-full touch-pan-y text-left disabled:opacity-60 ${
+                className={`w-full text-left disabled:opacity-60 ${
                   m.key === "tun" && tunGated ? "opacity-50 cursor-not-allowed" : ""
                 }`}
               >
@@ -479,12 +569,12 @@ export default function Settings() {
 
       {/* 本地入站 */}
       <SettingsGroup title={t("settings.inbound")} icon={<Network size={18} />} iconColor="text-surge-teal">
-        <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border touch-pan-y">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+        <div className="flex items-center justify-between overflow-hidden px-3 py-3 border-b border-border">
+          <div className="flex items-center gap-3">
             <RowIcon><Network size={16} className="text-gray-400" /></RowIcon>
-            <div className="min-w-0 flex-1">
-              <div className="text-sm truncate">{t("settings.mixedPort")}</div>
-              <div className="text-[11px] text-gray-500 truncate">{t("settings.mixedPortDesc")}</div>
+            <div>
+              <div className="text-sm">{t("settings.mixedPort")}</div>
+              <div className="text-[11px] text-gray-500">{t("settings.mixedPortDesc")}</div>
             </div>
           </div>
           <input
@@ -498,7 +588,7 @@ export default function Settings() {
             onKeyDown={(e) => {
               if (e.key === "Enter") (e.target as HTMLInputElement).blur();
             }}
-            className="w-24 shrink-0 px-3 py-1.5 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm text-right"
+            className="w-24 px-3 py-1.5 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm text-right"
           />
         </div>
         <ToggleRow
@@ -536,7 +626,7 @@ export default function Settings() {
           与下方各设置板块完全一致（浅色主题下同为白色卡片） */}
       <div
         id="go-lan-card"
-        className="rounded-xl border border-border bg-surface-card px-4 py-3 flex items-center justify-between gap-3 touch-pan-y"
+        className="rounded-xl border border-border bg-surface-card px-4 py-3 flex items-center justify-between gap-3"
       >
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -698,7 +788,7 @@ export default function Settings() {
               boxShadow: "none",
               outline: "none",
             }}
-            className="flex w-full touch-pan-y select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left last:border-0 hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left last:border-0 hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
           >
             <div className="flex items-center gap-3 flex-1 min-w-0">
               <RowIcon>
@@ -770,7 +860,7 @@ export default function Settings() {
         <button
           type="button"
           onClick={() => setProManageOpen(true)}
-          className="flex w-full touch-pan-y items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-emerald-500/30"
+          className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-emerald-500/30"
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
@@ -812,6 +902,8 @@ export default function Settings() {
       )}
 
       {/* 【APC5 任务2.1】反激活移除设置页入口，仅保留授权信息弹窗内单步按钮 */}
+        </div>
+      </div>
 
       <ActivateProModal
         open={showActivate}
@@ -829,7 +921,7 @@ export default function Settings() {
         open={proManageOpen}
         onClose={() => setProManageOpen(false)}
       />
-    </div>
+    </>
   );
 }
 
@@ -904,7 +996,7 @@ function SettingsGroup({
           {desc}
         </p>
       )}
-      <div className="card-sheen rounded-xl bg-surface-card border border-border overflow-clip">
+      <div className="card-sheen rounded-xl bg-surface-card border border-border overflow-hidden">
         {children}
       </div>
     </section>
@@ -913,7 +1005,7 @@ function SettingsGroup({
 
 function RowIcon({ children }: { children: React.ReactNode }) {
   return (
-    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-glass">
+    <span className="flex h-7 w-7 items-center justify-center rounded-md bg-glass">
       {children}
     </span>
   );
@@ -935,7 +1027,7 @@ function Row({
   chevron?: boolean;
 }) {
   return (
-    <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border last:border-0 touch-pan-y">
+    <div className="flex items-center justify-between gap-3 overflow-hidden px-3 py-3 border-b border-border last:border-0">
       <div className="flex items-center gap-3 flex-1 min-w-0">
         <span
           className={clsx(
@@ -969,14 +1061,14 @@ function ToggleRow({
   onChange: (v: boolean) => void;
 }) {
   return (
-    <div className="flex min-w-0 items-center justify-between gap-3 px-3 py-3 border-b border-border last:border-0 touch-pan-y">
+    <div className="flex items-center justify-between gap-3 overflow-hidden px-3 py-3 border-b border-border last:border-0">
       <div className="flex items-center gap-3 flex-1 min-w-0">
         {icon && (
           <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-glass">
             {icon}
           </span>
         )}
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0">
           <div className="text-sm truncate">{title}</div>
           <div className="text-[11px] text-gray-500 truncate">{desc}</div>
         </div>

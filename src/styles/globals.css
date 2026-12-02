@@ -117,10 +117,8 @@ html,
 body,
 #root {
   width: 100%;
-  height: 100%;
   max-width: 100vw;
   overflow-x: hidden;
-  overflow-x: clip;
 }
 
 /* Custom scrollbar for a more commercial app look */
@@ -154,11 +152,10 @@ body,
     display: none;
   }
 
-  /* 卡片内高光：右上角柔光渐变，深色下更立体（不遮挡交互；优先 overflow: clip 避免在 WebKit 中创建嵌套滚动容器干扰竖滑） */
+  /* 卡片内高光：右上角柔光渐变，深色下更立体（不遮挡交互） */
   .card-sheen {
     position: relative;
     overflow: hidden;
-    overflow: clip;
   }
   .card-sheen::before {
     content: "";
