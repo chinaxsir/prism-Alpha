@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -351,5 +352,180 @@ func TestMobileRelayBootstrapAutomaticP2PUpgrade(t *testing.T) {
 		// success!
 	case <-time.After(2 * time.Second):
 		t.Fatal("WG packet did not traverse upgraded direct P2P path")
+	}
+}
+
+func TestMobileDualPortSTUNAndBirthdayP2P(t *testing.T) {
+	if got := glClassifyNAT("106.80.7.97:36183", "106.80.7.97:36183"); got != glNatCone {
+		t.Fatalf("expected cone, got %q", got)
+	}
+	if got := glClassifyNAT("106.80.7.97:36183", "106.80.7.97:36186"); got != glNatSymmetricSeq {
+		t.Fatalf("expected symmetric_seq, got %q", got)
+	}
+	if got := glClassifyNAT("106.80.7.97:36183", "106.80.7.97:58999"); got != glNatSymmetric {
+		t.Fatalf("expected symmetric, got %q", got)
+	}
+
+	// Dual-port STUN reflection + Birthday Paradox (Mobile Symmetric -> Gateway Cone)
+	stun1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stun1.Close()
+	stun2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stun2.Close()
+
+	serveStun := func(c *net.UDPConn, repPort uint16) {
+		go func() {
+			buf := make([]byte, 128)
+			for {
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				n, src, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				if n == 44 && buf[3] == glPktStunReq {
+					resp := make([]byte, 19)
+					resp[0], resp[1], resp[2], resp[3] = 'P', 'L', 0x01, glPktStunResp
+					copy(resp[4:12], buf[20:28])
+					resp[12] = 4
+					copy(resp[13:17], net.IPv4(198, 51, 100, 7).To4())
+					resp[17] = byte(repPort >> 8)
+					resp[18] = byte(repPort)
+					_, _ = c.WriteToUDP(resp, src)
+				}
+			}
+		}()
+	}
+	serveStun(stun1, 36000)
+	serveStun(stun2, 54321) // Hard Symmetric NAT
+
+	stunTicket := make([]byte, 44)
+	stunTicket[0], stunTicket[1], stunTicket[2], stunTicket[3] = 'P', 'L', 0x01, glPktStunReq
+	var protectedCount atomic.Int32
+	tun, err := startMobileP2PTunnel(MobileP2PTunnelSpec{
+		Tag:             "go-lan-bday",
+		ProfileID:       "bday1",
+		SessionID:       "0a0b0c0d1a1b1c1d",
+		RelayUDPServer:  stun1.LocalAddr().String(),
+		StunTicket:      base64.RawURLEncoding.EncodeToString(stunTicket),
+		TransportPolicy: "auto",
+		TicketExpiresAt: time.Now().Unix() + 900,
+	}, func(_ int32) {
+		protectedCount.Add(1)
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.close()
+
+	tun.mu.Lock()
+	tun.stun2UDPAddr = stun2.LocalAddr().(*net.UDPAddr)
+	tun.mu.Unlock()
+	tun.startLoops()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tun.mu.RLock()
+		nat := tun.natType
+		tun.mu.RUnlock()
+		if nat == glNatSymmetric {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	tun.mu.RLock()
+	gotNat := tun.natType
+	tun.mu.RUnlock()
+	if gotNat != glNatSymmetric {
+		t.Fatalf("expected mobile NAT classification %q, got %q", glNatSymmetric, gotNat)
+	}
+
+	// Mock Cone gateway that ignores mobile's extV4 port and replies to one Birthday probe socket!
+	coneGW, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coneGW.Close()
+	extV4Port := tun.extV4.LocalAddr().(*net.UDPAddr).Port
+	gotBdayWG := make(chan bool, 1)
+
+	go func() {
+		buf := make([]byte, 2048)
+		var winPort int
+		for {
+			_ = coneGW.SetReadDeadline(time.Now().Add(4 * time.Second))
+			n, src, err := coneGW.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if src.Port == extV4Port {
+				continue // simulate Symmetric NAT blocking primary socket
+			}
+			if n >= 12 && buf[0] == 'P' && buf[1] == 'L' && buf[2] == 0x01 && buf[3] == glPktP2PPunch {
+				if winPort == 0 {
+					winPort = src.Port
+					ack := make([]byte, 12)
+					ack[0], ack[1], ack[2], ack[3] = 'P', 'L', 0x01, glPktP2PPunchOK
+					copy(ack[4:12], tun.sid[:])
+					_, _ = coneGW.WriteToUDP(ack, src)
+				}
+			} else if glIsLikelyWireGuard(buf[:n]) && src.Port == winPort {
+				_, _ = coneGW.WriteToUDP(buf[:n], src)
+				gotBdayWG <- true
+				return
+			}
+		}
+	}()
+
+	tun.handleDiscoMsg(&glDiscoMsg{
+		Stun:  coneGW.LocalAddr().String(),
+		Stun2: coneGW.LocalAddr().String(),
+		Nat:   glNatCone,
+		Reply: false,
+	})
+
+	deadline = time.Now().Add(3 * time.Second)
+	promoted := false
+	for time.Now().Before(deadline) {
+		tun.mu.RLock()
+		promoted = tun.directViaBday && tun.birthdayV4 != nil && tun.status.TransportMode == "p2p_udp"
+		tun.mu.RUnlock()
+		if promoted {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !promoted {
+		t.Fatal("expected mobile tunnel to promote birthdayV4 and switch to p2p_udp")
+	}
+
+	// Send WG packet via localWG and verify roundtrip via winning Birthday socket!
+	simWG, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer simWG.Close()
+	wgPkt := make([]byte, 48)
+	wgPkt[0] = 0x04
+	copy(wgPkt[16:], "MOBILE_BDAY_WG!!")
+	_, _ = simWG.WriteToUDP(wgPkt, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(tun.localPort)})
+
+	select {
+	case <-gotBdayWG:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WG packet did not traverse mobile Birthday winning socket")
+	}
+	_ = simWG.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rx := make([]byte, 128)
+	n, _, err := simWG.ReadFromUDP(rx)
+	if err != nil || string(rx[16:32]) != "MOBILE_BDAY_WG!!" || n != 48 {
+		t.Fatalf("unexpected birthday WG echo: n=%d err=%v", n, err)
+	}
+	if got := protectedCount.Load(); got < 10 {
+		t.Fatalf("expected protectFn invoked on mobile birthday probe sockets, got %d", got)
 	}
 }

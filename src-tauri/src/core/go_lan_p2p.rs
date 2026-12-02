@@ -54,10 +54,21 @@ pub const PKT_P2P_DISCO: u8 = 0x12;
 /// 打洞帧发送方角色标记（第 13 字节，向后兼容既有 `>= 12` 解析，物理杜绝同机/NAT 回环自打洞）
 pub const PUNCH_ROLE_CLIENT: u8 = 0x01;
 
+pub const NAT_CONE: &str = "cone";
+pub const NAT_SYMMETRIC_SEQ: &str = "symmetric_seq";
+pub const NAT_SYMMETRIC: &str = "symmetric";
+
+const BIRTHDAY_DESKTOP_SOCKETS: usize = 128;
+const BIRTHDAY_SPRAY_PER_WAVE: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiscoMsg {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stun: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stun2: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nat: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ipv6: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,7 +79,7 @@ pub struct DiscoMsg {
 
 pub fn build_disco_payload(msg: &DiscoMsg) -> Option<Vec<u8>> {
     let body = serde_json::to_vec(msg).ok()?;
-    if body.len() > 900 {
+    if body.len() > 740 {
         return None;
     }
     let mut out = Vec::with_capacity(4 + body.len());
@@ -76,6 +87,49 @@ pub fn build_disco_payload(msg: &DiscoMsg) -> Option<Vec<u8>> {
     out.push(PKT_P2P_DISCO);
     out.extend_from_slice(&body);
     Some(out)
+}
+
+/// 对比双端口 STUN（`:34780` 与 `:34782`）映射结果，识别 Cone / Sequential-Symmetric / Hard-Symmetric NAT。
+pub fn classify_nat(stun1: &str, stun2: &str) -> &'static str {
+    let (Some((h1, p1)), Some((h2, p2))) = (split_host_port(stun1), split_host_port(stun2)) else {
+        return "";
+    };
+    if h1 == h2 && p1 == p2 {
+        return NAT_CONE;
+    }
+    let diff = (p1 as i32 - p2 as i32).abs();
+    if h1 == h2 && diff <= 16 {
+        return NAT_SYMMETRIC_SEQ;
+    }
+    NAT_SYMMETRIC
+}
+
+fn is_symmetric_nat(nat: &str) -> bool {
+    nat == NAT_SYMMETRIC || nat == NAT_SYMMETRIC_SEQ
+}
+
+fn random_unique_ports(count: usize, exclude: u16) -> Vec<u16> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::with_capacity(count + 1);
+    if exclude > 0 {
+        seen.insert(exclude);
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut rb = [0u8; 512];
+    while out.len() < count {
+        rand::rngs::OsRng.fill_bytes(&mut rb);
+        for chunk in rb.chunks_exact(2) {
+            if out.len() >= count {
+                break;
+            }
+            let raw = u16::from_be_bytes([chunk[0], chunk[1]]) as usize;
+            let port = (1025 + (raw % (65535 - 1025 + 1))) as u16;
+            if seen.insert(port) {
+                out.push(port);
+            }
+        }
+    }
+    out
 }
 
 pub fn parse_disco_payload(inner: &[u8]) -> Option<DiscoMsg> {
@@ -617,13 +671,22 @@ struct TunnelLiveState {
     transport_mode: String,
     peer_addr: String,
     observed_stun: String,
+    observed_stun2: String,
+    nat_type: String,
+    peer_nat: String,
     direct_v4: Option<SocketAddr>,
     direct_v6: Option<SocketAddr>,
+    birthday_sock: Option<Arc<UdpSocket>>,
+    direct_via_bday: bool,
     last_direct_v4_rx: Option<Instant>,
     last_direct_v6_rx: Option<Instant>,
     direct_is_public: bool,
     udp_relay_bound: bool,
+    last_udp_ping: Option<Instant>,
+    last_udp_pong: Option<Instant>,
+    missed_udp_pongs: u32,
     relay_udp_addr: Option<SocketAddr>,
+    stun2_udp_addr: Option<SocketAddr>,
     relay_bind_ticket: Vec<u8>,
     stun_ticket: Vec<u8>,
     ticket_expires_at: i64,
@@ -633,6 +696,9 @@ struct TunnelLiveState {
     gateway_stun_addr: Option<SocketAddr>,
     last_punch_sent: Option<Instant>,
     last_disco_sent: Option<Instant>,
+    last_birthday_at: Option<Instant>,
+    birthday_running: bool,
+    hard_sym_logged: bool,
     punching: bool,
     policy: String,
     gateway_online: bool,
@@ -807,10 +873,25 @@ pub async fn reconcile_desktop_tunnels(
     }
 }
 
+/// 绑定带大缓冲区的 IPv4 UDP 套接字（防止高 BDP / 突发中继包丢包）。
+fn bind_ipv4_udp_tuned(addr: SocketAddrV4, buf_bytes: usize) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    if buf_bytes > 0 {
+        let _ = sock.set_recv_buffer_size(buf_bytes);
+        let _ = sock.set_send_buffer_size(buf_bytes);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
 /// 绑定纯 IPv6 (`IPV6_V6ONLY = true`) UDP 套接字；无 IPv6 协议栈时安全返回 None。
 fn bind_ipv6_only_udp() -> Option<UdpSocket> {
     let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     let _ = sock.set_only_v6(true);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(true).ok()?;
     let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
     sock.bind(&addr.into()).ok()?;
@@ -869,15 +950,13 @@ async fn spawn_p2p_tunnel(
     let sid = decode_session_id(&spec.session_id)
         .ok_or_else(|| "无公网会话 ID 格式无效，请重新拉取配置".to_string())?;
     let local_wg = Arc::new(
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-            .await
+        bind_ipv4_udp_tuned(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 4 * 1024 * 1024)
             .map_err(|e| format!("绑定本地回环端口失败: {e}"))?,
     );
     let local_port = local_wg.local_addr().map_err(|e| e.to_string())?.port();
 
     let ext_v4 = Arc::new(
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
-            .await
+        bind_ipv4_udp_tuned(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), 4 * 1024 * 1024)
             .map_err(|e| format!("绑定外网 IPv4 UDP 失败: {e}"))?,
     );
     let ext_v6 = bind_ipv6_only_udp().map(Arc::new);
@@ -887,6 +966,10 @@ async fn spawn_p2p_tunnel(
         .unwrap_or(34780);
     let relay_udp_addr =
         resolve_udp_target(&spec.relay_udp_server, &spec.relay_ip, relay_udp_port).await;
+    let stun2_udp_addr = relay_udp_addr.and_then(|a| {
+        let p2 = a.port().checked_add(2)?;
+        Some(SocketAddr::new(a.ip(), p2))
+    });
     let gw_direct_addr = resolve_any_udp(&spec.gateway_direct).await;
     let gw_stun_addr = resolve_any_udp(&spec.gateway_stun_addr).await;
     let mut gw_v6_addrs = Vec::new();
@@ -907,13 +990,22 @@ async fn spawn_p2p_tunnel(
         transport_mode: "connecting".to_string(),
         peer_addr: String::new(),
         observed_stun: String::new(),
+        observed_stun2: String::new(),
+        nat_type: String::new(),
+        peer_nat: String::new(),
         direct_v4: None,
         direct_v6: None,
+        birthday_sock: None,
+        direct_via_bday: false,
         last_direct_v4_rx: None,
         last_direct_v6_rx: None,
         direct_is_public: false,
         udp_relay_bound: false,
+        last_udp_ping: None,
+        last_udp_pong: None,
+        missed_udp_pongs: 0,
         relay_udp_addr,
+        stun2_udp_addr,
         relay_bind_ticket: relay_ticket,
         stun_ticket,
         ticket_expires_at: spec.ticket_expires_at,
@@ -923,6 +1015,9 @@ async fn spawn_p2p_tunnel(
         gateway_stun_addr: gw_stun_addr,
         last_punch_sent: None,
         last_disco_sent: None,
+        last_birthday_at: None,
+        birthday_running: false,
+        hard_sym_logged: false,
         punching: false,
         policy: policy.clone(),
         gateway_online: p2p_meta.map(|m| m.gateway_online).unwrap_or(true),
@@ -938,7 +1033,7 @@ async fn spawn_p2p_tunnel(
 
     let stop = Arc::new(Notify::new());
 
-    // 1. 下行：本地 sing-box WireGuard → 外网（按 5 级优先级选路）
+    // 1. 下行：本地 sing-box WireGuard → 外网（按 5 级优先级选路，支持 Birthday 胜出 socket）
     {
         let local_wg = local_wg.clone();
         let ext_v4 = ext_v4.clone();
@@ -956,7 +1051,7 @@ async fn spawn_p2p_tunnel(
                         if n == 0 { continue; }
                         let payload = &buf[..n];
 
-                        let (direct_v6, direct_v4, direct_public_fallback, relay_udp, tcp_tx) = {
+                        let (direct_v6, direct_v4, bday_sock, direct_public_fallback, relay_udp, tcp_tx) = {
                             let mut st = state.write();
                             st.wg_client_addr = Some(src);
                             st.last_activity_unix = now_unix();
@@ -966,12 +1061,13 @@ async fn spawn_p2p_tunnel(
                             let v4_fresh = st.direct_v4.filter(|_| {
                                 st.last_direct_v4_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(22))
                             });
+                            let bday = if st.direct_via_bday { st.birthday_sock.clone() } else { None };
                             let pub_ep = if policy != POLICY_RELAY_ONLY {
                                 st.gateway_direct_addr
                             } else {
                                 None
                             };
-                            (v6_fresh, v4_fresh, pub_ep, st.relay_udp_addr, st.tcp_tx.clone())
+                            (v6_fresh, v4_fresh, bday, pub_ep, st.relay_udp_addr, st.tcp_tx.clone())
                         };
 
                         // 情况 1b：同局域网私有 IPv4 直连优先（<1ms，0 VPS 流量）
@@ -979,7 +1075,8 @@ async fn spawn_p2p_tunnel(
                             && let Some(SocketAddr::V4(v4_addr)) = direct_v4
                             && is_private_lan_v4(*v4_addr.ip())
                         {
-                            let _ = ext_v4.send_to(payload, SocketAddr::V4(v4_addr)).await;
+                            let sock = bday_sock.as_deref().unwrap_or(&ext_v4);
+                            let _ = sock.send_to(payload, SocketAddr::V4(v4_addr)).await;
                             continue;
                         }
                         // 情况 3：IPv6 P2P 直连（0 VPS 流量）
@@ -989,11 +1086,12 @@ async fn spawn_p2p_tunnel(
                             let _ = v6_sock.send_to(payload, addr).await;
                             continue;
                         }
-                        // 情况 2 / 4：公网直连或 IPv4 UDP 打洞 P2P 直连（0 VPS 流量）
+                        // 情况 2 / 4：公网直连或 IPv4 UDP/Birthday 打洞 P2P 直连（0 VPS 流量）
                         if policy != POLICY_RELAY_ONLY
                             && let Some(addr) = direct_v4
                         {
-                            let _ = ext_v4.send_to(payload, addr).await;
+                            let sock = bday_sock.as_deref().unwrap_or(&ext_v4);
+                            let _ = sock.send_to(payload, addr).await;
                             continue;
                         }
                         // 情况 2 冷启动首包：若 Agent 配置了公网直连地址，先直接尝试原包直发
@@ -1155,7 +1253,7 @@ async fn send_disco_over_relay(
     state: &Arc<RwLock<TunnelLiveState>>,
     request_reply: bool,
 ) {
-    let (obs_stun, relay_udp, tcp_tx, skip) = {
+    let (obs_stun, obs_stun2, nat_type, relay_udp, tcp_tx, skip) = {
         let mut st = state.write();
         if st.policy == POLICY_RELAY_ONLY || st.policy == POLICY_P2P_ONLY {
             return;
@@ -1165,11 +1263,13 @@ async fn send_disco_over_relay(
                 .last_disco_sent
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
-            (String::new(), None, None, true)
+            (String::new(), String::new(), String::new(), None, None, true)
         } else {
             st.last_disco_sent = Some(Instant::now());
             (
                 st.observed_stun.clone(),
+                st.observed_stun2.clone(),
+                st.nat_type.clone(),
                 st.relay_udp_addr,
                 st.tcp_tx.clone(),
                 false,
@@ -1186,6 +1286,8 @@ async fn send_disco_over_relay(
         .unwrap_or(0);
     let msg = DiscoMsg {
         stun: obs_stun,
+        stun2: obs_stun2,
+        nat: nat_type,
         ipv6: discover_global_ipv6_addrs(v6_port),
         lan: discover_local_lan_v4_addrs(v4_port),
         reply: request_reply,
@@ -1241,34 +1343,359 @@ fn spawn_punch_burst(
     });
 }
 
+/// 生日悖论随机打洞（Cone 侧）：向对称 NAT 对端 IP 发送 2 波 × 256 个随机高端口探针（节流发送）。
+fn spawn_birthday_spray(
+    sid: [u8; 8],
+    tag: String,
+    peer_ip: Ipv4Addr,
+    peer_stun_port: u16,
+    seq_hint: bool,
+    ext_v4: Arc<UdpSocket>,
+    state: Arc<RwLock<TunnelLiveState>>,
+    stop: Arc<Notify>,
+) {
+    {
+        let mut st = state.write();
+        if st.policy == POLICY_RELAY_ONLY || st.birthday_running {
+            return;
+        }
+        if st
+            .last_birthday_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(25))
+        {
+            return;
+        }
+        if st
+            .last_direct_v6_rx
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+            || st
+                .last_direct_v4_rx
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+        {
+            return;
+        }
+        st.birthday_running = true;
+        st.last_birthday_at = Some(Instant::now());
+    }
+    tokio::spawn(async move {
+        let punch = build_client_punch_frame(PKT_P2P_PUNCH, &sid);
+        let exclude = if peer_ip.is_loopback() {
+            ext_v4.local_addr().map(|a| a.port()).unwrap_or(0)
+        } else {
+            0
+        };
+        crate::core::logger::info(
+            crate::core::logger::MOD_GO_LAN,
+            &format!("[{tag}] 启动生日悖论随机打洞 (Cone→Symmetric) 目标={peer_ip} seq={seq_hint}"),
+        );
+
+        if seq_hint && peer_stun_port > 1024 && !peer_ip.is_loopback() {
+            for delta in -16i32..=48 {
+                let p = peer_stun_port as i32 + delta;
+                if (1025..=65535).contains(&p) {
+                    let _ = ext_v4
+                        .send_to(&punch, SocketAddr::V4(SocketAddrV4::new(peer_ip, p as u16)))
+                        .await;
+                }
+            }
+        }
+
+        'waves: for _wave in 0..2 {
+            let ports = random_unique_ports(BIRTHDAY_SPRAY_PER_WAVE, exclude);
+            for (idx, port) in ports.into_iter().enumerate() {
+                if idx % 16 == 0 {
+                    let already_direct = {
+                        let st = state.read();
+                        st.last_direct_v6_rx
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                            || st
+                                .last_direct_v4_rx
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                    };
+                    if already_direct {
+                        break 'waves;
+                    }
+                    tokio::select! {
+                        _ = stop.notified() => break 'waves,
+                        _ = tokio::time::sleep(Duration::from_millis(8)) => {}
+                    }
+                }
+                let _ = ext_v4
+                    .send_to(&punch, SocketAddr::V4(SocketAddrV4::new(peer_ip, port)))
+                    .await;
+            }
+            tokio::select! {
+                _ = stop.notified() => break 'waves,
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+            }
+        }
+        state.write().birthday_running = false;
+    });
+}
+
+/// 生日悖论随机打洞（Symmetric 侧）：同时打开 128 个临时 UDP socket 向 Cone 对端打洞，
+/// 首个命中双向回包的 socket 立即晋升为直连 WG 载体，其余 127 个立即释放。
+#[allow(clippy::too_many_arguments)]
+fn spawn_birthday_sockets(
+    sid: [u8; 8],
+    tag: String,
+    peer_cone: SocketAddrV4,
+    local_wg: Arc<UdpSocket>,
+    state: Arc<RwLock<TunnelLiveState>>,
+    stop: Arc<Notify>,
+) {
+    {
+        let mut st = state.write();
+        if st.policy == POLICY_RELAY_ONLY || st.birthday_running {
+            return;
+        }
+        if st
+            .last_birthday_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(25))
+        {
+            return;
+        }
+        if st
+            .last_direct_v6_rx
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+            || st
+                .last_direct_v4_rx
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+        {
+            return;
+        }
+        st.birthday_running = true;
+        st.last_birthday_at = Some(Instant::now());
+    }
+    tokio::spawn(async move {
+        let bind_ip = if peer_cone.ip().is_loopback() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let mut socks = Vec::with_capacity(BIRTHDAY_DESKTOP_SOCKETS);
+        for _ in 0..BIRTHDAY_DESKTOP_SOCKETS {
+            match bind_ipv4_udp_tuned(SocketAddrV4::new(bind_ip, 0), 64 * 1024) {
+                Ok(s) => socks.push(Arc::new(s)),
+                Err(_) => break,
+            }
+        }
+        if socks.is_empty() {
+            state.write().birthday_running = false;
+            return;
+        }
+        crate::core::logger::info(
+            crate::core::logger::MOD_GO_LAN,
+            &format!(
+                "[{tag}] 启动生日悖论多端口打洞 (Symmetric→Cone): 打开 {} 路临时 socket → {}",
+                socks.len(),
+                peer_cone
+            ),
+        );
+
+        let (win_tx, mut win_rx) = mpsc::channel::<(Arc<UdpSocket>, SocketAddr, u8)>(1);
+        let probe_cancel = Arc::new(Notify::new());
+        let punch = build_client_punch_frame(PKT_P2P_PUNCH, &sid);
+        let peer_ip = IpAddr::V4(*peer_cone.ip());
+        let mut handles = Vec::with_capacity(socks.len());
+
+        for sock in &socks {
+            let s = sock.clone();
+            let tx = win_tx.clone();
+            let cancel = probe_cancel.clone();
+            let stop_c = stop.clone();
+            handles.push(tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
+                loop {
+                    tokio::select! {
+                        _ = cancel.notified() => break,
+                        _ = stop_c.notified() => break,
+                        res = tokio::time::timeout_at(deadline, s.recv_from(&mut buf)) => {
+                            let Ok(Ok((n, src))) = res else { break };
+                            if src.ip() != peer_ip {
+                                continue;
+                            }
+                            if n >= 12
+                                && buf[0..3] == PROTO_MAGIC
+                                && (buf[3] == PKT_P2P_PUNCH || buf[3] == PKT_P2P_PUNCH_OK)
+                                && buf[4..12] == sid
+                            {
+                                if n >= 13 && buf[12] == PUNCH_ROLE_CLIENT {
+                                    continue;
+                                }
+                                let _ = tx.try_send((s, src, buf[3]));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        drop(win_tx);
+
+        let target = SocketAddr::V4(peer_cone);
+        let mut winner: Option<(Arc<UdpSocket>, SocketAddr, u8)> = None;
+        'waves: for _wave in 0..2 {
+            for (idx, sock) in socks.iter().enumerate() {
+                if let Ok(w) = win_rx.try_recv() {
+                    winner = Some(w);
+                    break 'waves;
+                }
+                let _ = sock.send_to(&punch, target).await;
+                if idx % 32 == 31 {
+                    tokio::select! {
+                        _ = stop.notified() => break 'waves,
+                        w = win_rx.recv() => {
+                            winner = w;
+                            break 'waves;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(4)) => {}
+                    }
+                }
+            }
+            tokio::select! {
+                _ = stop.notified() => break 'waves,
+                w = win_rx.recv() => {
+                    winner = w;
+                    break 'waves;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+        }
+
+        if winner.is_none() {
+            tokio::select! {
+                _ = stop.notified() => {}
+                w = win_rx.recv() => { winner = w; }
+                _ = tokio::time::sleep(Duration::from_millis(3200)) => {}
+            }
+        }
+
+        // 立即关闭并回收全部未中标探针任务与 socket
+        probe_cancel.notify_waiters();
+        for h in handles {
+            h.abort();
+        }
+        drop(socks);
+
+        if let Some((win_sock, src, pkt_type)) = winner {
+            let ack = build_client_punch_frame(PKT_P2P_PUNCH_OK, &sid);
+            let _ = win_sock.send_to(&ack, src).await;
+            if pkt_type == PKT_P2P_PUNCH {
+                let rev = build_client_punch_frame(PKT_P2P_PUNCH, &sid);
+                let _ = win_sock.send_to(&rev, src).await;
+            }
+            record_direct_hit_with_sock(&state, src, false, Some(win_sock.clone()), &tag);
+            tokio::spawn(birthday_recv_loop(
+                win_sock,
+                sid,
+                tag,
+                local_wg,
+                state.clone(),
+                stop.clone(),
+            ));
+        }
+
+        state.write().birthday_running = false;
+    });
+}
+
+async fn birthday_recv_loop(
+    sock: Arc<UdpSocket>,
+    sid: [u8; 8],
+    tag: String,
+    local_wg: Arc<UdpSocket>,
+    state: Arc<RwLock<TunnelLiveState>>,
+    stop: Arc<Notify>,
+) {
+    let mut buf = vec![0u8; MAX_RELAY_PACKET + 64];
+    loop {
+        let still_active = {
+            let st = state.read();
+            st.birthday_sock
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &sock))
+        };
+        if !still_active {
+            break;
+        }
+        tokio::select! {
+            _ = stop.notified() => break,
+            res = tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf)) => {
+                let Ok(Ok((n, src))) = res else { continue };
+                let pkt = &buf[..n];
+                if pkt.len() >= 4 && pkt[0..3] == PROTO_MAGIC {
+                    match pkt[3] {
+                        PKT_P2P_PUNCH if pkt.len() >= 12 && pkt[4..12] == sid => {
+                            if pkt.len() >= 13 && pkt[12] == PUNCH_ROLE_CLIENT {
+                                continue;
+                            }
+                            let ack = build_client_punch_frame(PKT_P2P_PUNCH_OK, &sid);
+                            let _ = sock.send_to(&ack, src).await;
+                            let mut st = state.write();
+                            if st.birthday_sock.as_ref().is_some_and(|c| Arc::ptr_eq(c, &sock)) {
+                                st.direct_v4 = Some(src);
+                                st.last_direct_v4_rx = Some(Instant::now());
+                            }
+                        }
+                        PKT_P2P_PUNCH_OK if pkt.len() >= 12 && pkt[4..12] == sid => {
+                            if pkt.len() >= 13 && pkt[12] == PUNCH_ROLE_CLIENT {
+                                continue;
+                            }
+                            record_direct_hit_with_sock(&state, src, false, Some(sock.clone()), &tag);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if is_likely_wireguard_packet(pkt) || pkt.len() >= 16 {
+                    record_direct_hit_with_sock(&state, src, false, Some(sock.clone()), &tag);
+                    let wg_dst = state.read().wg_client_addr;
+                    if let Some(dst) = wg_dst {
+                        let _ = local_wg.send_to(pkt, dst).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_disco_msg(
     msg: DiscoMsg,
     sid: &[u8; 8],
     tag: &str,
     ext_v4: &Arc<UdpSocket>,
     ext_v6: Option<&Arc<UdpSocket>>,
+    local_wg: &Arc<UdpSocket>,
     state: &Arc<RwLock<TunnelLiveState>>,
     stop: &Arc<Notify>,
 ) {
     if state.read().policy == POLICY_RELAY_ONLY {
         return;
     }
-    crate::core::logger::info(
-        crate::core::logger::MOD_GO_LAN,
-        &format!(
-            "[{tag}] 收到带内 P2P Disco 候选地址: stun={} ipv6={} lan={} reply={}",
-            msg.stun,
-            msg.ipv6.len(),
-            msg.lan.len(),
-            msg.reply
-        ),
-    );
-    {
+    let peer_nat = if !msg.nat.trim().is_empty() {
+        msg.nat.trim().to_string()
+    } else if !msg.stun.trim().is_empty() && !msg.stun2.trim().is_empty() {
+        classify_nat(&msg.stun, &msg.stun2).to_string()
+    } else {
+        String::new()
+    };
+
+    let (self_nat, peer_v4, log_hard_sym) = {
         let mut st = state.write();
+        if !peer_nat.is_empty() {
+            st.peer_nat = peer_nat.clone();
+        }
+        let mut parsed_v4 = None;
         if !msg.stun.trim().is_empty()
             && let Ok(a) = msg.stun.trim().parse::<SocketAddr>()
         {
             st.gateway_stun_addr = Some(a);
+            if let SocketAddr::V4(v4) = a {
+                parsed_v4 = Some(v4);
+            }
         }
         if !msg.ipv6.is_empty() {
             st.gateway_ipv6_addrs = msg
@@ -1286,11 +1713,60 @@ async fn handle_disco_msg(
                 .filter(|a| a.is_ipv4())
                 .collect();
         }
-    }
+        let should_log = st.nat_type == NAT_SYMMETRIC
+            && peer_nat == NAT_SYMMETRIC
+            && !st.hard_sym_logged;
+        if should_log {
+            st.hard_sym_logged = true;
+        }
+        (st.nat_type.clone(), parsed_v4, should_log)
+    };
+
+    crate::core::logger::info(
+        crate::core::logger::MOD_GO_LAN,
+        &format!(
+            "[{tag}] 收到带内 P2P Disco 候选地址: stun={} nat={peer_nat}(self={self_nat}) ipv6={} lan={} reply={}",
+            msg.stun,
+            msg.ipv6.len(),
+            msg.lan.len(),
+            msg.reply
+        ),
+    );
     if msg.reply {
         send_disco_over_relay(sid, ext_v4, ext_v6, state, false).await;
     }
+    // 1. 标准双栈并行打洞（V4↔V4 与 V6↔V6 并发）
     spawn_punch_burst(*sid, ext_v4.clone(), ext_v6.cloned(), state.clone(), stop.clone());
+
+    // 2. 生日悖论随机打洞（攻克单侧企业对称 NAT）
+    if let Some(v4) = peer_v4 {
+        if self_nat == NAT_CONE && is_symmetric_nat(&peer_nat) {
+            spawn_birthday_spray(
+                *sid,
+                tag.to_string(),
+                *v4.ip(),
+                v4.port(),
+                peer_nat == NAT_SYMMETRIC_SEQ,
+                ext_v4.clone(),
+                state.clone(),
+                stop.clone(),
+            );
+        } else if is_symmetric_nat(&self_nat) && peer_nat == NAT_CONE {
+            spawn_birthday_sockets(
+                *sid,
+                tag.to_string(),
+                v4,
+                local_wg.clone(),
+                state.clone(),
+                stop.clone(),
+            );
+        } else if log_hard_sym {
+            crate::core::logger::info(
+                crate::core::logger::MOD_GO_LAN,
+                &format!("[{tag}] 双端均处于硬对称 NAT，跳过无效 IPv4 洪泛，优先走 IPv6 直连或 TCP-TLS 1.3 BBR 高速中继"),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1303,7 +1779,7 @@ async fn handle_external_udp_packet(
     ext_v4: &Arc<UdpSocket>,
     ext_v6: Option<&Arc<UdpSocket>>,
     reply_sock: &UdpSocket,
-    local_wg: &UdpSocket,
+    local_wg: &Arc<UdpSocket>,
     state: &Arc<RwLock<TunnelLiveState>>,
     stop: &Arc<Notify>,
 ) {
@@ -1319,12 +1795,34 @@ async fn handle_external_udp_packet(
     if pkt.len() >= 4 && pkt[0..3] == PROTO_MAGIC {
         match pkt[3] {
             PKT_STUN_RESP => {
-                if let Some(obs) = parse_stun_response(pkt) {
+                if !is_v6
+                    && let Some(obs) = parse_stun_response(pkt)
+                {
                     let obs_str = obs.to_string();
-                    let (changed, should_disco) = {
+                    let (changed1, nat_log, should_disco) = {
                         let mut st = state.write();
-                        let ch = st.observed_stun != obs_str;
-                        st.observed_stun = obs_str.clone();
+                        let is_stun2 = st.stun2_udp_addr == Some(src);
+                        let ch1 = if is_stun2 {
+                            st.observed_stun2 = obs_str.clone();
+                            false
+                        } else {
+                            let c = st.observed_stun != obs_str;
+                            st.observed_stun = obs_str.clone();
+                            c
+                        };
+                        let prev_nat = st.nat_type.clone();
+                        if !st.observed_stun.is_empty() && !st.observed_stun2.is_empty() {
+                            st.nat_type =
+                                classify_nat(&st.observed_stun, &st.observed_stun2).to_string();
+                        }
+                        let nat_changed = !st.nat_type.is_empty() && st.nat_type != prev_nat;
+                        let nlog = nat_changed.then(|| {
+                            (
+                                st.nat_type.clone(),
+                                st.observed_stun.clone(),
+                                st.observed_stun2.clone(),
+                            )
+                        });
                         let direct_alive = st
                             .last_direct_v6_rx
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(22))
@@ -1332,12 +1830,25 @@ async fn handle_external_udp_packet(
                                 .last_direct_v4_rx
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(22));
                         let bound = st.udp_relay_bound || st.tcp_tx.is_some();
-                        (ch, ch && bound && !direct_alive && st.policy != POLICY_RELAY_ONLY)
+                        (
+                            ch1,
+                            nlog,
+                            (ch1 || nat_changed)
+                                && bound
+                                && !direct_alive
+                                && st.policy != POLICY_RELAY_ONLY,
+                        )
                     };
-                    if changed {
+                    if changed1 {
                         crate::core::logger::info(
                             crate::core::logger::MOD_GO_LAN,
                             &format!("[{tag}] STUN 公网映射地址: {obs_str}"),
+                        );
+                    }
+                    if let Some((nat, s1, s2)) = nat_log {
+                        crate::core::logger::info(
+                            crate::core::logger::MOD_GO_LAN,
+                            &format!("[{tag}] 双端口 NAT 类型识别: {nat} (stun1={s1}, stun2={s2})"),
                         );
                     }
                     if should_disco {
@@ -1353,6 +1864,8 @@ async fn handle_external_udp_packet(
                         let mut st = state.write();
                         let was_bound = st.udp_relay_bound;
                         st.udp_relay_bound = true;
+                        st.last_udp_pong = Some(Instant::now());
+                        st.missed_udp_pongs = 0;
                         st.last_activity_unix = now_unix();
                         if st.transport_mode == "connecting" || st.transport_mode == "idle" {
                             st.transport_mode = "relay_udp".to_string();
@@ -1396,7 +1909,7 @@ async fn handle_external_udp_packet(
                         let same = if is_v6 {
                             st.direct_v6 == Some(src)
                         } else {
-                            st.direct_v4 == Some(src)
+                            st.direct_v4 == Some(src) && !st.direct_via_bday
                         };
                         if same {
                             if is_v6 {
@@ -1431,7 +1944,7 @@ async fn handle_external_udp_packet(
             PKT_RELAY_DATA => {
                 if let Some(inner) = parse_relay_data(pkt, sid) {
                     if let Some(disco) = parse_disco_payload(inner) {
-                        handle_disco_msg(disco, sid, tag, ext_v4, ext_v6, state, stop).await;
+                        handle_disco_msg(disco, sid, tag, ext_v4, ext_v6, local_wg, state, stop).await;
                         return;
                     }
                     let wg_dst = {
@@ -1455,7 +1968,10 @@ async fn handle_external_udp_packet(
                 }
             }
             PKT_RELAY_PONG => {
-                state.write().last_activity_unix = now_unix();
+                let mut st = state.write();
+                st.last_udp_pong = Some(Instant::now());
+                st.missed_udp_pongs = 0;
+                st.last_activity_unix = now_unix();
             }
             _ => {}
         }
@@ -1485,6 +2001,16 @@ fn record_direct_hit(
     is_v6: bool,
     tag: &str,
 ) {
+    record_direct_hit_with_sock(state, src, is_v6, None, tag);
+}
+
+fn record_direct_hit_with_sock(
+    state: &Arc<RwLock<TunnelLiveState>>,
+    src: SocketAddr,
+    is_v6: bool,
+    bday_sock: Option<Arc<UdpSocket>>,
+    tag: &str,
+) {
     let prev_mode: Option<String> = {
         let mut st = state.write();
         st.last_activity_unix = now_unix();
@@ -1503,6 +2029,8 @@ fn record_direct_hit(
         if is_v6 {
             st.direct_v6 = Some(src);
             st.last_direct_v6_rx = Some(Instant::now());
+            st.birthday_sock = None;
+            st.direct_via_bday = false;
         } else {
             let keep_existing_lan = matches!(st.direct_v4, Some(SocketAddr::V4(v4)) if is_private_lan_v4(*v4.ip()))
                 && st
@@ -1512,6 +2040,13 @@ fn record_direct_hit(
             if !keep_existing_lan {
                 st.direct_v4 = Some(src);
                 st.last_direct_v4_rx = Some(Instant::now());
+                if let Some(bs) = bday_sock {
+                    st.birthday_sock = Some(bs);
+                    st.direct_via_bday = true;
+                } else {
+                    st.birthday_sock = None;
+                    st.direct_via_bday = false;
+                }
             }
         }
         let changed = st.transport_mode != next_mode;
@@ -1552,6 +2087,7 @@ async fn run_p2p_control_loop(
         let ext_v6_tcp = ext_v6.clone();
         let stop_tcp = stop.clone();
         let relay_tcp_server = spec.relay_tcp_server.clone();
+        let relay_ip = spec.relay_ip.clone();
         let tag_tcp = spec.tag.clone();
         tokio::spawn(async move {
             tokio::select! {
@@ -1560,6 +2096,9 @@ async fn run_p2p_control_loop(
             }
             maybe_start_tcp_tls_fallback(
                 relay_tcp_server,
+                relay_ip,
+                false,
+                "UDP 受限",
                 sid,
                 tag_tcp,
                 ext_v4_tcp,
@@ -1590,7 +2129,7 @@ async fn run_p2p_control_loop(
         spawn_punch_burst(sid, ext_v4.clone(), ext_v6.clone(), state.clone(), stop.clone());
     }
 
-    // 阶段 C：10 秒维护循环（直连 10s 保活防 30s 运营商 NAT 超时；中继态每 20s 带内 Disco 自动升级 P2P）
+    // 阶段 C：10 秒维护循环（直连 10s 保活防 30s 运营商 NAT 超时；UDP 中继高丢包自动切换 TCP-TLS 1.3 BBR；每 20s 带内 Disco 自动升级 P2P）
     let mut ticker = tokio::time::interval(Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -1601,29 +2140,31 @@ async fn run_p2p_control_loop(
             _ = stop.notified() => break,
             _ = ticker.tick() => {
                 tick_count += 1;
-                let (direct_alive, need_renew, use_tcp, relay_udp) = {
+                let (direct_alive, need_renew, use_tcp, udp_bound, relay_udp) = {
                     let st = state.read();
                     let v6_ok = st.last_direct_v6_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(22));
                     let v4_ok = st.last_direct_v4_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(22));
                     let renew = now_unix() + 180 >= st.ticket_expires_at;
-                    (v6_ok || v4_ok, renew, st.tcp_tx.is_some(), st.relay_udp_addr)
+                    (v6_ok || v4_ok, renew, st.tcp_tx.is_some(), st.udp_relay_bound, st.relay_udp_addr)
                 };
 
-                // 1. 直连 10s 保活（无 VPS 流量）
+                // 1. 直连 10s 保活（无 VPS 流量，含 Birthday 胜出 socket）
                 if direct_alive && policy != POLICY_RELAY_ONLY {
-                    let (v6, v4) = {
+                    let (v6, v4, bday) = {
                         let st = state.read();
-                        (st.direct_v6, st.direct_v4)
+                        let b = if st.direct_via_bday { st.birthday_sock.clone() } else { None };
+                        (st.direct_v6, st.direct_v4, b)
                     };
                     if let (Some(a), Some(s)) = (v6, ext_v6.as_deref()) {
                         let _ = s.send_to(&punch, a).await;
                     }
                     if let Some(a) = v4 {
-                        let _ = ext_v4.send_to(&punch, a).await;
+                        let sock = bday.as_deref().unwrap_or(&ext_v4);
+                        let _ = sock.send_to(&punch, a).await;
                     }
                 }
 
-                // 2. 票据临期或当前仍在中继/连接中 → 每 20s 重新 STUN + 带内 Disco + 信令续签并尝试升级 P2P
+                // 2. 票据临期或当前仍在中继/连接中 → 每 20s 重新双端口 STUN + 带内 Disco + 信令续签并尝试升级 P2P
                 if need_renew || (!direct_alive && policy != POLICY_RELAY_ONLY && tick_count % 2 == 0) {
                     if policy != POLICY_RELAY_ONLY {
                         send_stun_and_punches(&ext_v4, ext_v6.as_deref(), &state, &punch).await;
@@ -1639,29 +2180,56 @@ async fn run_p2p_control_loop(
                     let _ = exchange_signal_with_hub(&spec, v6_port, &state).await;
                 }
 
-                // 3. 非直连且允许中继时维护中继会话活性（每 20s）
-                if !direct_alive && policy != POLICY_P2P_ONLY && tick_count % 2 == 0 {
+                // 3. 非直连且允许中继：10s 探测 UDP 中继丢包（连续 2 次丢 Pong 自动升至 TCP-TLS 1.3 BBR）
+                if !direct_alive && policy != POLICY_P2P_ONLY {
                     if use_tcp {
-                        let tx_opt = state.read().tcp_tx.clone();
-                        if let Some(tx) = tx_opt {
-                            let _ = tx.try_send(ping.to_vec());
+                        if tick_count % 2 == 0 {
+                            let tx_opt = state.read().tcp_tx.clone();
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.try_send(ping.to_vec());
+                            }
                         }
                     } else {
-                        send_udp_relay_bind(&ext_v4, &state).await;
-                        if let Some(r_addr) = relay_udp {
+                        let mut trigger_loss_tcp = false;
+                        if udp_bound && let Some(r_addr) = relay_udp {
+                            {
+                                let mut st = state.write();
+                                if let Some(lp) = st.last_udp_ping
+                                    && lp.elapsed() >= Duration::from_secs(9)
+                                    && st.last_udp_pong.is_none_or(|pong| pong < lp)
+                                {
+                                    st.missed_udp_pongs = st.missed_udp_pongs.saturating_add(1);
+                                    if st.missed_udp_pongs >= 2 {
+                                        trigger_loss_tcp = true;
+                                    }
+                                }
+                                st.last_udp_ping = Some(Instant::now());
+                            }
                             let _ = ext_v4.send_to(&ping, r_addr).await;
                         }
-                        if !state.read().udp_relay_bound {
+                        if tick_count % 2 == 0 {
+                            send_udp_relay_bind(&ext_v4, &state).await;
+                        }
+                        if trigger_loss_tcp || (!udp_bound && tick_count % 2 == 0) {
                             let state_tcp = state.clone();
                             let local_wg_tcp = local_wg.clone();
                             let ext_v4_tcp = ext_v4.clone();
                             let ext_v6_tcp = ext_v6.clone();
                             let stop_tcp = stop.clone();
                             let relay_tcp_server = spec.relay_tcp_server.clone();
+                            let relay_ip = spec.relay_ip.clone();
                             let tag_tcp = spec.tag.clone();
+                            let reason = if trigger_loss_tcp {
+                                "UDP 中继高丢包，自动升级 TCP-TLS 1.3 BBR"
+                            } else {
+                                "UDP 受限"
+                            };
                             tokio::spawn(async move {
                                 maybe_start_tcp_tls_fallback(
                                     relay_tcp_server,
+                                    relay_ip,
+                                    trigger_loss_tcp,
+                                    reason,
                                     sid,
                                     tag_tcp,
                                     ext_v4_tcp,
@@ -1686,14 +2254,17 @@ async fn send_stun_and_punches(
     state: &Arc<RwLock<TunnelLiveState>>,
     punch: &[u8],
 ) {
-    let (relay_udp, stun_pkt) = {
+    let (relay_udp, stun2_udp, stun_pkt) = {
         let st = state.read();
-        (st.relay_udp_addr, st.stun_ticket.clone())
+        (st.relay_udp_addr, st.stun2_udp_addr, st.stun_ticket.clone())
     };
-    if let Some(addr) = relay_udp
-        && stun_pkt.len() == 44
-    {
-        let _ = ext_v4.send_to(&stun_pkt, addr).await;
+    if stun_pkt.len() == 44 {
+        if let Some(addr) = relay_udp {
+            let _ = ext_v4.send_to(&stun_pkt, addr).await;
+        }
+        if let Some(addr2) = stun2_udp {
+            let _ = ext_v4.send_to(&stun_pkt, addr2).await;
+        }
     }
     send_punches_only(ext_v4, ext_v6, state, punch, false).await;
 }
@@ -1832,10 +2403,13 @@ async fn exchange_signal_with_hub(
     Ok(())
 }
 
-/// 情况 5b：企业防火墙彻底封禁外网 UDP 时，自动回落至 `ptp.prism.sarl:34781` TCP TLS 1.3 加密盲中继。
+/// 情况 5b：企业防火墙彻底封禁外网 UDP 或 UDP 中继持续高丢包时，自动回落至 `ptp.prism.sarl:34781` TCP TLS 1.3 (BBR) 加密盲中继。
 #[allow(clippy::too_many_arguments)]
 async fn maybe_start_tcp_tls_fallback(
     tcp_server: String,
+    relay_ip: String,
+    force_on_loss: bool,
+    reason: &str,
     sid: [u8; 8],
     tag: String,
     ext_v4: Arc<UdpSocket>,
@@ -1848,11 +2422,15 @@ async fn maybe_start_tcp_tls_fallback(
         let mut st = state.write();
         let direct_alive = st
             .last_direct_v6_rx
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(22))
             || st
                 .last_direct_v4_rx
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
-        if direct_alive || st.udp_relay_bound || st.tcp_tx.is_some() || st.tcp_connecting {
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(22));
+        if direct_alive
+            || (!force_on_loss && st.udp_relay_bound)
+            || st.tcp_tx.is_some()
+            || st.tcp_connecting
+        {
             return;
         }
         if st.relay_bind_ticket.len() != 37 || tcp_server.trim().is_empty() {
@@ -1862,7 +2440,7 @@ async fn maybe_start_tcp_tls_fallback(
         st.relay_bind_ticket.clone()
     };
 
-    let Some((host, _port)) = split_host_port(&tcp_server) else {
+    let Some((host, port)) = split_host_port(&tcp_server) else {
         state.write().tcp_connecting = false;
         return;
     };
@@ -1879,16 +2457,27 @@ async fn maybe_start_tcp_tls_fallback(
         return;
     };
 
-    let tcp =
-        match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&tcp_server)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                let mut st = state.write();
-                st.tcp_connecting = false;
-                st.last_error = "TCP TLS 中继连接超时".to_string();
-                return;
-            }
-        };
+    let mut dial_targets = vec![tcp_server.clone()];
+    let ip_trim = relay_ip.trim();
+    if !ip_trim.is_empty() && ip_trim != host {
+        dial_targets.push(format!("{ip_trim}:{port}"));
+    }
+
+    let mut connected_tcp = None;
+    for target in &dial_targets {
+        if let Ok(Ok(s)) =
+            tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(target)).await
+        {
+            connected_tcp = Some(s);
+            break;
+        }
+    }
+    let Some(tcp) = connected_tcp else {
+        let mut st = state.write();
+        st.tcp_connecting = false;
+        st.last_error = "TCP TLS 中继连接超时".to_string();
+        return;
+    };
     let _ = tcp.set_nodelay(true);
 
     let mut tls_stream =
@@ -1935,11 +2524,12 @@ async fn maybe_start_tcp_tls_fallback(
         return;
     }
 
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
     {
         let mut st = state.write();
         st.tcp_connecting = false;
         st.tcp_tx = Some(tx);
+        st.missed_udp_pongs = 0;
         st.transport_mode = "relay_tcp".to_string();
         st.peer_addr = tcp_server.clone();
         st.last_activity_unix = now_unix();
@@ -1947,7 +2537,7 @@ async fn maybe_start_tcp_tls_fallback(
     }
     crate::core::logger::info(
         crate::core::logger::MOD_GO_LAN,
-        &format!("[{tag}] 检测到 UDP 受限，已自动切换至 TCP TLS 1.3 加密盲中继 ({tcp_server})"),
+        &format!("[{tag}] 已切换至 TCP TLS 1.3 (BBR) 加密盲中继 ({tcp_server}，原因={reason})"),
     );
     send_disco_over_relay(&sid, &ext_v4, ext_v6.as_ref(), &state, true).await;
 
@@ -1986,7 +2576,7 @@ async fn maybe_start_tcp_tls_fallback(
                 }
                 if let Some(inner) = parse_relay_data(&frame_buf[..len], &sid) {
                     if let Some(disco) = parse_disco_payload(inner) {
-                        handle_disco_msg(disco, &sid, &tag, &ext_v4, ext_v6.as_ref(), &state, &stop).await;
+                        handle_disco_msg(disco, &sid, &tag, &ext_v4, ext_v6.as_ref(), &local_wg, &state, &stop).await;
                         continue;
                     }
                     let wg_dst = {
@@ -2319,9 +2909,8 @@ mod tests {
                     saw_disco = true;
                     let reply_inner = build_disco_payload(&DiscoMsg {
                         stun: agent_addr_str.clone(),
-                        ipv6: Vec::new(),
-                        lan: Vec::new(),
                         reply: false,
+                        ..Default::default()
                     })
                     .unwrap();
                     let frame = build_relay_data(&sid, &reply_inner).unwrap();
@@ -2402,6 +2991,167 @@ mod tests {
         assert_eq!(&rx[..n], &wg_pkt[..]);
         assert!(hub_task.await.unwrap());
         assert!(agent_task.await.unwrap());
+        rt.stop.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn test_dual_port_stun_and_birthday_paradox_p2p() {
+        assert_eq!(classify_nat("183.67.39.93:34933", "183.67.39.93:34933"), NAT_CONE);
+        assert_eq!(
+            classify_nat("106.80.7.97:36183", "106.80.7.97:36186"),
+            NAT_SYMMETRIC_SEQ
+        );
+        assert_eq!(
+            classify_nat("183.67.39.93:34933", "183.67.39.93:59123"),
+            NAT_SYMMETRIC
+        );
+
+        // 模拟桌面端经由双端口 STUN 识别为硬对称 NAT，并在收到 Cone 网关 Disco 后，
+        // 通过生日悖论临时 socket 命中打洞并晋升为直连 WG 载体。
+        let mock_hub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = mock_hub.local_addr().unwrap();
+        let cone_gw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cone_gw_addr = cone_gw.local_addr().unwrap();
+
+        let sid_hex = "cafebabe11223344";
+        let sid = decode_session_id(sid_hex).unwrap();
+        let mut fake_ticket = vec![b'P', b'L', 0x01, PKT_RELAY_BIND, 0x01];
+        fake_ticket.extend_from_slice(&sid);
+        fake_ticket.extend_from_slice(&(now_unix() + 900).to_be_bytes());
+        fake_ticket.extend_from_slice(&[0xCC; 16]);
+        let ticket_b64 = URL_SAFE_NO_PAD.encode(&fake_ticket);
+
+        let cone_str = cone_gw_addr.to_string();
+        let hub_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut client_ext_port = 0u16;
+            loop {
+                let Ok(Ok((n, src))) =
+                    tokio::time::timeout(Duration::from_secs(3), mock_hub.recv_from(&mut buf))
+                        .await
+                else {
+                    break;
+                };
+                if n == 37 && buf[0..3] == PROTO_MAGIC && buf[3] == PKT_RELAY_BIND {
+                    client_ext_port = src.port();
+                    let mut ack = [0u8; 13];
+                    ack[0..3].copy_from_slice(&PROTO_MAGIC);
+                    ack[3] = PKT_RELAY_BOUND;
+                    ack[4] = 0x01;
+                    ack[5..13].copy_from_slice(&sid);
+                    let _ = mock_hub.send_to(&ack, src).await;
+                } else if let Some(inner) = parse_relay_data(&buf[..n], &sid)
+                    && let Some(disco) = parse_disco_payload(inner)
+                    && disco.reply
+                {
+                    let reply_inner = build_disco_payload(&DiscoMsg {
+                        stun: cone_str.clone(),
+                        stun2: cone_str.clone(),
+                        nat: NAT_CONE.to_string(),
+                        reply: false,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let frame = build_relay_data(&sid, &reply_inner).unwrap();
+                    let _ = mock_hub.send_to(&frame, src).await;
+                    break;
+                }
+            }
+            client_ext_port
+        });
+
+        let spec = MobileP2pTunnelSpec {
+            tag: "go-lan-bday-test".into(),
+            profile_id: "bday1".into(),
+            profile_name: "企业内网".into(),
+            managed_server: String::new(),
+            device_code: "GL-TEST-BDAY".into(),
+            device_id: "dev_bday".into(),
+            license_key: String::new(),
+            session_id: sid_hex.into(),
+            client_wg_public_key: "pub".into(),
+            gateway_direct: String::new(),
+            gateway_ipv6_addrs: Vec::new(),
+            gateway_stun_addr: String::new(),
+            relay_udp_server: hub_addr.to_string(),
+            relay_tcp_server: String::new(),
+            relay_ip: "127.0.0.1".into(),
+            stun_ticket: String::new(),
+            relay_bind_ticket: ticket_b64,
+            ticket_expires_at: now_unix() + 900,
+            transport_policy: POLICY_AUTO.into(),
+            placeholder_port: 51893,
+        };
+
+        let rt = spawn_p2p_tunnel(spec, None).await.unwrap();
+        // 预设客户端本机双端口 STUN 已识别为 Hard Symmetric NAT
+        {
+            let mut st = rt.state.write();
+            st.observed_stun = "198.51.100.8:35000".to_string();
+            st.observed_stun2 = "198.51.100.8:54321".to_string();
+            st.nat_type = NAT_SYMMETRIC.to_string();
+        }
+
+        let primary_ext_port = hub_task.await.unwrap();
+        assert!(primary_ext_port > 0);
+
+        // Mock Cone 网关：故意丢弃来自客户端主 ext_v4 端口的打洞包（模拟对称 NAT 阻断），
+        // 仅回复来自生日悖论临时 socket 的打洞包并回显直连 WG 数据！
+        let gw_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut win_port = 0u16;
+            loop {
+                let Ok(Ok((n, src))) =
+                    tokio::time::timeout(Duration::from_secs(4), cone_gw.recv_from(&mut buf)).await
+                else {
+                    return false;
+                };
+                if src.port() == primary_ext_port {
+                    continue;
+                }
+                if n >= 12 && buf[0..3] == PROTO_MAGIC && buf[3] == PKT_P2P_PUNCH {
+                    if win_port == 0 {
+                        win_port = src.port();
+                        let ack = build_punch_frame(PKT_P2P_PUNCH_OK, &sid);
+                        let _ = cone_gw.send_to(&ack, src).await;
+                    }
+                } else if is_likely_wireguard_packet(&buf[..n]) && src.port() == win_port {
+                    let _ = cone_gw.send_to(&buf[..n], src).await;
+                    return true;
+                }
+            }
+        });
+
+        let mut promoted = false;
+        for _ in 0..60 {
+            {
+                let st = rt.state.read();
+                if st.direct_via_bday && st.birthday_sock.is_some() && st.transport_mode == "p2p_udp"
+                {
+                    promoted = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(promoted, "expected desktop Birthday Paradox winning socket promotion");
+
+        let wg_sim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut wg_pkt = vec![0u8; 48];
+        wg_pkt[0] = 0x04;
+        wg_pkt[16..32].copy_from_slice(b"DESKTOP_BDAY_OK!");
+        wg_sim
+            .send_to(&wg_pkt, SocketAddr::from(([127, 0, 0, 1], rt.local_port)))
+            .await
+            .unwrap();
+
+        let mut rx = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), wg_sim.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rx[..n], &wg_pkt[..]);
+        assert!(gw_task.await.unwrap());
         rt.stop.notify_waiters();
     }
 }
