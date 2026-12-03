@@ -28,6 +28,9 @@ static SYNC_SESSION_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// 对账互斥：避免激活触发与启动循环并发对账
 static RECONCILE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 最近一次成功完成对账的 Unix 秒时间戳（60 秒冷却，避免 lib.rs 与 auto_sync 1 秒内连打两次 GET /api/sync/links）
+static LAST_RECONCILE_OK_UNIX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const RECONCILE_COOLDOWN_SECS: i64 = 60;
 
 /// 云端一条订阅链接
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,10 +311,18 @@ pub async fn push_delete(app: &AppHandle, url: &str) {
 /// - 云端无、本地有、不在基线中 → 本地新增未上报 → 上传（受 5 条上限约束）
 /// - 结束后基线 = 云端最新列表；本地有增删且内核运行中 → 重启生效
 pub async fn reconcile(app: &AppHandle) {
+    let now = license::now_unix();
+    let last_ok = LAST_RECONCILE_OK_UNIX.load(Ordering::Relaxed);
+    if last_ok > 0 && now.saturating_sub(last_ok) < RECONCILE_COOLDOWN_SECS {
+        return;
+    }
     if RECONCILE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let result = reconcile_inner(app).await;
+    if result.is_ok() {
+        LAST_RECONCILE_OK_UNIX.store(license::now_unix(), Ordering::Relaxed);
+    }
     RECONCILE_RUNNING.store(false, Ordering::SeqCst);
     if let Err(e) = result {
         log_sync_err("reconcile", e);

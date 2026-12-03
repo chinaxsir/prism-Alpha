@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Lock,
@@ -137,6 +137,7 @@ export default function Settings() {
   const [showActivate, setShowActivate] = useState(false);
   // 【APP-12 任务2.2/2.3】Go Lan 配置弹窗与 Pro 授权详情弹窗开关
   const [goLanModalOpen, setGoLanModalOpen] = useState(false);
+  const closeGoLanModal = useCallback(() => setGoLanModalOpen(false), []);
   const [proManageOpen, setProManageOpen] = useState(false);
   // 【APP6 任务1.2】运行日志弹窗
   const [logViewerOpen, setLogViewerOpen] = useState(false);
@@ -911,7 +912,7 @@ export default function Settings() {
       />
       <GoLanModal
         open={goLanModalOpen}
-        onClose={() => setGoLanModalOpen(false)}
+        onClose={closeGoLanModal}
       />
       <LogViewerModal
         open={logViewerOpen}

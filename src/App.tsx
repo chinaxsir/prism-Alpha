@@ -451,22 +451,16 @@ export default function App() {
     };
   }, [appVisible, refreshRuntime]);
 
-  // 【APC4 任务1.3】授权在线复核：前台每 60s 一次 + 切回前台立即补拉。
-  // 断网 / 429 由 store 静默忽略，绝不因一次失败清掉已激活授权。
+  // 【APC4 任务1.3】授权在线复核：前台每 60s 一次 + 切回前台时由 appVisible 变化触发单次补拉
+  // （useAppVisible 已统一监听 visibilitychange / focus / pageshow，不再重复叠加三路事件，
+  // 配合 store 侧单飞与 15s 冷却，彻底消除唤醒瞬间并发 3~4 次 /api/license/status）。
   useEffect(() => {
     if (!appVisible) return;
     const poll = () => void useProStore.getState().pollStatus();
     poll();
     const id = window.setInterval(poll, 60_000);
-    const onWake = () => {
-      if (document.visibilityState === "visible") poll();
-    };
-    document.addEventListener("visibilitychange", onWake);
-    window.addEventListener("focus", onWake);
     return () => {
       window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onWake);
-      window.removeEventListener("focus", onWake);
     };
   }, [appVisible]);
 

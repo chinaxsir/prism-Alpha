@@ -1138,24 +1138,42 @@ fn cidr_direct_cache() -> &'static std::sync::Mutex<std::collections::HashMap<St
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// VPN 隧道当前是否处于运行态：
+/// 当系统级 TUN/VPN 已接管路由时，主进程通过 `bind(src_ip)` 发起跨子网 TCP 探测
+/// 在 iOS/macOS/Windows 上仍会命中 TUN 路由表并穿透 WG 隧道返回 Connected/Refused，
+/// 导致远端内网（如公司/家里）被误判为「⚡ 同局域网直连」，同时阻塞 IPC 超时。
+/// 因此 VPN 运行期间与 iOS 主进程严格只走零 I/O 同子网位运算快路径（iOS 侧由扩展
+/// 写入权威 `golan_bypass.json` 侧车）。
+static VPN_ACTIVE_FOR_ON_DEMAND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_vpn_active_for_on_demand(active: bool) {
+    let prev = VPN_ACTIVE_FOR_ON_DEMAND.swap(active, std::sync::atomic::Ordering::Relaxed);
+    if prev != active {
+        invalidate_lan_direct_cache();
+    }
+}
+
 /// 【APP60 任务2.1】单网段直连判定（任一条件命中即该网段直连）：
 /// - 方式 A：本机物理网卡 IPv4 与该网段位运算同子网（零 I/O 快路径）；
-/// - 方式 B：跨子网时强制绑定物理网卡源 IP（绝不走 VPN 虚拟网卡），向该网段内
-///   代表性 IP（属于本网段的 probe_target 优先，其次 .1 / .254 网关，最多 2 个）
-///   的 80 / 445 / 443 / 22 端口发起 65ms TCP 短探测；`Connected` 与
-///   `ConnectionRefused` 均视为局域网二层/三层真实可达（Refused 说明 ARP 已通、
-///   只是该端口未监听）。
-/// 结果按 (物理IP集合, 网段, probe_target) 签名缓存，非轮询，避免耗电（APP57）。
+/// - 方式 B：仅在非 iOS 且 VPN 未运行时，跨子网强制绑定物理网卡源 IP 做 65ms TCP 短探测，
+///   彻底杜绝探测包穿透活跃 VPN 隧道造成「远程内网误判同局域网直连」与 IPC 阻塞假死。
 fn is_cidr_direct(profile: &GoLanProfile, cidr: &str, physical: &[std::net::Ipv4Addr]) -> bool {
     if physical.is_empty() {
         return false;
     }
-    // 方式 A：同子网位运算快路径
+    // 方式 A：同子网位运算快路径（全平台、零 I/O、零误判）
     if physical
         .iter()
         .any(|ip| ipv4_in_any_cidr(*ip, std::slice::from_ref(&cidr.to_string())))
     {
         return true;
+    }
+    // iOS 主进程无法绕过系统 utun（由扩展侧写入权威 golan_bypass.json），
+    // 且任意平台 VPN 运行中时跨子网 TCP 探测会误走隧道并阻塞配置弹窗 IPC，直接跳过。
+    if cfg!(target_os = "ios") || VPN_ACTIVE_FOR_ON_DEMAND.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
     }
     // 方式 B：跨子网 TCP 探测（签名缓存，非轮询）
     let mut sorted: Vec<std::net::Ipv4Addr> = physical.to_vec();
@@ -5457,6 +5475,18 @@ mod tests {
         prof.probe_target = "192.168.10.253:8001".into();
         let physical: Vec<std::net::Ipv4Addr> = vec!["192.168.10.88".parse().unwrap()];
         assert!(is_cidr_direct(&prof, "192.168.10.0/24", &physical));
+    }
+
+    /// VPN 运行期间跨子网禁止发 TCP 探测（防穿透 WG 隧道误判同局域网直连及阻塞 IPC），
+    /// 同时同子网位运算直连仍保持 0ms 生效。
+    #[test]
+    fn test_vpn_active_skips_cross_subnet_probe_keeps_same_subnet() {
+        let prof = sample_profile("nidec", "Nidec Lan", &["10.31.2.0/23", "192.168.10.0/24"], "100.118.216.15/24", 68);
+        set_vpn_active_for_on_demand(true);
+        let physical: Vec<std::net::Ipv4Addr> = vec!["192.168.10.94".parse().unwrap()];
+        assert!(!is_cidr_direct(&prof, "10.31.2.0/23", &physical));
+        assert!(is_cidr_direct(&prof, "192.168.10.0/24", &physical));
+        set_vpn_active_for_on_demand(false);
     }
 
     /// 【APP52 任务3】第二条启用隧道命中本机局域网时也必须全局直连

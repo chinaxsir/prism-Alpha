@@ -117,8 +117,10 @@ fn spawn_stream(
     let api_secret = api_secret.to_string();
 
     tokio::spawn(async move {
-        // 断线自动重连（指数退避 2s -> 4s -> 8s -> 10s，连接成功后重置，避免内核重启间隙高频空转）
-        let mut backoff_secs: u64 = 2;
+        // 断线自动重连（快速首轮 500ms -> 1s -> 2s -> 5s，连接成功后重置）：
+        // iOS 物理切网 / 配置热重载软重启 sing-box 仅耗时 ~700ms，快速重连让
+        // 流量波形在 1 秒内恢复连续绘制，不再长时间停在 0 B/s。
+        let mut backoff_ms: u64 = 500;
         loop {
             // 构造带 Bearer 鉴权头的 WS 请求（clash_api 配置了 secret 时必须携带）
             let connect = async {
@@ -133,11 +135,30 @@ fn spawn_stream(
 
             match connect.await {
                 Ok((ws, _)) => {
-                    backoff_secs = 2;
+                    backoff_ms = 500;
                     tracing::info!("subscribed kernel stream: {}", path);
                     let (_, mut read) = ws.split();
 
-                    while let Some(Ok(msg)) = read.next().await {
+                    loop {
+                        // `/traffic` 为 1Hz 持续流：若 4 秒无任何帧（iOS 锁屏/软重启后
+                        // 半开本地 TCP 连接可能静默卡死），主动断开并快速重连。
+                        let next_item = if path == "/traffic" {
+                            match tokio::time::timeout(Duration::from_secs(4), read.next()).await {
+                                Ok(item) => item,
+                                Err(_) => {
+                                    tracing::debug!(
+                                        "kernel stream {} idle >4s, reconnecting",
+                                        path
+                                    );
+                                    break;
+                                }
+                            }
+                        } else {
+                            read.next().await
+                        };
+                        let Some(Ok(msg)) = next_item else {
+                            break;
+                        };
                         if let Message::Text(text) = msg {
                             let state = app.state::<AppState>();
                             let foreground = state.app_in_foreground.load(Ordering::Relaxed);
@@ -187,8 +208,8 @@ fn spawn_stream(
                 }
             }
 
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(10);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(5_000);
         }
     })
 }
@@ -213,6 +234,13 @@ fn apply_traffic_update(state: &AppState, value: &serde_json::Value) {
 fn apply_traffic_sample(state: &AppState, up: u64, down: u64) {
     let now = std::time::Instant::now();
     *state.last_ws_traffic_at.lock() = Some(now);
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    state
+        .last_ws_traffic_unix_ms
+        .store(unix_ms, Ordering::Relaxed);
     {
         let mut hist = state.traffic_history.write();
         while hist.len() >= TRAFFIC_HISTORY_CAP {
@@ -320,9 +348,21 @@ pub(crate) fn apply_connections_update(
     }
     *state.today_bytes_cache.write() = super::store::today_total_bytes(&state.data_dir);
 
-    // 2) 后台时到此为止：连接池与聚合分析没有 UI 消费方，
-    //    纯属浪费 CPU/功耗（这也是锁屏耗电的主要来源之一）
+    // 2) 后台时跳过重连接解析与排行聚合（零功耗），但同步校准累计基线：
+    //    若后台发生物理切网软重启导致内核 downloadTotal 归零，立即校准 last_total，
+    //    避免用户切回前台时延迟触发误报「检测到内核累计流量归零」并清空有效分析统计。
     if !foreground {
+        let mut agg = state.analytics.write();
+        let prev_total = agg.last_total_down.saturating_add(agg.last_total_up);
+        let cur_total = download_total.saturating_add(upload_total);
+        if cur_total > 0 && cur_total < prev_total / 2 {
+            agg.last_total_down = download_total;
+            agg.last_total_up = upload_total;
+            agg.last_seen.clear();
+        } else if cur_total >= prev_total {
+            agg.last_total_down = download_total;
+            agg.last_total_up = upload_total;
+        }
         return;
     }
 

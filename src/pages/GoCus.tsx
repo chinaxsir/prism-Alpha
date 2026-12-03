@@ -199,6 +199,28 @@ const HEADER_PRESETS = [
   "$(replace-User-Agent: Mozilla/5.0)",
 ] as const;
 
+const GO_CUS_IPC_TIMEOUT_MS = 4000;
+const GO_CUS_IMPORT_TIMEOUT_MS = 15000;
+
+function invokeGoCusWithTimeout<T>(
+  task: () => Promise<T>,
+  label: string,
+  timeoutMs = GO_CUS_IPC_TIMEOUT_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    task(),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timeout (${timeoutMs}ms)`)),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 // ============================== 样式与徽章 ==============================
 
 const INPUT_CLASS =
@@ -432,13 +454,37 @@ export default function GoCus() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editingModuleId, createOpen]);
 
-  /** 整体保存 settings（乐观更新，失败回滚） */
+  // 唤醒自愈：iOS 退后台切回若 IPC Promise 挂起，自动释放全部加载锁，防止按钮永久置灰假死
+  useEffect(() => {
+    const onWake = () => {
+      if (document.visibilityState !== "visible") return;
+      setImporting(false);
+      setImportingTpl(null);
+      setUpdatingId(null);
+      setSavingModuleRaw(false);
+      setSavingDns(false);
+      setSavingCustom(false);
+      setCaBusy(false);
+      setScriptTestBusy(false);
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("pageshow", onWake);
+    return () => {
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("pageshow", onWake);
+    };
+  }, []);
+
+  /** 整体保存 settings（乐观更新 + 超时防卡死，失败回滚） */
   const persist = async (next: GoCusSettings): Promise<boolean> => {
     if (!settings) return false;
     const prev = settings;
     setSettings(next);
     try {
-      await saveGoCusSettings(next);
+      await invokeGoCusWithTimeout(
+        () => saveGoCusSettings(next),
+        "saveGoCusSettings",
+      );
       useCoreStore.getState().setGoCusSettings(next);
       return true;
     } catch (e) {
@@ -500,7 +546,11 @@ export default function GoCus() {
     }
     setImporting(true);
     try {
-      const m = await importGoCusModule(src);
+      const m = await invokeGoCusWithTimeout(
+        () => importGoCusModule(src),
+        "importGoCusModule",
+        GO_CUS_IMPORT_TIMEOUT_MS,
+      );
       toast.success(t("proxies.goCus.importSuccess", { name: m.name }));
       setSourceUrl("");
       await reload(true);
@@ -519,7 +569,10 @@ export default function GoCus() {
     }
     setImporting(true);
     try {
-      const m = await importGoCusModule(content, pasteName.trim() || undefined);
+      const m = await invokeGoCusWithTimeout(
+        () => importGoCusModule(content, pasteName.trim() || undefined),
+        "importGoCusModule",
+      );
       toast.success(t("proxies.goCus.importSuccess", { name: m.name }));
       setPasteContent("");
       setPasteName("");
@@ -541,7 +594,10 @@ export default function GoCus() {
         return;
       }
       const fallbackName = file.name.replace(/\.[^.]+$/, "").trim() || undefined;
-      const m = await importGoCusModule(text, fallbackName);
+      const m = await invokeGoCusWithTimeout(
+        () => importGoCusModule(text, fallbackName),
+        "importGoCusModule",
+      );
       toast.success(t("proxies.goCus.importSuccess", { name: m.name }));
       await reload(true);
     } catch (e) {
@@ -555,7 +611,10 @@ export default function GoCus() {
   const importTemplate = async (tpl: CusTemplate) => {
     setImportingTpl(tpl.key);
     try {
-      const m = await importGoCusModule(tpl.content);
+      const m = await invokeGoCusWithTimeout(
+        () => importGoCusModule(tpl.content),
+        "importGoCusModule",
+      );
       toast.success(t("proxies.goCus.importSuccess", { name: m.name }));
       await reload(true);
     } catch (e) {
@@ -568,7 +627,11 @@ export default function GoCus() {
   const updateRemoteModule = async (m: CusModule) => {
     setUpdatingId(m.id);
     try {
-      await importGoCusModule(m.source);
+      await invokeGoCusWithTimeout(
+        () => importGoCusModule(m.source),
+        "importGoCusModule",
+        GO_CUS_IMPORT_TIMEOUT_MS,
+      );
       toast.success(t("proxies.goCus.updatedRemote"));
       await reload(true);
     } catch (e) {
@@ -590,7 +653,10 @@ export default function GoCus() {
     setSettings(next);
     useCoreStore.getState().setGoCusSettings(next);
     try {
-      await toggleGoCusModule(m.id, enabled);
+      await invokeGoCusWithTimeout(
+        () => toggleGoCusModule(m.id, enabled),
+        "toggleGoCusModule",
+      );
     } catch (e) {
       toast.error(sanitizeUiError(e, lang).message);
       setSettings(prev);
@@ -610,7 +676,10 @@ export default function GoCus() {
     setConfirmingDeleteId(null);
     if (editingModuleId === m.id) setEditingModuleId(null);
     try {
-      await deleteGoCusModule(m.id);
+      await invokeGoCusWithTimeout(
+        () => deleteGoCusModule(m.id),
+        "deleteGoCusModule",
+      );
       toast.success(t("proxies.goCus.moduleDeleted"));
       await reload(true);
     } catch (e) {

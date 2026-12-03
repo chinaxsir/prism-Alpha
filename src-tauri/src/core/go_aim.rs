@@ -4315,28 +4315,15 @@ async fn probe_node(
             probe_platform("TK", || probe_tiktok(client)).await
         }));
     }
-    // [AIM-14] 8 阶段追踪：DNS_CONNECT + HTTPS_REQUEST（7 平台并发）
-    for service in ["GPT", "Claude", "Gemini", "NF", "YT", "Disney+", "TK"] {
-        crate::core::logger::info(
-            crate::core::logger::MOD_GO_AIM,
-            format!(
-                "[AIM][{name}][{service}] [阶段] DNS_CONNECT proxy={} target={}",
-                probe_proxy_url(slot),
-                service_domain(service)
-            ),
-        );
-        crate::core::logger::info(
-            crate::core::logger::MOD_GO_AIM,
-            format!(
-                "[AIM][{name}][{service}] [阶段] HTTPS_REQUEST method=GET domain={}",
-                service_domain(service)
-            ),
-        );
-    }
+    // [AIM-14] 并发发起 7 平台真实探测（汇总为单行日志，防止每节点多行刷满 512KB 环形缓冲）
+    tracing::debug!(
+        "[AIM][{name}] starting 7-platform probe via {}",
+        probe_proxy_url(slot)
+    );
     partial.lock().completed.reserve(7);
-    // [AIM-15] 单平台探测结果 + 8 阶段中的 RESPONSE/BODY/RESULT 追踪；
+    // [AIM-15] 单平台探测结果；
     // 使用 FuturesUnordered 逐平台完成即刷新 UI，满足实时平台/阶段展示。
-    // [AIM-16] 异常 / 重试
+    // [AIM-16] 异常 / 重试（合并为单行结构化诊断日志，大幅降低切网失败时的日志洪泛）
     while let Some(r) = futs.next().await {
         // 前端实时进度：当前节点 + 平台 + 阶段（RESULT 已完成）
         set_slot_state(
@@ -4350,90 +4337,38 @@ async fn probe_node(
             ),
         );
         if r.retry_count > 0 {
-            run.log(
-                16,
-                "WARN",
-                AimLogMeta::default()
-                    .node(name)
-                    .slot(slot)
-                    .service(&r.service),
-                format!(
-                    "平台探测异常触发补测 {} 次: {}",
-                    r.retry_count,
-                    r.failure_reason.as_deref().unwrap_or("无明确原因")
-                ),
+            tracing::debug!(
+                "[AIM-16][{name}][{}] retry={}: {}",
+                r.service,
+                r.retry_count,
+                r.failure_reason.as_deref().unwrap_or("-")
             );
         }
         run.log(
             15,
-            "INFO",
+            if r.verdict.is_verified() { "INFO" } else { "WARN" },
             AimLogMeta::default()
                 .node(name)
                 .slot(slot)
                 .service(&r.service)
                 .elapsed(r.elapsed_ms.unwrap_or(0)),
             format!(
-                "平台探测结果: verdict={}, status={:?}, kind={:?}, basis={}, elapsed={}ms",
+                "domain={}, verdict={}, status={}, kind={}, retry={}, ip={}, basis={}",
+                service_domain(&r.service),
                 r.verdict.label(),
-                r.status_code,
-                r.error_kind.map(|k| k.label()),
-                r.verdict_basis,
-                r.elapsed_ms.unwrap_or(0)
-            ),
-        );
-        let prefix = format!("[AIM][{name}][{}]", r.service);
-        crate::core::logger::info(
-            crate::core::logger::MOD_GO_AIM,
-            format!(
-                "{prefix} [阶段] RESPONSE_RECEIVED status={} protocol=HTTPS",
                 r.status_code
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| "none".to_string())
-            ),
-        );
-        crate::core::logger::info(
-            crate::core::logger::MOD_GO_AIM,
-            format!(
-                "{prefix} [阶段] BODY_ANALYSIS evidence={}",
-                if r.evidence.is_empty() {
-                    r.failure_reason.as_deref().unwrap_or("无")
+                    .unwrap_or_else(|| "none".to_string()),
+                r.error_kind.map(|k| k.label()).unwrap_or("NONE"),
+                r.retry_count,
+                egress.ip.as_deref().unwrap_or("unknown"),
+                if r.verdict_basis.is_empty() {
+                    r.failure_reason.as_deref().unwrap_or("-")
                 } else {
-                    &r.evidence
+                    &r.verdict_basis
                 }
             ),
         );
-        crate::core::logger::info(
-            crate::core::logger::MOD_GO_AIM,
-            format!(
-                "{prefix} [阶段] RESULT verdict={} elapsed={}ms",
-                r.verdict.label(),
-                r.elapsed_ms.unwrap_or(0)
-            ),
-        );
-        if !r.verdict.is_verified() {
-            crate::core::logger::info(
-                crate::core::logger::MOD_GO_AIM,
-                format!(
-                    "[AIM][诊断] 平台={} | 节点={name} | 目标域名={} | 代理槽位=#{} | 出口IP={} | 出口地区={} | HTTP状态码={} | 耗时={}ms | 失败阶段=RESULT | 错误分类={} | 最终状态={} | 判定依据={}",
-                    r.service,
-                    service_domain(&r.service),
-                    slot,
-                    egress.ip.as_deref().unwrap_or("unknown"),
-                    egress.country.as_deref().unwrap_or("unknown"),
-                    r.status_code
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    r.elapsed_ms.unwrap_or(0),
-                    r.error_kind.map(|k| k.label()).unwrap_or("NONE"),
-                    r.verdict.label(),
-                    if r.verdict_basis.is_empty() {
-                        r.failure_reason.as_deref().unwrap_or("无")
-                    } else {
-                        &r.verdict_basis
-                    }
-                ),
-            );
-        }
         partial.lock().completed.push(r);
     }
     // 释放 futures 对 egress.country 的借用，后续才能把 egress 字段移入结果。
@@ -4490,12 +4425,23 @@ fn summarize_deep_probe_result(
         services.insert(r.service.clone(), r);
     }
     let score: u32 = services.values().map(|r| verdict_score(r.verdict)).sum();
-    let overall_status = compute_overall_status(proxy_health, &services);
+    // 若切网瞬间 7 个平台全数无 HTTP 响应且全为 UNKNOWN（传输层全失败），
+    // 不再错误标记 proxy_health=PROXY_OK，改为 ProxyFailed 防止脏状态误导。
+    let all_transport_failed = !services.is_empty()
+        && services
+            .values()
+            .all(|r| r.status_code.is_none() && r.verdict == ProbeVerdict::Unknown);
+    let effective_proxy_health = if all_transport_failed {
+        ProxyHealthStatus::ProxyFailed
+    } else {
+        proxy_health
+    };
+    let overall_status = compute_overall_status(effective_proxy_health, &services);
     crate::core::logger::info(
         crate::core::logger::MOD_GO_AIM,
         format!(
             "[AIM][{name}][-] [阶段] RESULT_SUMMARY proxy_health={} overall={} score={score} unlocked={}",
-            proxy_health.label(),
+            effective_proxy_health.label(),
             overall_status.label(),
             tags.len()
         ),
@@ -4512,7 +4458,7 @@ fn summarize_deep_probe_result(
         detected_at: now_secs(),
         // 【APP74 任务1.3】真正完成 7 平台检测 → DeepProbed / probed=true
         probed: probe_stage_to_probed(AimProbeStage::DeepProbed),
-        proxy_health,
+        proxy_health: effective_proxy_health,
         probe_stage: AimProbeStage::DeepProbed,
         overall_status,
         probe_version: CURRENT_AIM_PROBE_VERSION,

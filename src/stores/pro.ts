@@ -90,6 +90,10 @@ function writeProCache(unlocked: boolean, expiresAt?: number | null) {
 
 /** 前端本地到期巡检定时器（15 秒，后台跳过）；后端另有 10 秒巡检做最终收口 */
 let expiryTimer: ReturnType<typeof setInterval> | null = null;
+/** 在线复核单飞锁 + 15 秒最小冷却间隔，杜绝 visibilitychange / focus / 定时器并发打出多次 /api/license/status */
+let pollStatusInFlight: Promise<void> | null = null;
+let lastPollStatusAtMs = 0;
+const POLL_STATUS_COOLDOWN_MS = 15_000;
 
 interface ProState {
   entitlement: Entitlement;
@@ -285,22 +289,31 @@ export const useProStore = create<ProState>((set, get) => ({
   },
 
   pollStatus: async () => {
-    // 【APC4】60s 在线复核：只有后端确认剥夺（解绑/到期）才落锁定；
-    // 异常（断网 / 429）静默忽略，绝不影响当前可用授权。
-    try {
-      const before = get().unlocked;
-      const e = await pollLicenseStatus();
-      const unlocked = unlockedOf(e);
-      if (before && !unlocked) {
-        const reason = (await getRevokeReason()) ?? "expired";
-        writeProCache(false);
-        set({ entitlement: e, unlocked: false, revokeReason: reason });
-      } else {
-        writeProCache(unlocked, e.expiresAt);
-        set({ entitlement: e, unlocked });
+    // 【APC4】60s 在线复核：单飞 + 15s 冷却去重，杜绝唤醒瞬间并发 3~4 次重复验签；
+    // 只有后端确认剥夺（解绑/到期）才落锁定；异常（断网 / 429）静默忽略。
+    if (pollStatusInFlight) return pollStatusInFlight;
+    const now = Date.now();
+    if (now - lastPollStatusAtMs < POLL_STATUS_COOLDOWN_MS) return;
+    lastPollStatusAtMs = now;
+    pollStatusInFlight = (async () => {
+      try {
+        const before = get().unlocked;
+        const e = await pollLicenseStatus();
+        const unlocked = unlockedOf(e);
+        if (before && !unlocked) {
+          const reason = (await getRevokeReason()) ?? "expired";
+          writeProCache(false);
+          set({ entitlement: e, unlocked: false, revokeReason: reason });
+        } else {
+          writeProCache(unlocked, e.expiresAt);
+          set({ entitlement: e, unlocked });
+        }
+      } catch {
+        /* 静默：下一轮 60s 再试 */
+      } finally {
+        pollStatusInFlight = null;
       }
-    } catch {
-      /* 静默：下一轮 60s 再试 */
-    }
+    })();
+    return pollStatusInFlight;
   },
 }));

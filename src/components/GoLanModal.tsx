@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CheckCircle2, ClipboardPaste, Home, Plus, RotateCcw, Trash2, X, XCircle } from "lucide-react";
 import { toast } from "@/components/ui/Toast";
 import Switch from "@/components/ui/Switch";
@@ -59,15 +60,18 @@ function invokeWithTimeout<T>(
   label: string,
   timeoutMs = IPC_TIMEOUT_MS,
 ): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     task(),
-    new Promise<never>((_, reject) =>
-      setTimeout(
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
         () => reject(new Error(`${label} timeout (${timeoutMs}ms)`)),
         timeoutMs,
-      ),
-    ),
-  ]);
+      );
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 function fmtQuotaBytes(bytes: number): string {
@@ -227,7 +231,7 @@ interface Props {
   onClose: () => void;
 }
 
-export default function GoLanModal({ open, onClose }: Props) {
+function GoLanModal({ open, onClose }: Props) {
   const { t, resolved } = useTranslation();
   const goLanCached = useCoreStore((s) => s.goLanSettings);
   const setGoLanSettings = useCoreStore((s) => s.setGoLanSettings);
@@ -524,6 +528,9 @@ export default function GoLanModal({ open, onClose }: Props) {
     };
   }, [open, setGoLanSettings, t]);
 
+  const openRef = useRef(open);
+  openRef.current = open;
+
   // 【IPA9 任务2】锁屏唤醒 / 切后台回来时复位视口并重置 saving 状态，
   // 修复 iOS 锁屏解锁后键盘收起导致 WKWebView 视口触摸坐标偏移、
   // 以及 IPC 挂起导致 saving 卡死的问题。
@@ -532,7 +539,9 @@ export default function GoLanModal({ open, onClose }: Props) {
   // 同时监听 pageshow（bfcache 恢复）杜绝切回后整个弹窗触摸假死。
   useEffect(() => {
     const handleWake = () => {
+      if (!openRef.current) return;
       window.scrollTo(0, 0);
+      document.documentElement.scrollTop = 0;
       document.body.scrollTop = 0;
       setBusy(false);
       setProbing(false);
@@ -813,23 +822,21 @@ export default function GoLanModal({ open, onClose }: Props) {
       } catch {
         /* localStorage 不可用时静默忽略 */
       }
-      // 回读最新设置到全局 store（含 enabled 状态）
-      const fresh = await invokeWithTimeout(
-        () => getGoLanSettings(),
-        "getGoLanSettings",
-      );
-      setGoLanSettings(fresh);
-      setStatus(
-        await invokeWithTimeout(() => getGoLanStatus(), "getGoLanStatus").catch(
-          () => null,
-        ),
-      );
+      // 乐观更新全局 store 并立即关闭弹窗；后端回读与状态刷新异步执行，
+      // 绝不因 getGoLanStatus 耗时导致已保存的弹窗卡死或误报保存失败。
+      setLoaded(payload);
+      setGoLanSettings(payload);
       if (warnings && warnings.length > 0) {
         toast.error(warnings[0]);
       } else {
         toast.success(t("goLan.saved"));
       }
       closeModal();
+      void invokeWithTimeout(() => getGoLanSettings(), "getGoLanSettings")
+        .then((fresh) => {
+          setGoLanSettings(fresh);
+        })
+        .catch(() => undefined);
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -839,7 +846,7 @@ export default function GoLanModal({ open, onClose }: Props) {
 
   if (!open) return null;
 
-  return (
+  const modalNode = (
     <div
       className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
       onClick={handleForceClose}
@@ -858,6 +865,7 @@ export default function GoLanModal({ open, onClose }: Props) {
           </div>
           {/* 【APP63 任务3.1】× 关闭按钮：无条件同步关闭，绝不等待 IPC */}
           <button
+            type="button"
             onClick={handleForceClose}
             className="rounded p-1 text-gray-400 hover:bg-surface-hover hover:text-gray-200"
             aria-label={t("common.close")}
@@ -866,8 +874,8 @@ export default function GoLanModal({ open, onClose }: Props) {
           </button>
         </div>
 
-        {/* 可滚动表单区（iOS 惯性滚动 + 独立触摸层，避免遮罩吞掉手势） */}
-        <div className="flex-1 space-y-2.5 overflow-y-auto px-4 py-3 [-webkit-overflow-scrolling:touch]">
+        {/* 可滚动表单区（Portal 脱离 <main overflow-y-auto>，overscroll-contain + touch-pan-y 杜绝 iOS WKWebView 触摸层假死） */}
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain touch-pan-y px-4 py-3">
 
         {/* 【APP40 任务2】内网档案 Tabs（家里 / 公司 / 工作室……） */}
         <div className="rounded-xl border border-border bg-surface-hover/40 p-2">
@@ -1419,12 +1427,14 @@ export default function GoLanModal({ open, onClose }: Props) {
         <div className="flex shrink-0 gap-2 border-t border-border bg-surface px-4 py-3">
           {/* 【APP63 任务3.1】取消按钮：无条件同步关闭，即使 saving 卡死也能退出 */}
           <button
+            type="button"
             onClick={handleForceClose}
             className="pressable flex-1 rounded-md border border-border bg-surface px-3 py-2 text-xs font-medium text-gray-300 transition-colors hover:bg-surface-hover"
           >
             {t("common.cancel")}
           </button>
           <button
+            type="button"
             onClick={handleSave}
             disabled={busy}
             className="pressable flex-1 rounded-md bg-accent px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
@@ -1435,4 +1445,10 @@ export default function GoLanModal({ open, onClose }: Props) {
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 }
+
+export default memo(GoLanModal);

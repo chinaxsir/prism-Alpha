@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Power,
@@ -73,15 +73,21 @@ interface ProxyEntry {
 /// 后端每 1000ms 采样一次，若直接渲染会 "瞬移" 跳动。以 160ms（约 6fps）
 /// 指数阻尼 0.32 向目标值缓动，纯前端数学插值，0 IPC、CPU 占用 < 0.05%。
 function useSmoothSpeed(target: number, active: boolean): number {
-  const [display, setDisplay] = useState(0);
-  const currentRef = useRef(0);
-  const targetRef = useRef(0);
+  const initial = active ? Math.max(0, target) : 0;
+  const [display, setDisplay] = useState(initial);
+  const currentRef = useRef(initial);
+  const targetRef = useRef(initial);
 
   useEffect(() => {
-    targetRef.current = active ? Math.max(0, target) : 0;
+    const nextTarget = active ? Math.max(0, target) : 0;
+    targetRef.current = nextTarget;
     if (!active) {
       currentRef.current = 0;
       setDisplay(0);
+    } else if (currentRef.current === 0 && nextTarget > 0) {
+      // 首次从 0 恢复流量或刚切回仪表盘时立即响应，杜绝首帧停留在 0 B/s
+      currentRef.current = nextTarget;
+      setDisplay(nextTarget);
     }
   }, [target, active]);
 
@@ -201,6 +207,8 @@ export default function Dashboard() {
   const proUnlocked = useProStore((s) => s.unlocked);
   // 【APP-12 任务2.2】Go Lan 配置弹窗：仪表盘「配置」按钮页内直开，不再跳设置页
   const [goLanModalOpen, setGoLanModalOpen] = useState(false);
+  // 稳定回调引用，配合 React.memo(GoLanModal) 避免仪表盘 160ms/1s 速率刷新反复重渲染弹窗
+  const closeGoLanModal = useCallback(() => setGoLanModalOpen(false), []);
 
   // 当前节点状态：主选择组、当前选中节点名、可选节点列表、选择器弹窗
   const [mainSelector, setMainSelector] = useState("");
@@ -938,7 +946,7 @@ export default function Dashboard() {
       {/* 【APP-4 任务3】未激活不再提供任何激活弹窗入口，Pro 功能一律静默禁用 */}
       <GoLanModal
         open={goLanModalOpen}
-        onClose={() => setGoLanModalOpen(false)}
+        onClose={closeGoLanModal}
       />
     </div>
   );

@@ -2214,6 +2214,12 @@ pub fn build(
     // 4. clash_mode: global → dns-remote（全局模式走海外 DNS）
     dns_rules.push(json!({ "outbound": "any", "server": "dns-direct" }));
     dns_rules.push(json!({ "clash_mode": "direct", "server": "dns-direct" }));
+    // 官网与授权/管控/Go Lan 控制面域名直连解析（与 route.rules 的 direct 规则严格对齐），
+    // 避免走 dns-remote（经代理节点 Google DoH）在节点抖动时频发 `dns: exchange failed for prism.sarl: EOF`。
+    dns_rules.push(json!({
+        "domain_suffix": [crate::obf!("prism.sarl")],
+        "server": "dns-direct"
+    }));
     // 用户自定义域名规则的 DNS 对齐：位于 clash_mode: direct 之后、内置大陆后缀之前，
     // 确保直连模式全走国内 DNS，规则模式下用户自定义规则的 DNS 与路由判定完全一致。
     if !custom_dns_rules.is_empty() {
@@ -8131,6 +8137,16 @@ rules:
                         .is_some_and(|a| a.iter().any(|x| x == "orphan.example"))
             }),
             "悬空出站规则必须自动回落到 Proxy"
+        );
+        // 4. 控制面域名 prism.sarl 必须直连解析（与 route.rules 的 direct 对齐），防 DoH EOF
+        assert!(
+            dns_rules.iter().any(|r| {
+                r["server"] == "dns-direct"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "prism.sarl"))
+            }),
+            "prism.sarl 必须写入 dns-direct 规则"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

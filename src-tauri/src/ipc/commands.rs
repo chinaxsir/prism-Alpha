@@ -3459,10 +3459,33 @@ pub struct SubscriptionDto {
     pub expire_at: Option<u64>,
 }
 
+/// 启动阶段自动同步与每日自动更新的并发互斥锁，防止两者同时下载同一订阅并触发双次内核软重启。
+static AUTO_SUB_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct AutoSubRefreshGuard;
+impl Drop for AutoSubRefreshGuard {
+    fn drop(&mut self) {
+        AUTO_SUB_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 【APP49 任务2.2】启动时自动更新全部已启用订阅：默认开启，每天仅一次
 /// （上次成功日期 < 今天才执行），避免多设备订阅同步风暴。
 /// 更新完成后广播 subscriptions://changed 让列表页实时刷新。
 pub async fn auto_update_subscriptions_daily(app: AppHandle) {
+    if AUTO_SUB_REFRESH_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _guard = AutoSubRefreshGuard;
     let state = app.state::<AppState>();
     let (enabled, last_day) = {
         let s = state.settings.read();
@@ -4715,6 +4738,13 @@ pub async fn auto_sync_and_refresh_subscriptions(app: AppHandle) {
     if last > 0 && now - last < 24 * 3600 {
         return;
     }
+    if AUTO_SUB_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = AutoSubRefreshGuard;
     LAST_AUTO_SYNC.store(now, Ordering::Relaxed);
 
     crate::core::logger::info(log, "Pro 授权有效，自动开启云端订阅同步并更新节点...");
@@ -4763,6 +4793,15 @@ pub async fn auto_sync_and_refresh_subscriptions(app: AppHandle) {
         &format!("自动同步完成：{ok} 个订阅成功 / {fail} 个失败"),
     );
     if ok > 0 {
+        // 同步记入今日已自动更新日期，防止 5 秒后启动的 auto_update_subscriptions_daily
+        // 重复下载同一订阅并再次软重启内核（避免刚启动就双次软重启 + 流量归零）
+        let bj_now = crate::core::logger::beijing_now_string();
+        let today_date = bj_now.get(..10).unwrap_or("0000-00-00").to_string();
+        let mut settings = state.settings.read().clone();
+        if settings.last_auto_update_subs_date != today_date {
+            settings.last_auto_update_subs_date = today_date;
+            let _ = state.save_settings(settings);
+        }
         let _ = app.emit("proxies://changed", ());
         // 【APP6 任务3】激活同步完成通知（前端 toast 提示用户节点已更新）
         let _ = app.emit(
@@ -5498,7 +5537,7 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
             } else {
                 let now = std::time::Instant::now();
                 let mut sample = state.last_traffic_sample.lock();
-                match *sample {
+                let (down, up) = match *sample {
                     Some((prev_t, prev_down, prev_up, last_down, last_up)) => {
                         let dt = now.duration_since(prev_t).as_secs_f64();
                         let (down, up) = if dt < 0.25 {
@@ -5506,12 +5545,17 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
                             (last_down, last_up)
                         } else {
                             let raw_down = if total_down >= prev_down {
-                                ((total_down - prev_down) as f64 / dt) as f64
+                                (total_down - prev_down) as f64 / dt
+                            } else if dt <= 15.0 {
+                                // 内核软重启后累计归零：以新累计量按 dt 估算首帧速率，避免强行归零
+                                total_down as f64 / dt.max(1.0)
                             } else {
                                 0.0
                             };
                             let raw_up = if total_up >= prev_up {
-                                ((total_up - prev_up) as f64 / dt) as f64
+                                (total_up - prev_up) as f64 / dt
+                            } else if dt <= 15.0 {
+                                total_up as f64 / dt.max(1.0)
                             } else {
                                 0.0
                             };
@@ -5535,7 +5579,22 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
                         *sample = Some((now, total_down, total_up, 0, 0));
                         (0, 0)
                     }
+                };
+                drop(sample);
+                // WS `/traffic` 暂未就绪时由后台遥测直接同步写入 60s 波形队列，
+                // 避免 get_runtime_snapshot 再去争抢 last_traffic_sample 造成 0 B/s 覆盖。
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let day = now_secs % 86400;
+                let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
+                let mut hist = state.traffic_history.write();
+                hist.push_back(crate::core::state::TrafficSample { time: ts, up, down });
+                while hist.len() > 60 {
+                    hist.pop_front();
                 }
+                (down, up)
             };
 
             // 【APP52 任务4】[流量开始转发]：选中节点会话内首次出现真实
@@ -5599,7 +5658,10 @@ pub fn spawn_background_telemetry_worker(app: AppHandle) {
 /// - dt < 0.15s → 直接沿用缓存的上下行速率（严禁 0,0 闪一下）；
 /// - 超时/失败 → 保留上次速率的一半衰减，曲线不断档、绝不空白。
 #[tauri::command]
-pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+pub async fn get_runtime_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
     // 【APP57 任务3.3 / APP58 任务1.2】遥测请求节流：1 秒内最多拉取一次
     // `/connections`，期间直接复用上次结果；原子开关防止并发重复请求造成
     // 后台流量风暴与手机发热。
@@ -5664,18 +5726,27 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
         crate::core::events::apply_connections_update(state.inner(), json, true);
     }
 
-    // 仅当处于 Stopped/Error 且内核 API 正常应答时自愈，避免干扰启动/停止中间态
+    // 仅当处于 Stopped/Error 且内核 API 正常应答时自愈，避免干扰启动/停止中间态；
+    // 自愈后若尚无 WS 事件流句柄，立即补挂载 events::spawn_all，避免 WS `/traffic` 永久缺席。
     if telemetry.is_some() {
         let current = *state.status.read();
         if matches!(current, CoreStatus::Stopped | CoreStatus::Error) {
             let _ = state.transition(CoreStatus::Starting);
             let _ = state.transition(CoreStatus::Running);
+            if state.kernel_handle.read().is_none() {
+                let api_addr = state.api_addr.read().clone();
+                let api_secret = state.api_secret.read().clone();
+                if !api_addr.is_empty() {
+                    let _ = crate::core::events::spawn_all(&api_addr, &api_secret, app.clone());
+                }
+            }
         }
     }
 
     let ws_fresh = state.has_fresh_ws_traffic(std::time::Duration::from_secs(2));
     let mut display: Option<(u64, u64)> = None;
     let mut backfill_gap: Option<(usize, u64, u64)> = None;
+    let mut should_push_http_history = false;
     if !due_speed {
         // 1 秒内的重复调用：直接复用缓存速率，绝不重复请求、也不做衰减
         display = state
@@ -5698,48 +5769,63 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
             drop(sample);
             display = Some((ws_down, ws_up));
         } else {
-            let (speed_down, speed_up) = match *sample {
-                Some((prev_t, prev_down, prev_up, last_down, last_up)) => {
-                    let dt = now.duration_since(prev_t).as_secs_f64();
-                    if dt < 0.15 {
-                        // 高频重复调用：沿用缓存，绝不返回 0,0
-                        (last_down, last_up)
-                    } else if dt <= 10.0 && total_down >= prev_down && total_up >= prev_up {
-                        // 【APP52 任务2】与后台遥测一致的 EMA(0.65/0.35) 平滑
-                        let raw_down = (total_down - prev_down) as f64 / dt;
-                        let raw_up = (total_up - prev_up) as f64 / dt;
-                        let smooth_down = if raw_down == 0.0 && last_down < 1024 {
-                            0.0
+            let already_sampled_recently = sample
+                .as_ref()
+                .map(|(prev_t, _, _, _, _)| now.duration_since(*prev_t).as_secs_f64() < 0.85)
+                .unwrap_or(false);
+            if already_sampled_recently {
+                // 后台遥测协程在 850ms 内刚采样并写入了 traffic_history，直接复用不抢占差值也不重复塞点
+                display = sample.map(|(_, _, _, last_down, last_up)| (last_down, last_up));
+                drop(sample);
+            } else {
+                should_push_http_history = true;
+                let (speed_down, speed_up) = match *sample {
+                    Some((prev_t, prev_down, prev_up, last_down, last_up)) => {
+                        let dt = now.duration_since(prev_t).as_secs_f64();
+                        if dt <= 10.0 && total_down >= prev_down && total_up >= prev_up {
+                            // 【APP52 任务2】与后台遥测一致的 EMA(0.65/0.35) 平滑
+                            let raw_down = (total_down - prev_down) as f64 / dt;
+                            let raw_up = (total_up - prev_up) as f64 / dt;
+                            let smooth_down = if raw_down == 0.0 && last_down < 1024 {
+                                0.0
+                            } else {
+                                0.65 * last_down as f64 + 0.35 * raw_down
+                            };
+                            let smooth_up = if raw_up == 0.0 && last_up < 1024 {
+                                0.0
+                            } else {
+                                0.65 * last_up as f64 + 0.35 * raw_up
+                            };
+                            (smooth_down as u64, smooth_up as u64)
+                        } else if dt > 10.0 && total_down >= prev_down && total_up >= prev_up {
+                            // 移动端 App 退后台被系统挂起后恢复：按后台期间真实累计字节均值回填波形，
+                            // 既不额外耗电唤醒后台扩展，回前台瞬间波形也连续不断档
+                            let avg_down = ((total_down - prev_down) as f64 / dt) as u64;
+                            let avg_up = ((total_up - prev_up) as f64 / dt) as u64;
+                            let gap_secs = (dt.round() as usize).clamp(1, 36);
+                            backfill_gap = Some((gap_secs, avg_down, avg_up));
+                            (avg_down, avg_up)
+                        } else if total_down > 0 || total_up > 0 {
+                            // 后台期间内核软重启导致累计量小于旧基准（如 en0->pdp_ip0 切网）：
+                            // 用新会话已累计字节均值回填，避免唤醒后波形一片空白停在 0 B/s
+                            let window_secs = dt.clamp(1.0, 36.0);
+                            let avg_down = (total_down as f64 / window_secs) as u64;
+                            let avg_up = (total_up as f64 / window_secs) as u64;
+                            if dt > 10.0 {
+                                let gap_secs = (window_secs.round() as usize).clamp(1, 36);
+                                backfill_gap = Some((gap_secs, avg_down, avg_up));
+                            }
+                            (avg_down, avg_up)
                         } else {
-                            0.65 * last_down as f64 + 0.35 * raw_down
-                        };
-                        let smooth_up = if raw_up == 0.0 && last_up < 1024 {
-                            0.0
-                        } else {
-                            0.65 * last_up as f64 + 0.35 * raw_up
-                        };
-                        (smooth_down as u64, smooth_up as u64)
-                    } else if dt > 10.0 && total_down >= prev_down && total_up >= prev_up {
-                        // 移动端 App 退后台被系统挂起后恢复：按后台期间真实累计字节均值回填波形，
-                        // 既不额外耗电唤醒后台扩展，回前台瞬间波形也连续不断档
-                        let avg_down = ((total_down - prev_down) as f64 / dt) as u64;
-                        let avg_up = ((total_up - prev_up) as f64 / dt) as u64;
-                        let gap_secs = (dt.round() as usize).clamp(1, 36);
-                        backfill_gap = Some((gap_secs, avg_down, avg_up));
-                        (avg_down, avg_up)
-                    } else if dt <= 10.0 {
-                        // 内核重启导致总量归零：本轮真实速率为 0
-                        (0, 0)
-                    } else {
-                        // 间隔过长且内核已重启：沿用缓存避免瞬时尖峰
-                        (last_down, last_up)
+                            (0, 0)
+                        }
                     }
-                }
-                None => (0, 0),
-            };
-            *sample = Some((now, total_down, total_up, speed_down, speed_up));
-            drop(sample);
-            display = Some((speed_down, speed_up));
+                    None => (0, 0),
+                };
+                *sample = Some((now, total_down, total_up, speed_down, speed_up));
+                drop(sample);
+                display = Some((speed_down, speed_up));
+            }
         }
     } else if !ws_fresh {
         // 探测失败：保留上次速率的一半衰减（不归零、不空白）
@@ -5749,11 +5835,12 @@ pub async fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<serde_js
             let decay_up = last_up / 2;
             *sample = Some((t, d, u, decay_down, decay_up));
             display = Some((decay_down, decay_up));
+            should_push_http_history = true;
         }
     }
 
-    // 2. 仅在 WS `/traffic` 未活跃时由 HTTP 兜底写入 60s 环形队列（避免双源重复塞点导致锯齿）
-    if !ws_fresh && due_speed {
+    // 2. 仅在 WS `/traffic` 未活跃且本次确由 get_runtime_snapshot 计算新样本时写入 60s 环形队列
+    if !ws_fresh && due_speed && should_push_http_history {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -6861,14 +6948,18 @@ pub async fn save_go_cus_settings(
     *state.go_cus.write() = cus.clone();
     // 若开启引擎/MitM 或新增改写/脚本规则，立即按需拉起本地边车（无活跃规则时静默跳过）
     crate::core::go_cus::ensure_sidecar(app.clone());
-    if *state.status.read() == CoreStatus::Running {
-        reload_running_core(&app, &state).await.map_err(|e| {
-            log_cmd_error("Go Cus 配置生效重载内核失败", &e);
-            e
-        })?;
-    }
-    // 【APP-11 任务3】广播 Go Cus 最新配置（附实时 hits），仪表盘/代理页开关实时同步
+    // 【APP-11 任务3】先广播 Go Cus 最新配置并立即返回，运行中内核热重载异步执行
+    // （与 save_go_lan_settings IPA9 解耦一致，防止 iOS 等待扩展重启导致 UI 按钮永久卡死）
     emit_go_cus_updated(&app, &cus);
+    if *state.status.read() == CoreStatus::Running {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state_static = app_clone.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_clone, &state_static).await {
+                log_cmd_error("Go Cus 配置生效重载内核失败", &e);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -6922,13 +7013,16 @@ pub async fn import_go_cus_module(
         ),
     );
     crate::core::go_cus::ensure_sidecar(app.clone());
-    if *state.status.read() == CoreStatus::Running {
-        reload_running_core(&app, &state).await.map_err(|e| {
-            log_cmd_error("导入 Go Cus 模块后重载内核失败", &e);
-            e
-        })?;
-    }
     emit_go_cus_updated(&app, &cus);
+    if *state.status.read() == CoreStatus::Running {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state_static = app_clone.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_clone, &state_static).await {
+                log_cmd_error("导入 Go Cus 模块后重载内核失败", &e);
+            }
+        });
+    }
     serde_json::to_value(module).map_err(|e| sanitize_err(&e.to_string()))
 }
 
@@ -6954,13 +7048,16 @@ pub async fn toggle_go_cus_module(
     })?;
     *state.go_cus.write() = cus.clone();
     crate::core::go_cus::ensure_sidecar(app.clone());
-    if *state.status.read() == CoreStatus::Running {
-        reload_running_core(&app, &state).await.map_err(|e| {
-            log_cmd_error("切换 Go Cus 模块后重载内核失败", &e);
-            e
-        })?;
-    }
     emit_go_cus_updated(&app, &cus);
+    if *state.status.read() == CoreStatus::Running {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state_static = app_clone.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_clone, &state_static).await {
+                log_cmd_error("切换 Go Cus 模块后重载内核失败", &e);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -6985,13 +7082,16 @@ pub async fn delete_go_cus_module(
         e
     })?;
     *state.go_cus.write() = cus.clone();
-    if *state.status.read() == CoreStatus::Running {
-        reload_running_core(&app, &state).await.map_err(|e| {
-            log_cmd_error("删除 Go Cus 模块后重载内核失败", &e);
-            e
-        })?;
-    }
     emit_go_cus_updated(&app, &cus);
+    if *state.status.read() == CoreStatus::Running {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state_static = app_clone.state::<AppState>();
+            if let Err(e) = reload_running_core(&app_clone, &state_static).await {
+                log_cmd_error("删除 Go Cus 模块后重载内核失败", &e);
+            }
+        });
+    }
     Ok(())
 }
 

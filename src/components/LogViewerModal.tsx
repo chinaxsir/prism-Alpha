@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Download,
   Eraser,
@@ -323,9 +324,9 @@ export default function LogViewerModal({
     }
   };
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
       onClick={closeModal}
     >
       <div
@@ -559,4 +560,8 @@ export default function LogViewerModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 }

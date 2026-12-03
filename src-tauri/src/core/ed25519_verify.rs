@@ -438,16 +438,45 @@ fn verify_with_key(
         }
     }
 
-    crate::core::logger::info(
-        MOD_PRO,
-        &format!(
-            "Ed25519 验签通过：keyId={} kind={} expiresAt={}",
-            envelope.key_id,
-            claims.kind.as_deref().unwrap_or("-"),
-            exp
-        ),
+    let kind_str = claims.kind.as_deref().unwrap_or("-");
+    tracing::debug!(
+        "Ed25519 验签通过：keyId={} kind={} expiresAt={}",
+        envelope.key_id,
+        kind_str,
+        exp
     );
+    if should_log_ed25519_pass(&envelope.key_id, kind_str, now) {
+        crate::core::logger::info(
+            MOD_PRO,
+            &format!(
+                "Ed25519 验签通过：keyId={} kind={} expiresAt={}",
+                envelope.key_id, kind_str, exp
+            ),
+        );
+    }
     Ok(claims)
+}
+
+/// 例行验签通过日志按 `(keyId, kind)` 30 分钟节流，防止 60s 轮询刷满 512KB 环形诊断日志；
+/// 验签失败仍 100% 立即记录 WARN/ERROR，且 `tracing::debug!` 仍完整保留每次验签轨迹。
+const ED25519_PASS_LOG_COOLDOWN_SECS: i64 = 1800;
+
+fn should_log_ed25519_pass(key_id: &str, kind: &str, now: i64) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LAST_LOGGED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return true;
+    };
+    let k = format!("{key_id}|{kind}");
+    if let Some(&prev) = guard.get(&k)
+        && now.saturating_sub(prev) < ED25519_PASS_LOG_COOLDOWN_SECS
+    {
+        return false;
+    }
+    guard.insert(k, now);
+    true
 }
 
 /// base64url (RFC 4648 §5) 无 padding 解码：
@@ -758,6 +787,14 @@ mod tests {
         // 临时公钥验签（不影响全局）
         assert!(vk.verify(bad, &sig).is_err(), "篡改后必须验签失败");
         let _ = vk;
+    }
+
+    #[test]
+    fn test_ed25519_pass_log_throttled_per_key_and_kind() {
+        assert!(should_log_ed25519_pass("test-key-throttle", "status", 10_000));
+        assert!(!should_log_ed25519_pass("test-key-throttle", "status", 10_060));
+        assert!(should_log_ed25519_pass("test-key-throttle", "sync_links", 10_060));
+        assert!(should_log_ed25519_pass("test-key-throttle", "status", 11_800));
     }
 
     fn hex_encode(bytes: &[u8]) -> String {

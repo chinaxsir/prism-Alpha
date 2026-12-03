@@ -327,6 +327,10 @@ interface CoreState {
 
 // 环形缓冲：仅保留最近 60 个采样点（1 分钟）
 const MAX_POINTS = 60;
+// 最近一次由实时流（traffic://tick / telemetry://tick）写入非零速率的时间戳：
+// 若 2.5s 内已有实时非零流，但后端快照因切网/短暂 WS 重连返回全零历史，
+// 不覆盖前端正在绘制的实时波形与当前速率，避免波形突然归零闪白。
+let lastLiveNonZeroAtMs = 0;
 
 export const useCoreStore = create<CoreState>((set, get) => ({
   status: "stopped",
@@ -397,6 +401,9 @@ export const useCoreStore = create<CoreState>((set, get) => ({
   setSettings: (settings) => set({ settings }),
 
   pushTraffic: (up, down) => {
+    if (up > 0 || down > 0) {
+      lastLiveNonZeroAtMs = Date.now();
+    }
     const point: TrafficPoint = {
       time: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
       up,
@@ -438,15 +445,28 @@ export const useCoreStore = create<CoreState>((set, get) => ({
     }),
 
   applyRuntimeSnapshot: (snap) => {
-    // 后端权威快照：60 秒曲线直接覆盖（后台期间由内核持续采样，无缝衔接）
-    const traffic = snap.trafficHistory60s.length
-      ? snap.trafficHistory60s
-      : get().traffic;
-    const { ipToDomain, domainToIp } = get();
+    // 后端权威快照：60 秒曲线直接覆盖（后台期间由内核持续采样，无缝衔接）；
+    // 防御：若最近 2.5s 内前端实时流刚推入非零采样，而快照因软重启/瞬断
+    // 返回全零数组，保留前端实时曲线与速率，避免仪表盘波形突然拍平为 0。
+    const cur = get();
+    const snapHasSignal =
+      snap.upSpeed > 0 ||
+      snap.downSpeed > 0 ||
+      snap.trafficHistory60s.some((p) => (p.up || 0) > 0 || (p.down || 0) > 0);
+    const preserveLive =
+      !snapHasSignal &&
+      Date.now() - lastLiveNonZeroAtMs < 2500 &&
+      cur.traffic.some((p) => (p.up || 0) > 0 || (p.down || 0) > 0);
+    const traffic = preserveLive
+      ? cur.traffic
+      : snap.trafficHistory60s.length
+        ? snap.trafficHistory60s
+        : cur.traffic;
+    const { ipToDomain, domainToIp } = cur;
     set({
       todayBytes: snap.todayBytes,
-      upSpeed: snap.upSpeed,
-      downSpeed: snap.downSpeed,
+      upSpeed: preserveLive ? cur.upSpeed : snap.upSpeed,
+      downSpeed: preserveLive ? cur.downSpeed : snap.downSpeed,
       traffic,
       connections: snap.connections,
       analytics: {
@@ -460,7 +480,8 @@ export const useCoreStore = create<CoreState>((set, get) => ({
     });
   },
 
-  clearRuntime: () =>
+  clearRuntime: () => {
+    lastLiveNonZeroAtMs = 0;
     set({
       traffic: [],
       upSpeed: 0,
@@ -480,7 +501,8 @@ export const useCoreStore = create<CoreState>((set, get) => ({
         lanBytes: 0,
       },
       sessionTraffic: 0,
-    }),
+    });
+  },
 
   // ---- Go 三引擎状态缓存 ----
   goAimStatus: null,

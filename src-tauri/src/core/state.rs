@@ -636,6 +636,10 @@ pub struct AppState {
     pub traffic_history: RwLock<VecDeque<TrafficSample>>,
     /// 最近一次收到内核 WS `/traffic` 帧的时间（用于与 HTTP 轮询协调单源采样，杜绝双源锯齿）
     pub last_ws_traffic_at: Mutex<Option<Instant>>,
+    /// 最近一次收到内核 WS `/traffic` 帧的墙钟 Unix 毫秒时间戳：
+    /// iOS 锁屏挂起期间 `Instant`（mach_absolute_time）会暂停推进，单独依赖 `Instant::elapsed()`
+    /// 会在亮屏瞬间把早已断开的旧 WS 误判为「仍新鲜」，导致 HTTP 兜底跳过且波形卡死 0 B/s。
+    pub last_ws_traffic_unix_ms: std::sync::atomic::AtomicU64,
     /// 【APP46 任务4.1 / APP51 任务2】/connections 顶层 downloadTotal/uploadTotal
     /// 差分基准：(采样时刻, 上次下行总量, 上次上行总量, 上次下行速率, 上次上行速率)。
     /// 每次前端拉 runtime_snapshot 时主动 GET /connections（1500ms 超时），
@@ -730,6 +734,7 @@ impl AppState {
             go_cus: RwLock::new(super::go_cus::load(&data_dir)),
             traffic_history: RwLock::new(VecDeque::new()),
             last_ws_traffic_at: Mutex::new(None),
+            last_ws_traffic_unix_ms: std::sync::atomic::AtomicU64::new(0),
             last_traffic_sample: Mutex::new(None),
             connections_live: RwLock::new(HashMap::new()),
             analytics: RwLock::new(AnalyticsAgg::default()),
@@ -839,6 +844,9 @@ impl AppState {
     pub fn reset_runtime_stats(&self) {
         self.traffic_history.write().clear();
         *self.last_ws_traffic_at.lock() = None;
+        self.last_ws_traffic_unix_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        *self.last_traffic_sample.lock() = None;
         self.connections_live.write().clear();
         let mut agg = self.analytics.write();
         // 新会话连接 id 从头分配，清空差值基准避免旧会话残留
@@ -847,12 +855,23 @@ impl AppState {
         agg.last_total_up = 0;
     }
 
-    /// 内核 WS `/traffic` 流在 `max_age` 内是否持续产出了有效样本
+    /// 内核 WS `/traffic` 流在 `max_age` 内是否持续产出了有效样本（单调时钟 + 墙钟双检，防 iOS 休眠冻结）
     pub fn has_fresh_ws_traffic(&self, max_age: std::time::Duration) -> bool {
-        self.last_ws_traffic_at
+        let mono_ok = self
+            .last_ws_traffic_at
             .lock()
             .map(|t| t.elapsed() <= max_age)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !mono_ok {
+            return false;
+        }
+        let last_ms = self
+            .last_ws_traffic_unix_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_ms == 0 {
+            return false;
+        }
+        unix_now_ms().saturating_sub(last_ms) <= max_age.as_millis() as u64
     }
 
     /// 【APP49 任务4】清空分析聚合（分析页「清空统计」按钮）。
@@ -1062,6 +1081,7 @@ impl AppState {
             anyhow::bail!("invalid state transition: {:?} -> {:?}", current, next);
         }
         *self.status.write() = next;
+        super::go_lan::set_vpn_active_for_on_demand(next == CoreStatus::Running);
         tracing::info!("core state: {:?} -> {:?}", current, next);
 
         // IPA-12：进入 Running 时记录连接起始 Unix 毫秒时间戳（前端基准时钟）。

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
@@ -226,9 +227,9 @@ export default function ProManageModal({ open, onClose }: Props) {
 
   if (!open) return null;
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
       <div
@@ -401,6 +402,10 @@ export default function ProManageModal({ open, onClose }: Props) {
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 }
 
 /// 授权详情行：图标 + 标题 + 右侧值

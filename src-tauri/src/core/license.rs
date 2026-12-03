@@ -2550,7 +2550,55 @@ pub async fn deactivate_device(
 /// 返回 `(授权状态, 剥夺原因)`；原因非 None 时调用方必须清理 Pro 功能并
 /// 广播 `license://revoked`。与 `verify_remote` 的区别：显式区分「解绑 /
 /// Alpha 解绑 / 到期」，且不做当日缓存短路（60s 轮询必须实时联网）。
+/// 进程级单飞 + 10 秒热缓存：防止前端多事件唤醒或并发轮询在毫秒级内重复发出
+/// 3~4 次完全相同的 `GET /api/license/status` 与 Ed25519 验签。
 pub async fn recheck_online(
+    data_dir: &Path,
+    settings: &UserSettings,
+) -> Result<(EntitlementStatus, Option<String>)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static LAST_OK: std::sync::OnceLock<std::sync::Mutex<Option<(i64, EntitlementStatus)>>> =
+        std::sync::OnceLock::new();
+    let cache_slot = LAST_OK.get_or_init(|| std::sync::Mutex::new(None));
+    let now = now_secs();
+    if let Ok(guard) = cache_slot.lock()
+        && let Some((at, ent)) = guard.as_ref()
+        && now.saturating_sub(*at) < 10
+    {
+        return Ok((ent.clone(), None));
+    }
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if let Some(c) = load_cache(data_dir) {
+            return Ok((c.entitlement, None));
+        }
+        return Ok((EntitlementStatus::inactive(), None));
+    }
+    struct FlightGuard;
+    impl Drop for FlightGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    let _flight = FlightGuard;
+    let res = recheck_online_inner(data_dir, settings).await;
+    if let Ok((ref ent, None)) = res
+        && ent.is_unlocked()
+        && let Ok(mut guard) = cache_slot.lock()
+    {
+        *guard = Some((now_secs(), ent.clone()));
+    } else if matches!(res, Ok((_, Some(_))))
+        && let Ok(mut guard) = cache_slot.lock()
+    {
+        *guard = None;
+    }
+    res
+}
+
+async fn recheck_online_inner(
     data_dir: &Path,
     settings: &UserSettings,
 ) -> Result<(EntitlementStatus, Option<String>)> {
