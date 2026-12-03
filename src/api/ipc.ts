@@ -411,6 +411,23 @@ export interface KernelInfo {
 export const getKernelInfo = () => invoke<KernelInfo>("get_kernel_info");
 export const ensureKernel = () => invoke<KernelInfo>("ensure_kernel");
 
+export interface MacOsTunHelperStatus {
+  supported: boolean;
+  elevated: boolean;
+  installed: boolean;
+  upToDate: boolean;
+  runningPid: number;
+  helperVersion: string | null;
+  expectedVersion: string;
+}
+
+export const getMacOsTunHelperStatus = () =>
+  invoke<MacOsTunHelperStatus>("get_macos_tun_helper_status");
+export const installMacOsTunHelper = () =>
+  invoke<MacOsTunHelperStatus>("install_macos_tun_helper");
+export const uninstallMacOsTunHelper = () =>
+  invoke<MacOsTunHelperStatus>("uninstall_macos_tun_helper");
+
 // ============================== Go 三引擎（Pro） ==============================
 
 // ---- Go AIM ----
@@ -742,6 +759,8 @@ export const testGoLanIp = (
     profileId: profileId ?? null,
     currentCidrs: currentCidrs ?? null,
   });
+export const triggerGoLanHandshakes = () =>
+  invoke<void>("trigger_go_lan_handshakes");
 
 /** 【APP6 任务1】全模块环形日志系统 */
 export interface AppLogEntry {

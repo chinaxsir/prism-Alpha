@@ -263,12 +263,14 @@ OWNER_GID={owner_gid}
 /usr/sbin/chown root:wheel "$HELPER_DIR/prism-tun-helper.new"
 /bin/chmod 0755 "$HELPER_DIR/prism-tun-helper.new"
 /usr/bin/xattr -cr "$HELPER_DIR/prism-tun-helper.new" >/dev/null 2>&1 || true
+/usr/bin/codesign --verify "$HELPER_DIR/prism-tun-helper.new" >/dev/null 2>&1 || /usr/bin/codesign --force --sign - "$HELPER_DIR/prism-tun-helper.new" >/dev/null 2>&1 || true
 /bin/mv -f "$HELPER_DIR/prism-tun-helper.new" "$HELPER_DIR/prism-tun-helper"
 
 /bin/cp -f "$SRC_SINGBOX" "$HELPER_DIR/sing-box.new"
 /usr/sbin/chown root:wheel "$HELPER_DIR/sing-box.new"
 /bin/chmod 0755 "$HELPER_DIR/sing-box.new"
 /usr/bin/xattr -cr "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || true
+/usr/bin/codesign --verify "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || /usr/bin/codesign --force --sign - "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || true
 /bin/mv -f "$HELPER_DIR/sing-box.new" "$HELPER_DIR/sing-box"
 
 TOKEN=$(/usr/bin/od -An -tx1 -N32 /dev/urandom | /usr/bin/tr -d ' \t\r\n')
@@ -298,6 +300,28 @@ if [ "$BOOT_OK" -ne 1 ]; then
   /bin/launchctl load -w "$PLIST"
 fi
 /bin/launchctl kickstart -k system/{HELPER_LABEL} >/dev/null 2>&1 || true
+"#
+    )
+}
+
+/// 生成 macOS TUN 特权服务卸载脚本（彻底清理 LaunchDaemon plist、root 副本目录与 Socket）
+pub fn build_uninstall_script() -> String {
+    let q_dir = shell_quote(HELPER_DIR);
+    let q_plist = shell_quote(HELPER_PLIST_PATH);
+    let q_sock = shell_quote(HELPER_SOCKET_PATH);
+
+    format!(
+        r#"#!/bin/sh
+set -eu
+
+HELPER_DIR={q_dir}
+PLIST={q_plist}
+SOCK={q_sock}
+
+/bin/launchctl bootout system/{HELPER_LABEL} >/dev/null 2>&1 || true
+/bin/launchctl unload -w "$PLIST" >/dev/null 2>&1 || true
+/bin/rm -f "$PLIST" "$SOCK"
+/bin/rm -rf "$HELPER_DIR"
 "#
     )
 }
@@ -395,13 +419,25 @@ pub fn probe_helper_status() -> Result<HelperStatus, String> {
     parse_status_response(&resp)
 }
 
-/// 查找随 Prism.app 分发的 `prism-tun-helper` 源二进制
+/// 查找随 Prism.app 分发的 `prism-tun-helper` 源二进制，缺失时从编译期内嵌字节释放兜底。
+/// 返回 `(可用路径, 可选的临时释放路径用于安装结束后自动清理)`。
 #[cfg(target_os = "macos")]
-pub fn resolve_helper_source_path() -> Option<PathBuf> {
+fn resolve_or_stage_helper_source(
+    bundled_singbox: &Path,
+    work_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), HelperError> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("prism-tun-helper"));
+        }
+        if let Ok(canon) = std::fs::canonicalize(&exe)
+            && let Some(dir) = canon.parent()
+        {
+            candidates.push(dir.join("prism-tun-helper"));
+        }
+    }
+    if let Some(dir) = bundled_singbox.parent() {
         candidates.push(dir.join("prism-tun-helper"));
     }
     // 本地开发兜底路径
@@ -421,7 +457,44 @@ pub fn resolve_helper_source_path() -> Option<PathBuf> {
             .join("prism-tun-helper"),
     );
 
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Ok((found, None));
+    }
+
+    #[cfg(prism_embedded_macos_helper)]
+    {
+        const EMBEDDED_HELPER: &[u8] = include_bytes!(env!("PRISM_EMBEDDED_MACOS_HELPER"));
+        std::fs::create_dir_all(work_dir)
+            .map_err(|e| HelperError::OperationFailed(format!("create work_dir failed: {e}")))?;
+        let staged = work_dir.join("prism-tun-helper.staged");
+        std::fs::write(&staged, EMBEDDED_HELPER).map_err(|e| {
+            HelperError::OperationFailed(format!("extract embedded helper failed: {e}"))
+        })?;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        }
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-cr"])
+            .arg(&staged)
+            .output();
+        let _ = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&staged)
+            .output();
+        tracing::info!(
+            "extracted embedded prism-tun-helper ({} bytes) -> {}",
+            EMBEDDED_HELPER.len(),
+            staged.display()
+        );
+        return Ok((staged.clone(), Some(staged)));
+    }
+
+    #[cfg(not(prism_embedded_macos_helper))]
+    let _ = work_dir;
+
+    #[allow(unreachable_code)]
+    Err(HelperError::HelperBinaryMissing)
 }
 
 /// 确保 macOS TUN 特权助手已安装且版本/内核指纹匹配。
@@ -434,7 +507,25 @@ pub fn ensure_helper_ready(
     bundled_singbox: &Path,
     work_dir: &Path,
 ) -> Result<HelperReadyOutcome, HelperError> {
-    if super::has_elevated_privilege() {
+    ensure_helper_ready_inner(bundled_singbox, work_dir, false)
+}
+
+/// 强制重新授权并修复/重装 macOS TUN 特权助手（设置页「修复重装 / 立即授权」入口）
+#[cfg(target_os = "macos")]
+pub fn install_or_repair_helper(
+    bundled_singbox: &Path,
+    work_dir: &Path,
+) -> Result<HelperReadyOutcome, HelperError> {
+    ensure_helper_ready_inner(bundled_singbox, work_dir, true)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_helper_ready_inner(
+    bundled_singbox: &Path,
+    work_dir: &Path,
+    force_reinstall: bool,
+) -> Result<HelperReadyOutcome, HelperError> {
+    if super::has_elevated_privilege() && !force_reinstall {
         return Ok(HelperReadyOutcome::AlreadyElevated);
     }
 
@@ -446,13 +537,14 @@ pub fn ensure_helper_ready(
     let expected_sha = sha256_file_hex(bundled_singbox)
         .map_err(|e| HelperError::OperationFailed(format!("hash bundled sing-box failed: {e}")))?;
 
-    if let Ok(status) = probe_helper_status()
+    if !force_reinstall
+        && let Ok(status) = probe_helper_status()
         && status.is_up_to_date(&expected_sha)
     {
         return Ok(HelperReadyOutcome::ReadyViaHelper);
     }
 
-    let src_helper = resolve_helper_source_path().ok_or(HelperError::HelperBinaryMissing)?;
+    let (src_helper, staged_cleanup) = resolve_or_stage_helper_source(bundled_singbox, work_dir)?;
     std::fs::create_dir_all(work_dir)
         .map_err(|e| HelperError::OperationFailed(format!("create work_dir failed: {e}")))?;
 
@@ -469,14 +561,20 @@ pub fn ensure_helper_ready(
         let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
     }
 
-    // 无论安装成功、取消或报错，退出作用域立即删除临时安装脚本
-    struct RemoveOnDrop(PathBuf);
-    impl Drop for RemoveOnDrop {
+    // 无论安装成功、取消或报错，退出作用域立即删除临时安装脚本与释放的临时二进制
+    struct RemoveFilesOnDrop(Vec<PathBuf>);
+    impl Drop for RemoveFilesOnDrop {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
-    let _cleanup = RemoveOnDrop(script_path.clone());
+    let mut to_clean = vec![script_path.clone()];
+    if let Some(staged) = staged_cleanup {
+        to_clean.push(staged);
+    }
+    let _cleanup = RemoveFilesOnDrop(to_clean);
 
     let prompt = "Prism 需要 macOS 管理员权限以配置一次 TUN 虚拟网卡权限服务（完成后日常启动与切换无需重复输入密码）。";
     tracing::info!(
@@ -570,6 +668,64 @@ pub fn stop_kernel_via_helper() -> anyhow::Result<()> {
     }
 }
 
+/// 卸载 macOS TUN 特权服务（弹出一次管理员授权，彻底移除 LaunchDaemon 与文件）
+#[cfg(target_os = "macos")]
+pub fn uninstall_helper(work_dir: &Path) -> Result<(), HelperError> {
+    let _guard = INSTALL_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let _ = stop_kernel_via_helper();
+    std::fs::create_dir_all(work_dir)
+        .map_err(|e| HelperError::OperationFailed(format!("create work_dir failed: {e}")))?;
+    let script = build_uninstall_script();
+    let script_path = work_dir.join("uninstall-tun-helper.sh");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&script_path, script.as_bytes()).map_err(|e| {
+            HelperError::OperationFailed(format!("write helper uninstall script failed: {e}"))
+        })?;
+        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+    }
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(script_path.clone());
+
+    let prompt = "Prism 需要 macOS 管理员权限以卸载 TUN 虚拟网卡权限服务并清理系统守护配置。";
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg("on run argv")
+        .arg("-e")
+        .arg(
+            "do shell script \"/bin/sh \" & quoted form of (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
+        )
+        .arg("-e")
+        .arg("end run")
+        .arg("--")
+        .arg(&script_path)
+        .arg(prompt)
+        .output()
+        .map_err(|e| HelperError::OperationFailed(format!("invoke osascript failed: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if is_osascript_user_cancelled(&stderr) {
+            return Err(HelperError::UserCancelled);
+        }
+        return Err(HelperError::OperationFailed(format!(
+            "osascript uninstall failed ({}): {}",
+            output.status, stderr
+        )));
+    }
+    set_helper_session_active(false);
+    Ok(())
+}
+
 /// panic hook 兜底停止：同步尽力通知助手回收 root 内核，绝不二次 panic
 #[cfg(target_os = "macos")]
 pub fn stop_kernel_via_helper_best_effort() {
@@ -611,8 +767,13 @@ mod tests {
         assert!(script.contains("chmod 0600 \"$HELPER_DIR/auth.token.new\""));
         assert!(script.contains("chown \"${OWNER_UID}:${OWNER_GID}\""));
         assert!(script.contains("xattr -cr"));
+        assert!(script.contains("codesign --force --sign -"));
         assert!(script.contains("launchctl bootstrap system \"$PLIST\""));
         assert!(script.contains("<string>com.prism.proxy.helper</string>"));
+
+        let uninstall = build_uninstall_script();
+        assert!(uninstall.contains("launchctl bootout system/com.prism.proxy.helper"));
+        assert!(uninstall.contains("rm -rf \"$HELPER_DIR\""));
     }
 
     #[test]

@@ -44,7 +44,7 @@
     }
   },
   "productName": "Prism",
-  "version": "0.4.39",
+  "version": "0.4.40",
   "identifier": "com.prism.proxy",
   "plugins": {},
   "app": {
@@ -54,13 +54,12 @@
     "windows": [
       {
         "title": "Prism Proxy",
-        "width": 1100,
-        "height": 720,
-        "minWidth": 1100,
-        "minHeight": 720,
-        "resizable": false,
-        "maximizable": false,
-        "fullscreen": false,
+        "width": 1180,
+        "height": 760,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "maximizable": true,
         "transparent": true,
         "decorations": false,
         "center": true

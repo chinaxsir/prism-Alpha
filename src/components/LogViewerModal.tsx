@@ -5,6 +5,7 @@ import {
   Eraser,
   FileTerminal,
   RefreshCw,
+  Search,
   X,
 } from "lucide-react";
 import clsx from "clsx";
@@ -94,6 +95,8 @@ interface LogViewerModalProps {
   compact?: boolean;
   /** 外部刷新信号：变化时立即重新拉取 */
   refreshSignal?: number;
+  /** 桌面端内嵌工作区模式（/logs 一级页面）：无遮罩、无 Portal、自带关键字搜索与单行 7 分类栏 */
+  inline?: boolean;
 }
 
 const levelColor = (level: string) =>
@@ -142,8 +145,10 @@ export default function LogViewerModal({
   initialModule = null,
   compact = false,
   refreshSignal = 0,
+  inline = false,
 }: LogViewerModalProps) {
   const { t } = useTranslation();
+  const [searchQuery, setSearchQuery] = useState("");
   // 【APP56 任务4】默认选中「内核」，不存在「全部」混合视图
   const [activeModule, setActiveModule] = useState<string>(initialModule ?? "Kernel");
   // 【APP62 任务4】一次性拿到全部分类日志 + 桶区间，切标签只在本地切片
@@ -199,8 +204,17 @@ export default function LogViewerModal({
       if (aimService) rows = rows.filter((e) => (e.service ?? "") === aimService);
       if (aimLevel) rows = rows.filter((e) => (e.level ?? "") === aimLevel);
     }
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      rows = rows.filter(
+        (e) =>
+          (e.message ?? "").toLowerCase().includes(q) ||
+          (e.level ?? "").toLowerCase().includes(q) ||
+          (e.nodeName ?? "").toLowerCase().includes(q),
+      );
+    }
     return rows;
-  }, [logs, buckets, activeModule, aimRunId, aimNode, aimService, aimLevel]);
+  }, [logs, buckets, activeModule, aimRunId, aimNode, aimService, aimLevel, searchQuery]);
 
   /** 【APP71 任务5】GoAIM 筛选下拉选项（来自当前桶内真实出现过的值） */
   const aimFilterOptions = useMemo(() => {
@@ -324,32 +338,53 @@ export default function LogViewerModal({
     }
   };
 
-  const modalNode = (
-    <div
-      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
-      onClick={closeModal}
-    >
+  const panelNode = (
       <div
-        className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border bg-surface"
+        className={clsx(
+          "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
+          inline ? "flex-1 min-h-0 w-full" : "max-h-[82vh] w-full max-w-2xl",
+        )}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 标题栏 */}
-        <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
-          <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-3">
+          <div className="flex items-center gap-2 shrink-0">
             <FileTerminal size={16} className="text-accent" />
             <h3 className="text-sm font-semibold">{t("logs.title")}</h3>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="rounded-full bg-surface-hover px-2 py-0.5 text-[11px] text-gray-400">
+          {inline && (
+            <div className="flex flex-1 max-w-sm items-center gap-2 rounded-lg border border-border bg-surface-card px-2.5 py-1">
+              <Search size={13} className="text-text-muted shrink-0" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("desktop.logs.searchPlaceholder")}
+                className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none placeholder:text-text-muted"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="text-text-muted hover:text-text"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="rounded-full bg-surface-hover px-2 py-0.5 text-[11px] text-gray-400 tabular-nums">
               {kb} KB / {t("logs.quotaSuffix")}
             </span>
-            <button
-              onClick={closeModal}
-              className="rounded p-1 text-gray-400 hover:bg-surface-hover hover:text-gray-200"
-              aria-label={t("common.close")}
-            >
-              <X size={16} />
-            </button>
+            {!inline && (
+              <button
+                onClick={closeModal}
+                className="rounded p-1 text-gray-400 hover:bg-surface-hover hover:text-gray-200"
+                aria-label={t("common.close")}
+              >
+                <X size={16} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -385,7 +420,9 @@ export default function LogViewerModal({
                 </span>
               </button>
             );
-            return (
+            return inline ? (
+              <div className="grid grid-cols-7 gap-1.5">{ordered.map(renderTab)}</div>
+            ) : (
               <>
                 <div className="grid grid-cols-4 gap-1.5">
                   {ordered.slice(0, 4).map(renderTab)}
@@ -558,6 +595,18 @@ export default function LogViewerModal({
           </div>
         )}
       </div>
+  );
+
+  if (inline) {
+    return panelNode;
+  }
+
+  const modalNode = (
+    <div
+      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
+      onClick={closeModal}
+    >
+      {panelNode}
     </div>
   );
 

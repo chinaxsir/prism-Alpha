@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Zap, Gauge, RefreshCw, ChevronRight, Search, Lock } from "lucide-react";
+import { Zap, Gauge, RefreshCw, ChevronRight, Search, Lock, Download, ShieldCheck } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import {
   getCoreStatus,
@@ -19,6 +19,7 @@ import {
   type GoAimStatus,
 } from "@/api/ipc";
 import { useCoreStore, isDummyNodeName, ensureAimListenersRegistered, syncAimSnapshot } from "@/stores/core";
+import { isDesktop } from "@/pro/gating";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
 import { delayClass, delayText, type Delay } from "@/utils/latency";
@@ -592,11 +593,32 @@ export default function Proxies() {
     }
   };
 
-  /// 【APP56 任务1.1】仅保留关键字搜索（分类胶囊已移除）
+  /// 【APP56 任务1.1】关键字搜索；桌面端额外支持按已验证解锁平台筛选 + ⌘K 聚焦搜索框
+  const desktop = isDesktop();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [unlockFilter, setUnlockFilter] = useState<string>("ALL");
+  const [inspectedNode, setInspectedNode] = useState<string | null>(null);
+  const [exportingPanel, setExportingPanel] = useState(false);
+
+  useEffect(() => {
+    if (!desktop) return;
+    if (searchParams.get("focus") === "search") {
+      searchInputRef.current?.focus();
+      const next = new URLSearchParams(searchParams);
+      next.delete("focus");
+      setSearchParams(next, { replace: true });
+    }
+  }, [desktop, searchParams, setSearchParams]);
+
   const keywordLower = keyword.trim().toLowerCase();
-  const filtered = nodes.filter(
-    (n) => !keywordLower || n.name.toLowerCase().includes(keywordLower),
-  );
+  const filtered = nodes.filter((n) => {
+    if (keywordLower && !n.name.toLowerCase().includes(keywordLower)) return false;
+    if (desktop && proActive && unlockFilter !== "ALL") {
+      return aimResults[n.name]?.services?.[unlockFilter]?.verdict === "VERIFIED";
+    }
+    return true;
+  });
 
   /// 【v0.4.26 / ACP10 任务4】手动指定节点已超时（温和提示，不自动切换）。
   const pinnedNodeTimedOut = useMemo(() => {
@@ -691,6 +713,7 @@ export default function Proxies() {
 
   const resetFilters = () => {
     setKeyword("");
+    setUnlockFilter("ALL");
   };
 
   /// 【APP56 任务2.2】排序规则：
@@ -762,11 +785,17 @@ export default function Proxies() {
         <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border bg-surface-card px-3 py-2">
           <Search size={14} className="shrink-0 text-gray-500" />
           <input
+            ref={searchInputRef}
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t("proxies.searchNodes")}
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-gray-600"
           />
+          {desktop && (
+            <kbd className="hidden sm:inline-flex items-center rounded border border-border bg-surface-hover px-1.5 py-0.5 text-[10px] font-mono text-text-muted">
+              ⌘K
+            </kbd>
+          )}
         </div>
         <button
           disabled={!proActive}
@@ -987,7 +1016,34 @@ export default function Proxies() {
           )}
       </div>
 
-      {/* 节点列表流（Shadowrocket 风格；测速完成后按延迟升序） */}
+      {/* 桌面端专属：Go Aim 七平台解锁快速筛选胶囊 */}
+      {desktop && proActive && (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[11px] font-medium text-text-muted mr-1">
+            {t("desktop.proxies.unlockFilter")}:
+          </span>
+          {(["ALL", ...AIM_DETAIL_ORDER] as const).map((plat) => {
+            const active = unlockFilter === plat;
+            return (
+              <button
+                key={plat}
+                type="button"
+                onClick={() => setUnlockFilter(plat)}
+                className={clsx(
+                  "rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  active
+                    ? "border-accent bg-accent/15 text-accent"
+                    : "border-border bg-surface-card text-text-muted hover:text-text hover:border-accent/30",
+                )}
+              >
+                {plat === "ALL" ? t("common.all") : plat}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 节点列表流：桌面端多列高密度网格 + 右侧常驻 Go Aim 解锁详情面板；移动端保持 Shadowrocket 单列 */}
       {sorted.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl bg-surface-card border border-border py-12 px-6 text-center">
           <Search size={22} className="text-gray-600" />
@@ -998,6 +1054,211 @@ export default function Proxies() {
           >
             {t("proxies.resetFilter")}
           </button>
+        </div>
+      ) : desktop ? (
+        <div className="flex items-start gap-4">
+          {/* 左侧：自适应 2~3 列高密度节点网格 */}
+          <div className="flex-1 min-w-0 grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-2.5">
+            {sorted.map((node) => {
+              const delay = lastDelay(node);
+              const selected = current === node.name;
+              const aimResult = aimResults[node.name];
+              const aimPlatforms = proActive ? aimListBadgesOf(aimResult) : [];
+              const proxyFailed = aimResult?.overallStatus === "PROXY_FAILED";
+              const inspected = (inspectedNode || current) === node.name;
+              return (
+                <div
+                  key={node.name}
+                  onMouseEnter={() => setInspectedNode(node.name)}
+                  onClick={() => {
+                    setInspectedNode(node.name);
+                    if (coreStatus === "running") {
+                      void handleSelect(node.name);
+                    }
+                  }}
+                  className={clsx(
+                    "group rounded-xl border p-3 text-left transition-all flex flex-col justify-between gap-2",
+                    coreStatus === "running" ? "cursor-pointer" : "cursor-default",
+                    selected
+                      ? "border-accent bg-accent/10 shadow-sm"
+                      : inspected
+                        ? "border-accent/40 bg-surface-card"
+                        : "border-border bg-surface-card hover:border-accent/35",
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={clsx(
+                          "shrink-0 w-2 h-2 rounded-full",
+                          selected ? "bg-accent" : "bg-border-strong",
+                        )}
+                      />
+                      <span
+                        title={node.name}
+                        className={clsx(
+                          "truncate text-[13px]",
+                          selected ? "font-bold text-text" : "font-medium text-text/90",
+                        )}
+                      >
+                        {node.name}
+                      </span>
+                    </div>
+                    <span
+                      className={clsx(
+                        "shrink-0 text-xs font-mono tabular-nums font-semibold",
+                        delayClass(delay),
+                      )}
+                    >
+                      {delayText(delay, resolved)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1 flex-wrap min-w-0">
+                      <span className="px-1.5 py-0.5 rounded bg-surface-hover text-[10px] font-mono uppercase text-text-muted">
+                        {protocolTag(node.type)}
+                      </span>
+                      {aimBestNode?.name === node.name && (
+                        <span className="rounded bg-[#24B414]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#24B414]">
+                          {t("proxies.aimRecommended")}
+                        </span>
+                      )}
+                      {proxyFailed && (
+                        <span className="px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/30 text-[10px]">
+                          {t("proxies.aimDetail.proxyFailed")}
+                        </span>
+                      )}
+                      {aimPlatforms.map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-1.5 py-0.5 rounded border text-[10px] font-medium bg-[#24B414]/12 text-[#24B414] border-[#24B414]/30"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                    {aimResult?.probed && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDetailNode(node.name);
+                        }}
+                        className="xl:hidden px-1.5 py-0.5 rounded border border-border text-[10px] text-text-muted hover:text-accent hover:border-accent/40"
+                      >
+                        {t("proxies.aimDetail.detail")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 右侧：常驻 Go Aim 七平台五态详情面板（宽屏 xl 以上直出，免反复弹遮罩） */}
+          {(() => {
+            const targetName = inspectedNode || current || sorted[0]?.name || "";
+            const targetEntry = nodes.find((n) => n.name === targetName);
+            const targetRes = targetName ? aimResults[targetName] : undefined;
+            const badges = aimDetailBadgesOf(targetRes);
+            const handleExportSide = async () => {
+              if (!targetName || exportingPanel) return;
+              setExportingPanel(true);
+              try {
+                const text = formatStandardNodeAimReport({
+                  node: targetName,
+                  protocol: protocolTag(targetEntry?.type ?? ""),
+                  result: targetRes,
+                  lang: resolved,
+                });
+                await navigator.clipboard?.writeText(text).catch(() => undefined);
+                await exportSingleNodeReport(targetName, text);
+                toast.success(t("proxies.aimDetail.exported"));
+              } catch (e) {
+                toast.error(sanitizeUiError(e, resolved).message);
+              } finally {
+                setExportingPanel(false);
+              }
+            };
+            return (
+              <aside className="hidden xl:flex w-[300px] shrink-0 sticky top-0 flex-col rounded-2xl border border-border bg-surface-card p-4 gap-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
+                      <ShieldCheck size={13} className="text-accent" />
+                      <span>Go Aim · 7 Platforms</span>
+                    </div>
+                    <div className="mt-1 text-sm font-bold text-text truncate" title={targetName}>
+                      {targetName || "—"}
+                    </div>
+                  </div>
+                  {targetEntry && (
+                    <span className="shrink-0 rounded bg-surface-hover px-1.5 py-0.5 text-[10px] font-mono uppercase text-text-muted">
+                      {protocolTag(targetEntry.type)}
+                    </span>
+                  )}
+                </div>
+
+                {!targetRes || !targetRes.probed ? (
+                  <div className="rounded-xl border border-dashed border-border p-4 text-center text-xs text-text-muted leading-relaxed">
+                    {t("desktop.proxies.detailEmpty")}
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between rounded-xl bg-surface-hover/60 px-3 py-2 text-xs tabular-nums">
+                      <span className="text-text-muted">Score</span>
+                      <span className="font-bold text-emerald-500">{targetRes.score} pt</span>
+                      <span className="text-text-muted">RTT</span>
+                      <span className={clsx("font-mono font-semibold", delayClass(targetRes.delayMs ?? 0))}>
+                        {delayText(targetRes.delayMs ?? 0, resolved)}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {badges.map((plat) => {
+                        const sv = targetRes.services?.[plat];
+                        const v = sv?.verdict ?? "UNKNOWN";
+                        return (
+                          <div
+                            key={plat}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface/50 px-2.5 py-1.5 text-xs"
+                          >
+                            <span className="font-semibold text-text">{plat}</span>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {sv?.elapsedMs ? (
+                                <span className="text-[10px] font-mono text-text-muted tabular-nums">
+                                  {sv.elapsedMs}ms
+                                </span>
+                              ) : null}
+                              <span
+                                className={clsx(
+                                  "rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap",
+                                  AIM_VERDICT_STYLE[v] ?? AIM_VERDICT_STYLE.UNKNOWN,
+                                )}
+                              >
+                                {formatAimVerdict(v, resolved)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={exportingPanel}
+                      onClick={() => void handleExportSide()}
+                      className="mt-1 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-border bg-surface-hover px-3 py-2 text-xs font-medium text-text hover:border-accent/40 hover:text-accent transition-colors disabled:opacity-50"
+                    >
+                      <Download size={13} />
+                      <span>{t("desktop.proxies.exportReport")}</span>
+                    </button>
+                  </>
+                )}
+              </aside>
+            );
+          })()}
         </div>
       ) : (
       <div className="rounded-2xl bg-surface-card overflow-hidden border border-border">

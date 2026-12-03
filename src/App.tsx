@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import {
   AppControlBanner,
   AppControlModal,
@@ -17,6 +17,13 @@ const Subscription = lazy(() => import("@/pages/Subscription"));
 const Analytics = lazy(() => import("@/pages/Analytics"));
 const Settings = lazy(() => import("@/pages/Settings"));
 const ProxiesHub = lazy(() => import("@/pages/ProxiesHub"));
+const Connections = lazy(() => import("@/pages/Connections"));
+const Rules = lazy(() => import("@/pages/Rules"));
+const GoCus = lazy(() => import("@/pages/GoCus"));
+const GoAimPage = lazy(() => import("@/pages/GoAimPage"));
+const GoLanPage = lazy(() => import("@/pages/GoLanPage"));
+const LogsPage = lazy(() => import("@/pages/LogsPage"));
+import DesktopPageFrame from "@/pages/DesktopPageFrame";
 import {
   applyThemeToDom,
   ensureAimListenersRegistered,
@@ -38,6 +45,7 @@ import {
   getCoreStatus,
   getRuntimeSnapshot,
   getSettings,
+  startCore,
   stopCore,
   getGoAimStatus,
   getGoLanSettings,
@@ -55,6 +63,8 @@ import { isDesktop, isMobile } from "@/pro/gating";
 
 export default function App() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const desktop = isDesktop();
   const initPro = useProStore((s) => s.init);
 
   // 窗口尺寸变化监听（移动端安全区适配）
@@ -535,6 +545,78 @@ export default function App() {
     };
   }, []);
 
+  // 桌面端商业级全局快捷键（仅 isDesktop 生效，输入框聚焦时自动忽略）：
+  // ⌘1~⌘9 快速切页 / ⌘, 打开设置 / ⌘K 聚焦节点搜索 / ⌘⇧P 一键启停内核
+  useEffect(() => {
+    if (!desktop) return;
+    const routesByDigit: Record<string, string> = {
+      "1": "/dashboard",
+      "2": "/proxies",
+      "3": "/connections",
+      "4": "/rules",
+      "5": "/subscription",
+      "6": "/go-aim",
+      "7": "/go-lan",
+      "8": "/go-cus",
+      "9": "/analytics",
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const ae = document.activeElement as HTMLElement | null;
+      const inField =
+        !!ae &&
+        (ae.tagName === "INPUT" ||
+          ae.tagName === "TEXTAREA" ||
+          ae.tagName === "SELECT" ||
+          ae.isContentEditable);
+      if (inField) return;
+
+      if (!e.shiftKey && e.key in routesByDigit) {
+        e.preventDefault();
+        navigate(routesByDigit[e.key]);
+        return;
+      }
+      if (!e.shiftKey && e.key === ",") {
+        e.preventDefault();
+        navigate("/settings");
+        return;
+      }
+      if (!e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        navigate("/proxies?focus=search");
+        return;
+      }
+      if (e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        const store = useCoreStore.getState();
+        if (store.status === "starting" || store.status === "stopping") return;
+        if (store.status === "running") {
+          void stopCore()
+            .then(() => {
+              store.resetAnalytics();
+              store.setStatus("stopped");
+              store.setUptime(0);
+              store.setStartedAtMs(null);
+            })
+            .catch((err) => toast.error(String(err)));
+        } else {
+          store.setStatus("starting");
+          void startCore()
+            .then(() => {
+              store.resetAnalytics();
+              store.setStatus("running");
+            })
+            .catch((err) => {
+              store.setStatus("error");
+              toast.error(String(err));
+            });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [desktop, navigate]);
+
   return (
     <div className="flex flex-col h-screen bg-surface text-gray-200 overflow-hidden">
       <TitleBar />
@@ -565,8 +647,54 @@ export default function App() {
               <Route path="/dashboard" element={<Dashboard />} />
               <Route path="/proxies" element={<ProxiesHub />} />
               <Route path="/subscription" element={<Subscription />} />
-              <Route path="/rules" element={<Navigate to="/proxies?tab=rules" replace />} />
-              <Route path="/connections" element={<Navigate to="/proxies?tab=connections" replace />} />
+              <Route
+                path="/rules"
+                element={
+                  desktop ? (
+                    <DesktopPageFrame titleKey="nav.rules">
+                      <Rules />
+                    </DesktopPageFrame>
+                  ) : (
+                    <Navigate to="/proxies?tab=rules" replace />
+                  )
+                }
+              />
+              <Route
+                path="/connections"
+                element={
+                  desktop ? (
+                    <DesktopPageFrame titleKey="nav.connections">
+                      <Connections />
+                    </DesktopPageFrame>
+                  ) : (
+                    <Navigate to="/proxies?tab=connections" replace />
+                  )
+                }
+              />
+              <Route
+                path="/go-aim"
+                element={desktop ? <GoAimPage /> : <Navigate to="/proxies" replace />}
+              />
+              <Route
+                path="/go-lan"
+                element={desktop ? <GoLanPage /> : <Navigate to="/settings?focus=goLan" replace />}
+              />
+              <Route
+                path="/go-cus"
+                element={
+                  desktop ? (
+                    <DesktopPageFrame titleKey="engine.goCus">
+                      <GoCus />
+                    </DesktopPageFrame>
+                  ) : (
+                    <Navigate to="/proxies?tab=goCus" replace />
+                  )
+                }
+              />
+              <Route
+                path="/logs"
+                element={desktop ? <LogsPage /> : <Navigate to="/settings" replace />}
+              />
               <Route path="/analytics" element={<Analytics />} />
               <Route path="/settings" element={<Settings />} />
             </Routes>

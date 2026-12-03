@@ -37,7 +37,11 @@ import {
   openExternalUrl,
   getKernelInfo,
   recheckAppControl,
+  getMacOsTunHelperStatus,
+  installMacOsTunHelper,
+  uninstallMacOsTunHelper,
   type GoLanSettings,
+  type MacOsTunHelperStatus,
 } from "@/api/ipc";
 import { useAppControlStore } from "@/stores/appControl";
 import { formatVersionTag, hasUpdateBadge } from "@/utils/versionPolicy";
@@ -50,7 +54,7 @@ import LogViewerModal from "@/components/LogViewerModal";
 import ProManageModal, { fmtDateTime } from "@/components/ProManageModal";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
-import { isMacOS, isMobile } from "@/pro/gating";
+import { isDesktop, isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
@@ -137,7 +141,56 @@ export default function Settings() {
   // 端口草稿：仅 blur/Enter 提交（校验 1024-65535），提交前不回写 form
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const mobile = isMobile();
+  const desktop = isDesktop();
   const macOS = isMacOS();
+  const [tunHelper, setTunHelper] = useState<MacOsTunHelperStatus | null>(null);
+  const [tunHelperBusy, setTunHelperBusy] = useState(false);
+
+  const refreshTunHelper = useCallback(() => {
+    if (!macOS) return;
+    getMacOsTunHelperStatus()
+      .then(setTunHelper)
+      .catch(() => undefined);
+  }, [macOS]);
+
+  useEffect(() => {
+    refreshTunHelper();
+  }, [refreshTunHelper, mode]);
+
+  const handleInstallTunHelper = async () => {
+    if (tunHelperBusy) return;
+    setTunHelperBusy(true);
+    try {
+      const next = await installMacOsTunHelper();
+      setTunHelper(next);
+      toast.success(t("desktop.tunHelper.installedToast"));
+    } catch (e) {
+      toast.error(translateBackendMessage(String(e), lang));
+    } finally {
+      setTunHelperBusy(false);
+    }
+  };
+
+  const handleUninstallTunHelper = async () => {
+    if (tunHelperBusy) return;
+    setTunHelperBusy(true);
+    try {
+      const next = await uninstallMacOsTunHelper();
+      setTunHelper(next);
+      const st = await getCoreStatus().catch(() => null);
+      if (st) {
+        setRunMode(st.mode);
+        setForm((f) => ({ ...f, mode: st.mode }));
+        useCoreStore.getState().setMode(st.mode);
+        useCoreStore.getState().setStatus(st.status);
+      }
+      toast.success(t("desktop.tunHelper.uninstalledToast"));
+    } catch (e) {
+      toast.error(translateBackendMessage(String(e), lang));
+    } finally {
+      setTunHelperBusy(false);
+    }
+  };
   const [showActivate, setShowActivate] = useState(false);
   // 【APP-12 任务2.2/2.3】Go Lan 配置弹窗与 Pro 授权详情弹窗开关
   const [goLanModalOpen, setGoLanModalOpen] = useState(false);
@@ -296,17 +349,25 @@ export default function Settings() {
     };
   }, []);
 
-  // ipa-8：仪表盘 Go Lan 卡片「配置」跳转锚点——进入设置页后滚动定位到回家网络卡片
+  // 跳转锚点：支持 ?focus=goLan / ?focus=mode / ?focus=pro 平滑定位
   const [searchParams] = useSearchParams();
   useEffect(() => {
-    if (searchParams.get("focus") === "goLan") {
-      const timer = setTimeout(() => {
-        document
-          .getElementById("go-lan-card")
-          ?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 150);
-      return () => clearTimeout(timer);
-    }
+    const focus = searchParams.get("focus");
+    const targetId =
+      focus === "goLan"
+        ? "go-lan-card"
+        : focus === "mode"
+          ? "inbound-mode-section"
+          : focus === "pro"
+            ? "pro-license-section"
+            : null;
+    if (!targetId) return;
+    const timer = setTimeout(() => {
+      document
+        .getElementById(targetId)
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 150);
+    return () => clearTimeout(timer);
   }, [searchParams]);
 
   // 【APP-9 任务1.3】本机局域网 IP（allow_lan 开启后展示给其他设备配置代理）
@@ -502,7 +563,7 @@ export default function Settings() {
         ref={scrollRef}
         className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-none"
       >
-        <div className="space-y-5 max-w-3xl">
+        <div className={clsx("space-y-5", desktop ? "max-w-4xl" : "max-w-3xl")}>
       <div className="flex items-center justify-between">
         <h1 className="text-[22px] font-bold tracking-tight">{t("settings.title")}</h1>
         {/* 【APP45 任务3】全量自动保存：彻底移除右上角「保存」按钮，
@@ -562,6 +623,7 @@ export default function Settings() {
 
       {/* 接入模式：iOS/Android 系统强制 TUN 接管，无切换意义，移动端不渲染 */}
       {!mobile && (
+        <div id="inbound-mode-section">
         <SettingsGroup
           title={t("settings.mode")}
           icon={<Wifi size={18} />}
@@ -620,7 +682,79 @@ export default function Settings() {
               {macOS ? t("settings.tunHintMac") : t("settings.tunHint")}
             </div>
           )}
+          {/* macOS 专属：TUN 特权服务状态与一键授权 / 修复 / 卸载控制栏 */}
+          {macOS && (
+            <div className="px-3.5 py-3 border-t border-border bg-surface/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-text">
+                    {t("desktop.tunHelper.title")}
+                  </span>
+                  <span
+                    className={clsx(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold",
+                      tunHelper?.elevated || (tunHelper?.installed && tunHelper?.upToDate)
+                        ? "bg-emerald-500/12 text-emerald-500"
+                        : tunHelper?.installed
+                          ? "bg-amber-500/12 text-amber-500"
+                          : "bg-surface-hover text-text-muted",
+                    )}
+                  >
+                    <span
+                      className={clsx(
+                        "w-1.5 h-1.5 rounded-full",
+                        tunHelper?.elevated || (tunHelper?.installed && tunHelper?.upToDate)
+                          ? "bg-emerald-500"
+                          : tunHelper?.installed
+                            ? "bg-amber-500"
+                            : "bg-gray-400",
+                      )}
+                    />
+                    {tunHelper?.elevated
+                      ? t("desktop.tunHelper.elevated")
+                      : tunHelper?.installed && tunHelper?.upToDate
+                        ? t("desktop.tunHelper.ready")
+                        : tunHelper?.installed
+                          ? t("desktop.tunHelper.outdated")
+                          : t("desktop.tunHelper.notInstalled")}
+                  </span>
+                </div>
+                <div className="text-[11px] text-text-muted mt-0.5 leading-relaxed">
+                  {tunHelper?.installed && tunHelper?.upToDate
+                    ? t("desktop.tunHelper.descReady", {
+                        ver: tunHelper.helperVersion || tunHelper.expectedVersion,
+                      })
+                    : tunHelper?.installed
+                      ? t("desktop.tunHelper.descOutdated")
+                      : t("desktop.tunHelper.descNeedAuth")}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={tunHelperBusy}
+                  onClick={() => void handleInstallTunHelper()}
+                  className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white hover:brightness-105 transition-all disabled:opacity-50"
+                >
+                  {tunHelper?.installed
+                    ? t("desktop.tunHelper.repair")
+                    : t("desktop.tunHelper.install")}
+                </button>
+                {tunHelper?.installed && (
+                  <button
+                    type="button"
+                    disabled={tunHelperBusy}
+                    onClick={() => void handleUninstallTunHelper()}
+                    className="rounded-lg border border-red-500/30 bg-red-500/8 px-3 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/15 transition-colors disabled:opacity-50"
+                  >
+                    {t("desktop.tunHelper.uninstall")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </SettingsGroup>
+        </div>
       )}
 
       {/* 本地入站 */}
@@ -901,7 +1035,7 @@ export default function Settings() {
       {!proUnlocked &&
       entitlement.status !== "offline" &&
       !(entitlement.status === "active" && entitlement.buyoutOutOfScope) ? (
-        <div className="rounded-xl bg-surface border border-border p-4 space-y-3">
+        <div id="pro-license-section" className="rounded-xl bg-surface border border-border p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-lg bg-surge-amber/15 flex items-center justify-center shrink-0">
@@ -951,6 +1085,7 @@ export default function Settings() {
            与上方 Go Lan 卡片视觉层次完全统一；整张卡片含第二行与右侧
            「授权信息 >」入口，点击任意位置均弹出授权信息窗口 */
         <button
+          id="pro-license-section"
           type="button"
           onClick={() => setProManageOpen(true)}
           className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left transition-colors hover:border-emerald-500/30"

@@ -10,7 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
 
-use crate::core::state::{AppState, CoreStatus, OutboundMode};
+use crate::core::state::{AppState, CoreStatus, OutboundMode, RunMode};
 use crate::ipc::commands;
 
 /// 托盘唯一 ID
@@ -62,6 +62,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
         type MenuFingerprint = (
             bool,
             OutboundMode,
+            RunMode,
             Option<String>,
             bool,
             bool,
@@ -76,6 +77,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
                 continue;
             };
             let running = *state.status.read() == CoreStatus::Running;
+            let run_mode = *state.mode.read();
             let (mode, node, go_aim_enabled) = {
                 let s = state.settings.read();
                 (s.outbound_mode, s.selected_node.clone(), s.go_aim_enabled)
@@ -104,6 +106,7 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
             let fp: MenuFingerprint = (
                 running,
                 mode,
+                run_mode,
                 node,
                 pro_unlocked,
                 go_aim_enabled,
@@ -209,6 +212,25 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     // Pro 引擎快捷开关（未激活 Pro 时置灰禁用，与主界面门控保持一致）
     let pro_unlocked = state.is_pro_active();
+    let run_mode = *state.mode.read();
+    let inbound_sys = CheckMenuItem::with_id(
+        app,
+        "inbound_sysproxy",
+        "系统代理 (System Proxy)",
+        true,
+        run_mode == RunMode::SystemProxy,
+        None::<&str>,
+    )?;
+    let inbound_tun = CheckMenuItem::with_id(
+        app,
+        "inbound_tun",
+        "TUN 虚拟网卡 (增强模式)",
+        pro_unlocked,
+        run_mode == RunMode::Tun,
+        None::<&str>,
+    )?;
+    let inbound_submenu =
+        Submenu::with_items(app, "🛡️ 接入模式", true, &[&inbound_sys, &inbound_tun])?;
     let go_aim_enabled = pro_unlocked && state.settings.read().go_aim_enabled;
     let go_lan_enabled = pro_unlocked && state.go_lan.read().enabled;
     let go_cus_enabled = pro_unlocked && state.go_cus.read().enabled;
@@ -262,6 +284,7 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &mode_rule,
             &mode_global,
             &mode_direct,
+            &inbound_submenu,
             &sep3,
             &node_submenu,
             &test_all,
@@ -362,6 +385,8 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "mode_rule" => set_mode(app, OutboundMode::Rule),
         "mode_global" => set_mode(app, OutboundMode::Global),
         "mode_direct" => set_mode(app, OutboundMode::Direct),
+        "inbound_sysproxy" => set_run_mode(app, RunMode::SystemProxy),
+        "inbound_tun" => set_run_mode(app, RunMode::Tun),
         "aim_auto_select" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -397,6 +422,18 @@ fn set_mode(app: &AppHandle, mode: OutboundMode) {
     tauri::async_runtime::spawn(async move {
         if let Some(state) = app.try_state::<AppState>() {
             let _ = commands::set_outbound_mode(mode, app.clone(), state).await;
+        }
+    });
+}
+
+fn set_run_mode(app: &AppHandle, mode: RunMode) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Err(e) = commands::set_mode(mode, app.clone(), state).await {
+                tracing::warn!("tray set_run_mode failed: {e}");
+                show_main_window(&app);
+            }
         }
     });
 }

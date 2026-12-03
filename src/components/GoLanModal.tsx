@@ -229,9 +229,11 @@ function parseWgConf(text: string): Partial<GoLanForm> | null {
 interface Props {
   open: boolean;
   onClose: () => void;
+  /** 桌面端内嵌工作区模式（/go-lan 一级页面）：无遮罩、无 Portal、保存后停留在页内 */
+  inline?: boolean;
 }
 
-function GoLanModal({ open, onClose }: Props) {
+function GoLanModal({ open, onClose, inline = false }: Props) {
   const { t, resolved } = useTranslation();
   const goLanCached = useCoreStore((s) => s.goLanSettings);
   const setGoLanSettings = useCoreStore((s) => s.setGoLanSettings);
@@ -831,7 +833,9 @@ function GoLanModal({ open, onClose }: Props) {
       } else {
         toast.success(t("goLan.saved"));
       }
-      closeModal();
+      if (!inline) {
+        closeModal();
+      }
       void invokeWithTimeout(() => getGoLanSettings(), "getGoLanSettings")
         .then((fresh) => {
           setGoLanSettings(fresh);
@@ -846,33 +850,32 @@ function GoLanModal({ open, onClose }: Props) {
 
   if (!open) return null;
 
-  const modalNode = (
-    <div
-      className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
-      onClick={handleForceClose}
-    >
-      {/* 【APP-4 任务4.2】三段式布局：固定头部 / 可滚动中部 / 固定底部，
-          底部保存按钮永远完整显示不被屏幕截断 */}
+  const panelNode = (
       <div
-        className="flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface"
+        className={clsx(
+          "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
+          inline ? "w-full flex-1 min-h-0" : "max-h-[82vh] w-full max-w-md",
+        )}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 标题栏（固定） */}
-        <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Home size={16} className="text-accent" />
-            <h3 className="text-sm font-semibold">{t("goLan.modalTitle")}</h3>
+        {!inline && (
+          <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
+            <div className="flex items-center gap-2">
+              <Home size={16} className="text-accent" />
+              <h3 className="text-sm font-semibold">{t("goLan.modalTitle")}</h3>
+            </div>
+            {/* 【APP63 任务3.1】× 关闭按钮：无条件同步关闭，绝不等待 IPC */}
+            <button
+              type="button"
+              onClick={handleForceClose}
+              className="rounded p-1 text-gray-400 hover:bg-surface-hover hover:text-gray-200"
+              aria-label={t("common.close")}
+            >
+              <X size={16} />
+            </button>
           </div>
-          {/* 【APP63 任务3.1】× 关闭按钮：无条件同步关闭，绝不等待 IPC */}
-          <button
-            type="button"
-            onClick={handleForceClose}
-            className="rounded p-1 text-gray-400 hover:bg-surface-hover hover:text-gray-200"
-            aria-label={t("common.close")}
-          >
-            <X size={16} />
-          </button>
-        </div>
+        )}
 
         {/* 可滚动表单区（Portal 脱离 <main overflow-y-auto>，overscroll-contain + touch-pan-y 杜绝 iOS WKWebView 触摸层假死） */}
         <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain touch-pan-y px-4 py-3">
@@ -1426,23 +1429,40 @@ function GoLanModal({ open, onClose }: Props) {
         {/* 底部操作栏（固定，永不被屏幕底部截断） */}
         <div className="flex shrink-0 gap-2 border-t border-border bg-surface px-4 py-3">
           {/* 【APP63 任务3.1】取消按钮：无条件同步关闭，即使 saving 卡死也能退出 */}
-          <button
-            type="button"
-            onClick={handleForceClose}
-            className="pressable flex-1 rounded-md border border-border bg-surface px-3 py-2 text-xs font-medium text-gray-300 transition-colors hover:bg-surface-hover"
-          >
-            {t("common.cancel")}
-          </button>
+          {!inline && (
+            <button
+              type="button"
+              onClick={handleForceClose}
+              className="pressable flex-1 rounded-md border border-border bg-surface px-3 py-2 text-xs font-medium text-gray-300 transition-colors hover:bg-surface-hover"
+            >
+              {t("common.cancel")}
+            </button>
+          )}
           <button
             type="button"
             onClick={handleSave}
             disabled={busy}
-            className="pressable flex-1 rounded-md bg-accent px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
+            className={clsx(
+              "pressable rounded-md bg-accent px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50",
+              inline ? "ml-auto min-w-[140px]" : "flex-1",
+            )}
           >
             {busy ? t("goLan.saving") : t("goLan.saveConfig")}
           </button>
         </div>
       </div>
+  );
+
+  if (inline) {
+    return panelNode;
+  }
+
+  const modalNode = (
+    <div
+      className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
+      onClick={handleForceClose}
+    >
+      {panelNode}
     </div>
   );
 

@@ -339,7 +339,7 @@ export function AppControlModal() {
     return null;
   }
 
-  const desktopOffset = isDesktop() ? "top-9" : "top-0";
+  const desktopOffset = isDesktop() ? "top-11" : "top-0";
 
   const handleRecheckSecurity = async () => {
     if (rechecking) return;
@@ -443,7 +443,7 @@ export function UpdateSheetModal() {
   // 若已进入全屏强阻断态，由 AppControlModal 唯一接管，避免双层弹窗叠加
   if (controlBlock && !controlBlock.pendingDisconnect) return null;
 
-  const desktopOffset = isDesktop() ? "top-9" : "top-0";
+  const desktopOffset = isDesktop() ? "top-11" : "top-0";
 
   return createPortal(
     <div

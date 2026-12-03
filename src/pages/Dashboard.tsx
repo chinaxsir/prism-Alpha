@@ -9,6 +9,15 @@ import {
   Crosshair,
   Home,
   Wand2,
+  Shield,
+  Wifi,
+  Copy,
+  Check,
+  Gauge,
+  RefreshCw,
+  ArrowUpRight,
+  Lock,
+  AlertCircle,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import clsx from "clsx";
@@ -29,7 +38,13 @@ import {
   getGoCusSettings,
   saveGoCusSettings,
   isGoLanConfigured,
+  getMacOsTunHelperStatus,
+  setMode as setCoreRunMode,
+  testAllDelays,
+  triggerGoLanHandshakes,
+  type MacOsTunHelperStatus,
 } from "@/api/ipc";
+import { isDesktop, isMacOS } from "@/pro/gating";
 import {
   useCoreStore,
   isDummyNodeName,
@@ -230,6 +245,26 @@ export default function Dashboard() {
   const aimProgress = useCoreStore((s) => s.aimProgress);
   // 【v0.4.17】Go AIM 最近事件：探测中用它展示「正在检测: 节点」
   const aimEvent = useCoreStore((s) => s.aimEvent);
+  const aimResults = aim?.results ?? {};
+  const runMode = useCoreStore((s) => s.mode);
+  const settings = useCoreStore((s) => s.settings);
+  const memoryBytes = useCoreStore((s) => s.memoryUsage);
+  const connections = useCoreStore((s) => s.connections);
+  const analytics = useCoreStore((s) => s.analytics);
+
+  const desktop = isDesktop();
+  const macOS = isMacOS();
+  const [tunHelper, setTunHelper] = useState<MacOsTunHelperStatus | null>(null);
+  const [speedTesting, setSpeedTesting] = useState(false);
+  const [switchingInbound, setSwitchingInbound] = useState(false);
+  const [copiedProxy, setCopiedProxy] = useState(false);
+
+  useEffect(() => {
+    if (!macOS) return;
+    getMacOsTunHelperStatus()
+      .then(setTunHelper)
+      .catch(() => undefined);
+  }, [macOS, runMode, status]);
 
   const running = status === "running";
   // 【APP53 任务1.2】运行模式字样已从主控卡移除，outboundMode/mode 不再直接渲染；
@@ -651,6 +686,587 @@ export default function Dashboard() {
       );
     }
   };
+
+  // ---- 桌面端（macOS）专属 12 栅格 Bento 指挥舱 ----
+  if (desktop) {
+    const activeConnsCount = running ? connections.filter((c) => c.active).length : 0;
+    const proxyBytes = analytics.proxyBytes ?? 0;
+    const directBytes = analytics.directBytes ?? 0;
+    const lanBytes = analytics.lanBytes ?? 0;
+    const shareTotal = proxyBytes + directBytes + lanBytes;
+    const proxyPct = shareTotal > 0 ? Math.round((proxyBytes / shareTotal) * 100) : 0;
+    const directPct = shareTotal > 0 ? Math.round((directBytes / shareTotal) * 100) : 0;
+    const lanPct = shareTotal > 0 ? Math.max(0, 100 - proxyPct - directPct) : 0;
+
+    const activeNodeAim = aimResults[rawNodeName];
+    const verifiedPlatforms = activeNodeAim
+      ? ["GPT", "Claude", "Gemini", "NF", "YT", "Disney+", "TK"].filter(
+          (p) => activeNodeAim.services?.[p]?.verdict === "VERIFIED",
+        )
+      : [];
+
+    const enabledLanProfiles = (lan?.profiles ?? []).filter((p) => p.enabled);
+    const cusEnabledModules = (cus?.modules ?? []).filter((m) => m.enabled).length;
+
+    const handleQuickSpeedtest = async () => {
+      if (speedTesting) return;
+      setSpeedTesting(true);
+      try {
+        await testAllDelays();
+        toast.success(t("proxies.tested"));
+      } catch (e) {
+        toast.error(translateBackendMessage(String(e), lang));
+      } finally {
+        setSpeedTesting(false);
+      }
+    };
+
+    const handleQuickSwitchInbound = async () => {
+      if (switchingInbound) return;
+      const targetMode = runMode === "tun" ? "systemProxy" : "tun";
+      if (targetMode === "tun" && !proUnlocked) return;
+      const prev = runMode;
+      setSwitchingInbound(true);
+      setMode(targetMode);
+      try {
+        await setCoreRunMode(targetMode);
+        const st = await getCoreStatus();
+        setMode(st.mode);
+        setStatus(st.status);
+        toast.success(
+          st.status === "running"
+            ? t("settings.modeSwitchedRunning")
+            : t("settings.modeSwitchedNext"),
+        );
+      } catch (e) {
+        setMode(prev);
+        toast.error(translateBackendMessage(String(e), lang));
+      } finally {
+        setSwitchingInbound(false);
+      }
+    };
+
+    const handleCopyProxy = () => {
+      const addr = `127.0.0.1:${settings.mixedPort}`;
+      navigator.clipboard?.writeText(addr).catch(() => undefined);
+      setCopiedProxy(true);
+      toast.success(`${t("common.copied")}: ${addr}`);
+      window.setTimeout(() => setCopiedProxy(false), 1500);
+    };
+
+    const handleWakeGoLan = async () => {
+      try {
+        await triggerGoLanHandshakes();
+        toast.success(t("desktop.dashboard.handshakeSent"));
+      } catch (e) {
+        toast.error(translateBackendMessage(String(e), lang));
+      }
+    };
+
+    const helperReady = Boolean(tunHelper?.elevated || (tunHelper?.installed && tunHelper?.upToDate));
+
+    return (
+      <div className="flex-1 flex flex-col gap-3.5 min-h-full pb-2">
+        {/* 顶部轻量标题与快捷操作行（启停与出站模式已融合至顶部 TitleBar） */}
+        <div className="flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <h1 className="text-xl font-bold tracking-tight text-text">{t("dashboard.title")}</h1>
+            <span
+              className={clsx(
+                "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium border tabular-nums",
+                running
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                  : status === "starting"
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
+                    : manualStartFailed
+                      ? "border-red-500/30 bg-red-500/10 text-red-500"
+                      : "border-border bg-surface-card text-text-muted",
+              )}
+            >
+              <span
+                className={clsx(
+                  "w-1.5 h-1.5 rounded-full",
+                  running
+                    ? "bg-emerald-500 animate-pulse"
+                    : status === "starting"
+                      ? "bg-amber-400 animate-pulse"
+                      : manualStartFailed
+                        ? "bg-red-500"
+                        : "bg-gray-400",
+                )}
+              />
+              {running
+                ? `${t("status.connected")} · ${formatUptime(displayUptimeSecs)}`
+                : status === "starting"
+                  ? t("status.starting")
+                  : manualStartFailed
+                    ? t("status.startFailed")
+                    : t("status.disconnected")}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={speedTesting || nodes.length === 0}
+              onClick={() => void handleQuickSpeedtest()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface-card px-3 py-1.5 text-xs font-medium text-text hover:border-accent/40 hover:text-accent transition-colors disabled:opacity-50"
+            >
+              <Gauge size={13} className={speedTesting ? "animate-spin" : ""} />
+              <span>{t("desktop.dashboard.quickSpeedtest")}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 紧凑内联错误条（带一键跳转修复，绝不挤占首屏） */}
+        {errorMsg && (
+          <div className="shrink-0 rounded-xl border border-red-500/30 bg-red-500/8 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertCircle size={15} className="shrink-0 text-red-500" />
+              <span className="text-xs text-red-700 dark:text-red-300 truncate">
+                {translateBackendMessage(errorMsg, lang)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {errorMsg.includes("ERR_VPN_PERMISSION_DENIED") && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/settings?focus=mode")}
+                  className="rounded-lg bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-600 dark:text-red-300 hover:bg-red-500/25 transition-colors"
+                >
+                  {t("desktop.dashboard.fixAuth")}
+                </button>
+              )}
+              {errorMsg.includes("ERR_NO_SUBSCRIPTION") && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/subscription")}
+                  className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-105 transition-colors"
+                >
+                  {t("desktop.dashboard.goSub")}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setErrorMsg(null)}
+                className="p-1 text-red-400 hover:text-red-600"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 第一层：12 栅格核心指标 Bento 行（当前节点 5 + 接入与入站 4 + 会话与分流 3） */}
+        <div className="grid grid-cols-12 gap-3.5 shrink-0">
+          {/* 当前节点与解锁快览卡 */}
+          <div className="col-span-5 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
+                <Globe size={14} className="text-accent" />
+                <span>{t("metric.currentNode")}</span>
+                {mainSelector && (
+                  <span className="rounded bg-surface-hover px-1.5 py-0.2 text-[10px] text-text-muted">
+                    {mainSelector}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {currentDelay > 0 && (
+                  <span
+                    className={clsx(
+                      "text-xs font-mono font-semibold tabular-nums",
+                      delayClass(currentDelay),
+                    )}
+                  >
+                    {delayText(currentDelay, lang)}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={nodes.length === 0}
+                  onClick={() => setPickerOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent hover:bg-accent/20 transition-colors disabled:opacity-40"
+                >
+                  <span>{t("desktop.dashboard.switchNode")}</span>
+                  <ChevronRight size={11} />
+                </button>
+              </div>
+            </div>
+
+            <div className="text-base font-bold text-text truncate" title={displayNodeName}>
+              {displayNodeName}
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap min-h-[22px]">
+              {verifiedPlatforms.length > 0 ? (
+                verifiedPlatforms.map((p) => (
+                  <span
+                    key={p}
+                    className="rounded-md border border-[#24B414]/30 bg-[#24B414]/12 px-1.5 py-0.5 text-[10px] font-semibold text-[#24B414]"
+                  >
+                    {p}
+                  </span>
+                ))
+              ) : (
+                <span className="text-[11px] text-text-muted truncate">
+                  {t("desktop.dashboard.noUnlockedYet")}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 接入与本地入站卡 */}
+          <div className="col-span-4 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
+                {runMode === "tun" ? (
+                  <Shield size={14} className="text-accent" />
+                ) : (
+                  <Wifi size={14} className="text-surge-teal" />
+                )}
+                <span>{t("desktop.dashboard.inboundCard")}</span>
+              </div>
+              {proUnlocked && (
+                <button
+                  type="button"
+                  disabled={switchingInbound}
+                  onClick={() => void handleQuickSwitchInbound()}
+                  className="rounded-lg border border-border bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-text-muted hover:text-accent hover:border-accent/40 transition-colors disabled:opacity-50"
+                >
+                  {runMode === "tun"
+                    ? t("desktop.dashboard.switchToSysProxy")
+                    : t("desktop.dashboard.switchToTun")}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-semibold text-text">
+                {runMode === "tun" ? t("settings.runMode.tun") : t("settings.runMode.systemProxy")}
+              </span>
+              {macOS && runMode === "tun" && (
+                <button
+                  type="button"
+                  onClick={() => navigate("/settings?focus=mode")}
+                  className={clsx(
+                    "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                    helperReady
+                      ? "bg-emerald-500/12 text-emerald-500"
+                      : "bg-amber-500/12 text-amber-500",
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "w-1.5 h-1.5 rounded-full",
+                      helperReady ? "bg-emerald-500" : "bg-amber-500",
+                    )}
+                  />
+                  {helperReady
+                    ? t("desktop.tunHelper.ready")
+                    : t("desktop.tunHelper.notInstalled")}
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+              <button
+                type="button"
+                onClick={handleCopyProxy}
+                className="inline-flex items-center gap-1 font-mono tabular-nums hover:text-text transition-colors"
+              >
+                <span>127.0.0.1:{settings.mixedPort}</span>
+                {copiedProxy ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+              </button>
+              <span>
+                {t("desktop.dashboard.lanShare")}:{" "}
+                <strong className={settings.allowLan ? "text-emerald-500" : "text-text-muted"}>
+                  {settings.allowLan ? t("logs.diagOn") : t("logs.diagOff")}
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          {/* 会话流量与三色分流卡 */}
+          <div className="col-span-3 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-text-muted">
+              <span className="flex items-center gap-1.5">
+                <Activity size={14} className="text-[#00C7BE]" />
+                {t("metric.todayTraffic")}
+              </span>
+              {running && memoryBytes > 0 && (
+                <span className="text-[10px] font-mono tabular-nums">
+                  {formatBytes(memoryBytes)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-lg font-bold font-mono tabular-nums text-text">
+                {formatBytes(todayBytes || 0)}
+              </span>
+              <span className="text-[11px] text-text-muted tabular-nums">
+                {t("desktop.dashboard.activeConns")}{" "}
+                <strong className="text-text">{activeConnsCount}</strong>
+              </span>
+            </div>
+
+            {/* 迷你三色分流条 */}
+            <div className="space-y-1">
+              <div className="h-1.5 w-full rounded-full bg-surface-hover overflow-hidden flex">
+                {shareTotal > 0 ? (
+                  <>
+                    <div className="bg-[#007AFF] h-full" style={{ width: `${proxyPct}%` }} />
+                    <div className="bg-[#24B414] h-full" style={{ width: `${directPct}%` }} />
+                    <div className="bg-[#EA7117] h-full" style={{ width: `${lanPct}%` }} />
+                  </>
+                ) : (
+                  <div className="bg-border h-full w-full" />
+                )}
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-text-muted tabular-nums">
+                <span>
+                  {t("analytics.shareProxy")} {proxyPct}%
+                </span>
+                <span>
+                  {t("analytics.shareDirect")} {directPct}%
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 第二层：实时吞吐与 60s 双轨波形卡（弹性占满中间区域） */}
+        <div className="flex-1 flex flex-col min-h-[190px]">
+          <TrafficWaveformCard
+            down={smoothDown}
+            up={smoothUp}
+            downSeries={downSeries}
+            upSeries={upSeries}
+            peakDown={peakDown}
+            peakUp={peakUp}
+            running={running}
+            appVisible={appVisible}
+            t={t}
+          />
+        </div>
+
+        {/* 第三层：Pro 三大商业引擎宽敞卡片（完整徽章、绝不截断、直达桌面独立工作区） */}
+        <div className="grid grid-cols-3 gap-3.5 shrink-0">
+          {/* Go Aim */}
+          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="p-1.5 rounded-lg bg-emerald-500/12 text-surge-green shrink-0">
+                  <Crosshair size={15} />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-semibold text-text">{t("engine.goAim")}</span>
+                    {!proUnlocked && <Lock size={11} className="text-text-muted" />}
+                  </div>
+                  <div className="text-[11px] text-emerald-500 font-medium leading-tight mt-0.5">
+                    {aimPill}
+                  </div>
+                </div>
+              </div>
+              <Switch
+                checked={proUnlocked && (aim?.enabled ?? false)}
+                disabled={!proUnlocked}
+                onChange={toggleAim}
+              />
+            </div>
+            <div className="text-xs text-text-muted line-clamp-1">{aimDesc}</div>
+            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+              {proUnlocked && aim?.enabled ? (
+                <button
+                  type="button"
+                  disabled={isAimProbing}
+                  onClick={() => void runAimProbe()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline disabled:opacity-50"
+                >
+                  <RefreshCw size={11} className={isAimProbing ? "animate-spin" : ""} />
+                  {isAimProbing ? t("dashboard.aim.probing") : t("dashboard.aim.retest")}
+                </button>
+              ) : (
+                <span className="text-[11px] text-text-muted">7 Platforms</span>
+              )}
+              <button
+                type="button"
+                onClick={() => navigate("/go-aim")}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:text-accent transition-colors"
+              >
+                {t("desktop.dashboard.openConsole")}
+                <ArrowUpRight size={12} />
+              </button>
+            </div>
+          </div>
+
+          {/* Go Lan */}
+          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="p-1.5 rounded-lg bg-orange-500/12 text-surge-orange shrink-0">
+                  <Home size={15} />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-semibold text-text">{t("engine.goLan")}</span>
+                    {!proUnlocked && <Lock size={11} className="text-text-muted" />}
+                  </div>
+                  <div className="text-[11px] text-surge-orange font-medium leading-tight mt-0.5">
+                    {lanPill}
+                    {proUnlocked && enabledLanProfiles.length > 0
+                      ? ` · ${enabledLanProfiles.length}`
+                      : ""}
+                  </div>
+                </div>
+              </div>
+              <Switch
+                checked={proUnlocked && (lan?.enabled ?? false)}
+                disabled={!proUnlocked}
+                onChange={toggleLan}
+              />
+            </div>
+            <div className="text-xs text-text-muted line-clamp-1">
+              {proUnlocked && lan?.enabled && enabledLanProfiles.length > 0
+                ? enabledLanProfiles
+                    .map((p) => {
+                      const direct =
+                        p.bypassOnLocalLan &&
+                        (lan.goLanProfileDirectMap?.[p.id] || lan.goLanProfileDirectMap?.[p.name]);
+                      return `${p.name} (${direct ? t("goLan.statusDirect") : t("goLan.statusTunnel")})`;
+                    })
+                    .join(" · ")
+                : t("engine.goLan.desc")}
+            </div>
+            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+              {proUnlocked && lan?.enabled ? (
+                <button
+                  type="button"
+                  onClick={() => void handleWakeGoLan()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                >
+                  <RefreshCw size={11} />
+                  {t("desktop.dashboard.handshake")}
+                </button>
+              ) : (
+                <span className="text-[11px] text-text-muted">WireGuard / P2P</span>
+              )}
+              <button
+                type="button"
+                onClick={() => navigate("/go-lan")}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:text-accent transition-colors"
+              >
+                {t("desktop.dashboard.manageProfiles")}
+                <ArrowUpRight size={12} />
+              </button>
+            </div>
+          </div>
+
+          {/* Go Cus */}
+          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="p-1.5 rounded-lg bg-purple-500/12 text-surge-purple shrink-0">
+                  <Wand2 size={15} />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-semibold text-text">{t("engine.goCus")}</span>
+                    {!proUnlocked && <Lock size={11} className="text-text-muted" />}
+                  </div>
+                  <div className="text-[11px] text-surge-purple font-medium leading-tight mt-0.5">
+                    {cusPill}
+                    {proUnlocked && cusEnabledModules > 0 ? ` · ${cusEnabledModules}` : ""}
+                  </div>
+                </div>
+              </div>
+              <Switch
+                checked={proUnlocked && (cus?.enabled ?? false)}
+                disabled={!proUnlocked}
+                onChange={toggleCus}
+              />
+            </div>
+            <div className="text-xs text-text-muted line-clamp-1">{t("engine.goCus.desc")}</div>
+            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+              <span className="text-[11px] text-text-muted">Rewrite · MitM · JS</span>
+              <button
+                type="button"
+                onClick={() => navigate("/go-cus")}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-text-muted hover:text-accent transition-colors"
+              >
+                {t("desktop.dashboard.manageModules")}
+                <ArrowUpRight size={12} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 快捷选点弹窗（与移动端共享同一逻辑） */}
+        {pickerOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            onClick={() => setPickerOpen(false)}
+          >
+            <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
+            <div
+              className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-border">
+                <div className="flex items-center gap-2 text-sm font-semibold text-text">
+                  <Globe size={15} className="text-accent" />
+                  {t("dashboard.pickerTitle")}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(false)}
+                  className="p-1 text-text-muted hover:text-text"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-2">
+                {sortedNodes.map((n) => {
+                  const d = nodeDelay(n);
+                  const selected = currentNode === n.name;
+                  return (
+                    <button
+                      key={n.name}
+                      onClick={() => pickNode(n.name)}
+                      disabled={selecting}
+                      className={clsx(
+                        "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors",
+                        selected ? "bg-accent/10" : "hover:bg-surface-hover",
+                      )}
+                    >
+                      <span
+                        className={clsx(
+                          "shrink-0 w-1.5 h-1.5 rounded-full",
+                          selected ? "bg-accent" : "bg-transparent",
+                        )}
+                      />
+                      <span
+                        className={clsx(
+                          "flex-1 truncate text-sm",
+                          selected ? "text-text font-medium" : "text-text-muted",
+                        )}
+                      >
+                        {n.name}
+                      </span>
+                      <span className={clsx("shrink-0 text-xs font-mono tabular-nums", delayClass(d))}>
+                        {delayText(d, lang)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     // 【APC5 任务1】全视口自适应：外层 justify-between + min-h-full 消除底部留白；

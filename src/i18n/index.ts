@@ -8,12 +8,13 @@ import proxies from "./parts/proxies";
 import analytics from "./parts/analytics";
 import subscription from "./parts/subscription";
 import settings from "./parts/settings";
+import desktop from "./parts/desktop";
 
 export type { Language } from "@/stores/prefs";
 export type ResolvedLang = "zh" | "en";
 
 /** 词典分片（各业务域独立维护，便于协作与增量扩展） */
-const PARTS = [common, dashboard, proxies, analytics, subscription, settings] as const;
+const PARTS = [common, dashboard, proxies, analytics, subscription, settings, desktop] as const;
 
 const zh: Record<string, string> = Object.assign({}, ...PARTS.map((p) => p.zh));
 const en: Record<string, string> = Object.assign({}, ...PARTS.map((p) => p.en));

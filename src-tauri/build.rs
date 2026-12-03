@@ -12,7 +12,11 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let kernel_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ios-kernel");
 
+    println!("cargo::rustc-check-cfg=cfg(prism_embedded_macos_helper)");
     generate_obf_seed();
+    if target_os == "macos" {
+        prepare_embedded_macos_tun_helper();
+    }
 
     match target_os.as_str() {
         "ios" => {
@@ -91,6 +95,74 @@ fn main() {
     }
 
     tauri_build::build()
+}
+
+/// macOS 编译期准备零依赖 `prism-tun-helper` 内嵌副本（~280KB）：
+/// 1. CI 预构建传入 `PRISM_MACOS_HELPER_BIN` 时直接复用；
+/// 2. 在 macOS 本机（含 `tauri dev` / `tauri build`）时使用独立 `--target-dir` 自动编译，
+///    绝不与外层 Cargo 锁冲突；
+/// 3. 非 macOS 交叉检查宿主机（如 Windows `fake-bin`）静默跳过，零报错。
+fn prepare_embedded_macos_tun_helper() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let helper_dir = manifest_dir.join("macos-helper");
+    let helper_manifest = helper_dir.join("Cargo.toml");
+    let helper_src = helper_dir.join("src").join("main.rs");
+
+    println!("cargo:rerun-if-env-changed=PRISM_MACOS_HELPER_BIN");
+    println!("cargo:rerun-if-changed={}", helper_manifest.display());
+    println!("cargo:rerun-if-changed={}", helper_src.display());
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
+    let dest = out_dir.join("prism-tun-helper.bin");
+
+    if let Ok(prebuilt) = std::env::var("PRISM_MACOS_HELPER_BIN") {
+        let p = PathBuf::from(prebuilt.trim());
+        if p.is_file() {
+            std::fs::copy(&p, &dest).expect("copy PRISM_MACOS_HELPER_BIN failed");
+            println!("cargo:rustc-cfg=prism_embedded_macos_helper");
+            println!("cargo:rustc-env=PRISM_EMBEDDED_MACOS_HELPER={}", dest.display());
+            return;
+        }
+    }
+
+    if cfg!(target_os = "macos") && helper_manifest.is_file() {
+        let target = std::env::var("TARGET").unwrap_or_default();
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let nested_target_dir = out_dir.join("macos-helper-target");
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.arg("build")
+            .arg("--release")
+            .arg("--manifest-path")
+            .arg(&helper_manifest)
+            .arg("--target-dir")
+            .arg(&nested_target_dir);
+        if !target.is_empty() {
+            cmd.arg("--target").arg(&target);
+        }
+        let status = cmd
+            .status()
+            .expect("failed to invoke cargo for macos-helper");
+        assert!(
+            status.success(),
+            "building prism-tun-helper failed with {status}"
+        );
+        let built = if target.is_empty() {
+            nested_target_dir.join("release").join("prism-tun-helper")
+        } else {
+            nested_target_dir
+                .join(&target)
+                .join("release")
+                .join("prism-tun-helper")
+        };
+        assert!(
+            built.is_file(),
+            "prism-tun-helper binary missing after build: {}",
+            built.display()
+        );
+        std::fs::copy(&built, &dest).expect("copy built prism-tun-helper failed");
+        println!("cargo:rustc-cfg=prism_embedded_macos_helper");
+        println!("cargo:rustc-env=PRISM_EMBEDDED_MACOS_HELPER={}", dest.display());
+    }
 }
 
 /// 生成编译期字符串混淆密钥（`$OUT_DIR/obf_seed.rs`）。

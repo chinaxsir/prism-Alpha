@@ -5304,6 +5304,155 @@ pub async fn ensure_kernel(
     }
 }
 
+/// macOS TUN 特权服务状态（供桌面设置页与仪表盘展示；非 macOS 返回 supported=false）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacOsTunHelperStatusDto {
+    pub supported: bool,
+    pub elevated: bool,
+    pub installed: bool,
+    pub up_to_date: bool,
+    pub running_pid: u32,
+    pub helper_version: Option<String>,
+    pub expected_version: String,
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_tun_helper_status(work_dir: &std::path::Path) -> MacOsTunHelperStatusDto {
+    let elevated = crate::platform::has_elevated_privilege();
+    let expected_version = crate::platform::macos_tun_helper::HELPER_VERSION.to_string();
+    let expected_sha = resolve_kernel_path(work_dir)
+        .ok()
+        .and_then(|p| crate::platform::macos_tun_helper::sha256_file_hex(&p).ok())
+        .unwrap_or_default();
+
+    match crate::platform::macos_tun_helper::probe_helper_status() {
+        Ok(st) => {
+            let up_to_date = st.is_up_to_date(&expected_sha);
+            MacOsTunHelperStatusDto {
+                supported: true,
+                elevated,
+                installed: true,
+                up_to_date,
+                running_pid: st.running_pid,
+                helper_version: Some(st.version),
+                expected_version,
+            }
+        }
+        Err(_) => MacOsTunHelperStatusDto {
+            supported: true,
+            elevated,
+            installed: false,
+            up_to_date: false,
+            running_pid: 0,
+            helper_version: None,
+            expected_version,
+        },
+    }
+}
+
+/// 查询 macOS TUN 权限服务状态（毫秒级无弹窗探测；非 macOS 恒返回 supported=false）
+#[tauri::command]
+pub async fn get_macos_tun_helper_status(
+    state: State<'_, AppState>,
+) -> Result<MacOsTunHelperStatusDto, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let work_dir = state.work_dir();
+        tokio::task::spawn_blocking(move || collect_macos_tun_helper_status(&work_dir))
+            .await
+            .map_err(|e| format!("查询 macOS TUN 权限服务状态失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Ok(MacOsTunHelperStatusDto {
+            supported: false,
+            elevated: crate::platform::has_elevated_privilege(),
+            installed: false,
+            up_to_date: false,
+            running_pid: 0,
+            helper_version: None,
+            expected_version: "1".to_string(),
+        })
+    }
+}
+
+/// 主动授权安装或修复重装 macOS TUN 特权服务（弹出一次系统管理员密码/触控 ID）
+#[tauri::command]
+pub async fn install_macos_tun_helper(
+    state: State<'_, AppState>,
+) -> Result<MacOsTunHelperStatusDto, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let work_dir = state.work_dir();
+        let binary_path = resolve_kernel_path(&work_dir).map_err(|e| {
+            let msg = "内核文件缺失（Prism 不会联网下载内核）：请重新安装 Prism";
+            log_cmd_error("安装 macOS TUN 权限服务前解析内核失败", format!("{msg} ({e})"));
+            msg.to_string()
+        })?;
+        let wd = work_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::platform::macos_tun_helper::install_or_repair_helper(&binary_path, &wd)
+        })
+        .await
+        .map_err(|e| format!("安装 macOS TUN 权限服务任务异常: {e}"))?
+        .map_err(|e| {
+            log_cmd_error("安装 macOS TUN 权限服务失败", e.detail());
+            with_code(e.user_message(), ERR_VPN_PERMISSION_DENIED)
+        })?;
+        tokio::task::spawn_blocking(move || collect_macos_tun_helper_status(&work_dir))
+            .await
+            .map_err(|e| format!("刷新 macOS TUN 权限服务状态失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Err("当前系统无需 macOS TUN 权限服务".into())
+    }
+}
+
+/// 卸载 macOS TUN 特权服务（若当前处于 TUN 运行态则先停止并切回系统代理）
+#[tauri::command]
+pub async fn uninstall_macos_tun_helper(
+    state: State<'_, AppState>,
+) -> Result<MacOsTunHelperStatusDto, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if *state.mode.read() == RunMode::Tun {
+            if *state.status.read() == CoreStatus::Running {
+                let _ = state.transition(CoreStatus::Stopping);
+                let _ = do_stop(&state).await;
+                *state.started_at.write() = None;
+                let _ = state.transition(CoreStatus::Stopped);
+            }
+            *state.mode.write() = RunMode::SystemProxy;
+            let mut s = state.settings.read().clone();
+            s.mode = RunMode::SystemProxy;
+            let _ = state.save_settings(s);
+        }
+        let work_dir = state.work_dir();
+        let wd = work_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::platform::macos_tun_helper::uninstall_helper(&wd)
+        })
+        .await
+        .map_err(|e| format!("卸载 macOS TUN 权限服务任务异常: {e}"))?
+        .map_err(|e| {
+            log_cmd_error("卸载 macOS TUN 权限服务失败", e.detail());
+            with_code(e.user_message(), ERR_VPN_PERMISSION_DENIED)
+        })?;
+        tokio::task::spawn_blocking(move || collect_macos_tun_helper_status(&work_dir))
+            .await
+            .map_err(|e| format!("刷新 macOS TUN 权限服务状态失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Err("当前系统无需 macOS TUN 权限服务".into())
+    }
+}
+
 fn kernel_info(state: &AppState) -> KernelInfoDto {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {

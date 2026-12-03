@@ -1316,15 +1316,11 @@ jobs:
         run: |
           set -e
           APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          npx tauri build --target ${{ matrix.target }} --bundles app --verbose
 
-          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
-          test -n "$APP_BUNDLE"
-
-          # 构建零依赖纯 headless macOS TUN 特权守护进程并置入 Contents/MacOS/
+          # 先构建零依赖纯 headless macOS TUN 特权守护进程并导出路径给 build.rs 编译期内嵌，
+          # 同时后续也拷贝一份到 Contents/MacOS/prism-tun-helper（双重分发，0 缺失概率）
           cargo build --release --manifest-path src-tauri/macos-helper/Cargo.toml --target ${{ matrix.target }}
-          HELPER_SRC="src-tauri/macos-helper/target/${{ matrix.target }}/release/prism-tun-helper"
+          HELPER_SRC="$PWD/src-tauri/macos-helper/target/${{ matrix.target }}/release/prism-tun-helper"
           test -f "$HELPER_SRC"
           file "$HELPER_SRC"
           file "$HELPER_SRC" | grep -qi "${{ matrix.file_arch }}"
@@ -1334,6 +1330,15 @@ jobs:
             echo "::error::prism-tun-helper must not link AppKit or WebKit"
             exit 1
           fi
+          codesign --force --sign - "$HELPER_SRC"
+          export PRISM_MACOS_HELPER_BIN="$HELPER_SRC"
+
+          npx tauri build --target ${{ matrix.target }} --bundles app --verbose
+
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
+          test -n "$APP_BUNDLE"
+
           cp "$HELPER_SRC" "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
           chmod +x "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
 

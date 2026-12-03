@@ -7,6 +7,7 @@ import Connections from "./Connections";
 import Rules from "./Rules";
 import GoCus from "./GoCus";
 import { useTranslation } from "@/i18n";
+import { isDesktop } from "@/pro/gating";
 import { useProStore } from "@/stores/pro";
 
 type TabKey = "nodes" | "connections" | "rules" | "goCus";
@@ -37,6 +38,17 @@ export default function ProxiesHub() {
   const rawTab = TABS.some((it) => it.key === raw) ? (raw as TabKey) : "nodes";
   const tab: TabKey =
     !proUnlocked && TABS.find((it) => it.key === rawTab)?.pro ? "nodes" : rawTab;
+
+  // 桌面端已将「实时连接 / 分流规则 / Go Cus」提升为侧栏一级工作区，
+  // 因此 /proxies 直接作为清爽的「节点与策略」工作区（若显式带 ?tab= 仍兼容展示对应子页）。
+  if (isDesktop() && !raw) {
+    return (
+      <div className="space-y-4">
+        <h1 className="text-xl font-bold tracking-tight text-text">{t("nav.nodes")}</h1>
+        <Proxies />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
