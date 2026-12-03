@@ -23,7 +23,9 @@ const zh: Record<string, string> = {
   "settings.modeSwitchedRunning": "模式已切换，内核已重启生效",
   "settings.modeSwitchedNext": "模式已切换，下次启动内核时生效",
   "settings.tunHint":
-    "TUN 模式启动时若提示权限不足，请完全退出 Prism 后，右键选择“以管理员身份运行”（macOS/Linux 使用 sudo 启动）。",
+    "TUN 模式启动时若提示权限不足，请完全退出 Prism 后，右键选择“以管理员身份运行”（Linux 使用 sudo 启动）。",
+  "settings.tunHintMac":
+    "首次启用 TUN 虚拟网卡将弹出一次 macOS 管理员密码或触控 ID 授权，完成后日常启动与模式切换均无需重复输入密码。",
 
   // ---- 本地入站 ----
   "settings.inbound": "本地入站",
@@ -131,7 +133,9 @@ const en: Record<string, string> = {
   "settings.modeSwitchedRunning": "Mode switched, kernel restarted",
   "settings.modeSwitchedNext": "Mode switched, takes effect on next start",
   "settings.tunHint":
-    "If TUN mode reports insufficient privileges, fully quit Prism and relaunch it as administrator (use sudo on macOS/Linux).",
+    "If TUN mode reports insufficient privileges, fully quit Prism and relaunch it as administrator (use sudo on Linux).",
+  "settings.tunHintMac":
+    "macOS will prompt once for your administrator password or Touch ID when first enabling TUN mode. Subsequent starts and switches require no password.",
 
   "settings.inbound": "Local Inbound",
   "settings.mixedPort": "Mixed Port",

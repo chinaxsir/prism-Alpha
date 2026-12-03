@@ -692,9 +692,50 @@ pub fn classify_external_log_line(raw_line: &str) -> (&'static str, String) {
     (module, message)
 }
 
-/// 【APP69 任务4】清理日志正文前缀（时区偏移 / epoch / 日期 / 级别 / 耗时括号）。
+/// 剥离终端 ANSI 颜色转义序列（ESC [ ... m 等 CSI 序列），防止内核原始彩色日志污染诊断导出。
+pub(crate) fn strip_ansi_codes(input: &str) -> String {
+    if !input.as_bytes().contains(&0x1B) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 【APP69 任务4】清理日志正文前缀（ANSI 转义 / `[HH:MM:SS] [out|err]` / 时区偏移 / epoch / 日期 / 级别 / 耗时括号）。
 fn strip_log_prefix(line: &str) -> String {
-    let mut s = line.trim();
+    let cleaned = strip_ansi_codes(line);
+    let mut s = cleaned.trim();
+    // 桌面端 spawn_log_pipe 写入的 `[HH:MM:SS] [out]` / `[HH:MM:SS] [err]` 外层前缀
+    if s.len() >= 10
+        && s.as_bytes()[0] == b'['
+        && s.as_bytes()[3] == b':'
+        && s.as_bytes()[6] == b':'
+        && s.as_bytes()[9] == b']'
+    {
+        s = s[10..].trim_start();
+    }
+    for stream_tag in ["[err]", "[out]"] {
+        if let Some(rest) = s.strip_prefix(stream_tag) {
+            s = rest.trim_start();
+            break;
+        }
+    }
     // `+0000 ` / `-0700 ` 时区前缀
     if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
         && rest.len() > 5
@@ -1748,6 +1789,13 @@ mod tests {
         assert_eq!(
             classify_external_log_line("+0000 2026-11-12 03:05:21 INFO [GoLan-Ext] 握手").1,
             "握手"
+        );
+        // 桌面端 spawn_log_pipe 写入的 [HH:MM:SS] [err] + sing-box ANSI 颜色码必须被完全剥离
+        assert_eq!(
+            strip_log_prefix(
+                "[02:12:17] [err] +0800 2026-12-03 10:12:17 \x1b[31mERROR\x1b[0m [\x1b[38;5;222m2868007136\x1b[0m 325ms] connection: open outbound connection: unexpected HTTP response status: 429"
+            ),
+            "connection: open outbound connection: unexpected HTTP response status: 429"
         );
     }
 

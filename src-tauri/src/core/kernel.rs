@@ -139,6 +139,9 @@ pub struct KernelConfig {
     pub api_secret: String,
     /// 生成的 sing-box 运行时配置（JSON）
     pub runtime_config: serde_json::Value,
+    /// macOS 非 root 桌面端 TUN 模式：经 root LaunchDaemon 特权助手拉起/停止内核
+    #[serde(default)]
+    pub use_macos_tun_helper: bool,
 }
 
 pub struct KernelHandle {
@@ -147,6 +150,9 @@ pub struct KernelHandle {
     child: Mutex<Option<Child>>,
     /// 子进程 pid
     pub pid: u32,
+    /// 是否由 macOS root TUN 特权助手托管（停止时走助手 IPC，绝不直接 kill 触发 EPERM）
+    #[cfg(target_os = "macos")]
+    managed_by_macos_helper: bool,
     /// 内核事件流任务（停止内核时 abort，避免重连任务泄漏导致事件翻倍）
     stream_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -164,6 +170,23 @@ impl KernelHandle {
 
         // 2. 清空旧内核日志，接管子进程 stdout/stderr（Go 日志默认写 stderr）
         let log_path = config.work_dir.join("kernel.log");
+        // macOS 自愈兜底：若此前 TUN 模式异常断电导致 cache.db / kernel.log 遗留为 root 属主，
+        // 切回非 root 系统代理模式时目录属主可直接 unlink 重建，彻底杜绝 permission denied。
+        #[cfg(target_os = "macos")]
+        if !config.use_macos_tun_helper {
+            for candidate in [&log_path, &config.work_dir.join("cache.db")] {
+                if candidate.is_file()
+                    && let Err(e) = std::fs::OpenOptions::new().write(true).open(candidate)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    tracing::warn!(
+                        "removing root-owned stale file {} before non-root start",
+                        candidate.display()
+                    );
+                    let _ = std::fs::remove_file(candidate);
+                }
+            }
+        }
         std::fs::write(&log_path, b"").ok();
 
         // 2.5 确保 geoip.db / geosite.db 就位：legacy geoip/geosite 规则需要本地
@@ -215,42 +238,68 @@ impl KernelHandle {
             tracing::info!("iOS packet tunnel extension start requested");
             (None, std::process::id())
         };
+        #[cfg(target_os = "macos")]
+        let managed_by_macos_helper = config.use_macos_tun_helper;
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let (child, pid): (Option<Child>, u32) = {
-            let mut cmd = Command::new(&config.binary_path);
-            cmd.arg("run")
-                .arg("-c")
-                .arg(&config_path)
-                .env("ENABLE_DEPRECATED_GEOIP", "true")
-                .env("ENABLE_DEPRECATED_GEOSITE", "true")
-                // 固定工作目录：sing-box 在此读写 geoip.db / geosite.db / cache.db
-                .current_dir(&config.work_dir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            // Windows：sing-box 是控制台程序，默认会弹出黑色命令行窗口。
-            // CREATE_NO_WINDOW 让内核进程不分配控制台，主进程保持 UI 干净。
-            #[cfg(target_os = "windows")]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+        let (mut child, pid): (Option<Child>, u32) = {
+            #[cfg(target_os = "macos")]
+            let helper_spawned: Option<u32> = if managed_by_macos_helper {
+                let cfg_for_helper = config_path.clone();
+                let wd_for_helper = config.work_dir.clone();
+                let helper_pid = tokio::task::spawn_blocking(move || {
+                    crate::platform::macos_tun_helper::start_kernel_via_helper(
+                        &cfg_for_helper,
+                        &wd_for_helper,
+                    )
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("macOS TUN 特权助手任务异常退出: {e}"))??;
+                tracing::info!("sing-box started via macOS TUN helper, PID: {}", helper_pid);
+                Some(helper_pid)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let helper_spawned: Option<u32> = None;
+
+            if let Some(helper_pid) = helper_spawned {
+                (None, helper_pid)
+            } else {
+                let mut cmd = Command::new(&config.binary_path);
+                cmd.arg("run")
+                    .arg("-c")
+                    .arg(&config_path)
+                    .env("ENABLE_DEPRECATED_GEOIP", "true")
+                    .env("ENABLE_DEPRECATED_GEOSITE", "true")
+                    // 固定工作目录：sing-box 在此读写 geoip.db / geosite.db / cache.db
+                    .current_dir(&config.work_dir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                // Windows：sing-box 是控制台程序，默认会弹出黑色命令行窗口。
+                // CREATE_NO_WINDOW 让内核进程不分配控制台，主进程保持 UI 干净。
+                #[cfg(target_os = "windows")]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let mut child = cmd.spawn().context("内核进程启动失败")?;
+
+                let pid = child.id().context("内核进程启动后立即退出")?;
+                tracing::info!("sing-box process started, PID: {}", pid);
+                register_kernel_pid(pid);
+
+                spawn_log_pipe(
+                    child.stdout.take().context("missing child stdout")?,
+                    "out",
+                    &log_path,
+                );
+                spawn_log_pipe(
+                    child.stderr.take().context("missing child stderr")?,
+                    "err",
+                    &log_path,
+                );
+                (Some(child), pid)
             }
-            let mut child = cmd.spawn().context("内核进程启动失败")?;
-
-            let pid = child.id().context("内核进程启动后立即退出")?;
-            tracing::info!("sing-box process started, PID: {}", pid);
-            register_kernel_pid(pid);
-
-            spawn_log_pipe(
-                child.stdout.take().context("missing child stdout")?,
-                "out",
-                &log_path,
-            );
-            spawn_log_pipe(
-                child.stderr.take().context("missing child stderr")?,
-                "err",
-                &log_path,
-            );
-            (Some(child), pid)
         };
 
         // 4. 轮询 API 直到就绪（最长 15 秒）
@@ -259,12 +308,34 @@ impl KernelHandle {
 
         // 【APP81 任务1.2】先探测再等待，本地控制端口就绪即继续；
         // 60ms 细粒度轮询取代 500ms 粗等待，总上限仍为 15 秒。
-        for _ in 0..250 {
+        for attempt in 0..250u32 {
             if let Ok(value) = api.get_version().await {
                 tracing::info!("sing-box ready: {}", value);
                 ready = true;
                 break;
             }
+            // 快速失败检测：若内核进程在启动期已提前退出，无需空等 15 秒
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if let Some(c) = child.as_mut()
+                && matches!(c.try_wait(), Ok(Some(_)))
+            {
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            if managed_by_macos_helper && attempt >= 15 && attempt % 10 == 0 {
+                let alive = tokio::task::spawn_blocking(|| {
+                    crate::platform::macos_tun_helper::probe_helper_status()
+                        .map(|s| s.running_pid != 0)
+                        .unwrap_or(true)
+                })
+                .await
+                .unwrap_or(true);
+                if !alive {
+                    break;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = attempt;
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
@@ -277,6 +348,13 @@ impl KernelHandle {
             }
             #[cfg(target_os = "ios")]
             crate::platform::ios::stop_tunnel();
+            #[cfg(target_os = "macos")]
+            if managed_by_macos_helper {
+                let _ = tokio::task::spawn_blocking(
+                    crate::platform::macos_tun_helper::stop_kernel_via_helper,
+                )
+                .await;
+            }
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             {
                 if let Some(mut c) = child {
@@ -366,6 +444,8 @@ impl KernelHandle {
             config,
             child: Mutex::new(child),
             pid,
+            #[cfg(target_os = "macos")]
+            managed_by_macos_helper,
             stream_tasks: Mutex::new(stream_tasks),
         })
     }
@@ -380,6 +460,28 @@ impl KernelHandle {
             let mut tasks = self.stream_tasks.lock();
             for task in tasks.drain(..) {
                 task.abort();
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.managed_by_macos_helper || self.pid == 0 {
+            let need_stop = self.managed_by_macos_helper
+                || tokio::task::spawn_blocking(|| {
+                    crate::platform::macos_tun_helper::probe_helper_status()
+                        .is_ok_and(|s| s.running_pid != 0)
+                })
+                .await
+                .unwrap_or(false);
+            if need_stop {
+                match tokio::task::spawn_blocking(
+                    crate::platform::macos_tun_helper::stop_kernel_via_helper,
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("macOS TUN helper stop reported warning: {e}"),
+                    Err(e) => tracing::warn!("macOS TUN helper stop task join error: {e}"),
+                }
             }
         }
 
@@ -427,6 +529,8 @@ impl KernelHandle {
             child: Mutex::new(None),
             // 无真实子进程：pid 置 0，避免误杀或清错 PID 记录
             pid: 0,
+            #[cfg(target_os = "macos")]
+            managed_by_macos_helper: false,
             stream_tasks: Mutex::new(stream_tasks),
         }
     }
@@ -495,6 +599,7 @@ pub async fn try_reattach_running_kernel(
         api_addr: api_addr.clone(),
         api_secret,
         runtime_config: runtime_config.clone(),
+        use_macos_tun_helper: false,
     };
     *state.kernel_handle.write() = Some(std::sync::Arc::new(KernelHandle::reattach(
         kernel_config,
@@ -802,7 +907,8 @@ where
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         let mut writes_since_check: u32 = 0;
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(raw_line)) = lines.next_line().await {
+            let line = crate::core::logger::strip_ansi_codes(&raw_line);
             tracing::info!(target: "kernel", "[{tag}] {line}");
             writes_since_check += 1;
             if writes_since_check >= 100 {

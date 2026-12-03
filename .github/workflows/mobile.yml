@@ -1322,8 +1322,24 @@ jobs:
           APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
           test -n "$APP_BUNDLE"
 
+          # 构建零依赖纯 headless macOS TUN 特权守护进程并置入 Contents/MacOS/
+          cargo build --release --manifest-path src-tauri/macos-helper/Cargo.toml --target ${{ matrix.target }}
+          HELPER_SRC="src-tauri/macos-helper/target/${{ matrix.target }}/release/prism-tun-helper"
+          test -f "$HELPER_SRC"
+          file "$HELPER_SRC"
+          file "$HELPER_SRC" | grep -qi "${{ matrix.file_arch }}"
+          # 审计红线：LaunchDaemon 严禁链接 AppKit/WebKit（无 WindowServer 会直接崩溃）
+          otool -L "$HELPER_SRC"
+          if otool -L "$HELPER_SRC" | grep -Eq 'AppKit|WebKit'; then
+            echo "::error::prism-tun-helper must not link AppKit or WebKit"
+            exit 1
+          fi
+          cp "$HELPER_SRC" "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
+          chmod +x "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
+
           xattr -crs "$APP_BUNDLE" || true
           find "$APP_BUNDLE" -type f -name "sing-box*" -exec chmod +x {} + 2>/dev/null || true
+          codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
           codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$APP_BUNDLE"
 
           STAGE_DIR=$(mktemp -d)

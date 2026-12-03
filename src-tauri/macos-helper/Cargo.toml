@@ -1,0 +1,19 @@
+[package]
+name = "prism-tun-helper"
+version = "0.1.0"
+edition = "2024"
+description = "Headless root LaunchDaemon helper for Prism macOS TUN mode (zero external dependencies)"
+license = "GPL-3.0"
+
+[[bin]]
+name = "prism-tun-helper"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true

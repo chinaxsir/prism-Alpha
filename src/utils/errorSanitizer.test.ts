@@ -27,6 +27,17 @@ describe("errorSanitizer", () => {
     expect(zh.message).toBe(raw);
   });
 
+  it("preserves macOS TUN one-click helper cancellation and error guidance cleanly", () => {
+    const cancel = "已取消 macOS 管理员授权，未启用 TUN 模式 [ERR_VPN_PERMISSION_DENIED]";
+    expect(hasTechnicalLeak(cancel)).toBe(false);
+    expect(sanitizeUiError(cancel, "zh").message).toBe(cancel);
+
+    const fail =
+      "安装或连接 macOS TUN 权限服务失败，请确认当前账户具有管理员权限后重试 [ERR_VPN_PERMISSION_DENIED]";
+    expect(hasTechnicalLeak(fail)).toBe(false);
+    expect(sanitizeUiError(fail, "zh").message).toBe(fail);
+  });
+
   it("still maps mobile system VPN permission rejections to friendly permission guide", () => {
     const res = sanitizeUiError("NEVPNErrorDomain code=5", "zh");
     expect(res.isPermissionGuide).toBe(true);

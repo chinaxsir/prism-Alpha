@@ -14,6 +14,8 @@ pub mod ios;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod macos_tun_helper;
 #[cfg(target_os = "windows")]
 pub mod windows;
 

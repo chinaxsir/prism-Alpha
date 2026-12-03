@@ -217,6 +217,7 @@ struct PreparedStart {
     api_secret: String,
     built: crate::core::config_builder::BuiltConfig,
     binary_path: std::path::PathBuf,
+    use_macos_tun_helper: bool,
 }
 
 /// 启动前的全部准备与校验（不提权变更、不写内核状态）：
@@ -268,9 +269,11 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
             return Err(with_code(msg, ERR_VPN_PERMISSION_DENIED));
         }
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    // macOS 桌面端通过一次授权的 root LaunchDaemon 特权助手承载 TUN（在订阅/配置校验后按需拉起），
+    // 非 macOS 桌面端仍要求以管理员/root 身份运行。
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_os = "macos")))]
     if mode == RunMode::Tun && !crate::platform::has_elevated_privilege() {
-        let msg = "TUN 模式需要管理员/root 权限：请完全退出 Prism 后以管理员身份重新运行（macOS/Linux 使用 sudo）";
+        let msg = "TUN 模式需要管理员/root 权限：请完全退出 Prism 后以管理员身份重新运行（Linux 使用 sudo）";
         log_cmd_error("TUN 权限拒绝", msg);
         return Err(with_code(msg, ERR_VPN_PERMISSION_DENIED));
     }
@@ -494,12 +497,42 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
         tracing::warn!("config builder: {}", warning);
     }
 
+    // macOS 桌面端 TUN 提权服务就绪检查：放在订阅与配置构建全部校验通过之后，
+    // 绝不在无订阅/配置错误时误弹系统密码框；已授权且内核指纹一致时毫秒级无感通过。
+    #[cfg(target_os = "macos")]
+    let use_macos_tun_helper = if mode == RunMode::Tun {
+        let bin_for_helper = binary_path.clone();
+        let wd_for_helper = work_dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::platform::macos_tun_helper::ensure_helper_ready(&bin_for_helper, &wd_for_helper)
+        })
+        .await
+        .map_err(|e| {
+            let msg = format!("macOS TUN 权限服务检查任务异常: {e}");
+            log_cmd_error("macOS TUN 权限服务检查异常", &msg);
+            with_code(
+                "启动 macOS TUN 权限服务超时，请重试",
+                ERR_VPN_PERMISSION_DENIED,
+            )
+        })?
+        .map_err(|e| {
+            log_cmd_error("macOS TUN 权限服务未就绪", e.detail());
+            with_code(e.user_message(), ERR_VPN_PERMISSION_DENIED)
+        })?;
+        outcome == crate::platform::macos_tun_helper::HelperReadyOutcome::ReadyViaHelper
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let use_macos_tun_helper = false;
+
     Ok(PreparedStart {
         work_dir,
         api_addr,
         api_secret,
         built,
         binary_path,
+        use_macos_tun_helper,
     })
 }
 
@@ -670,6 +703,7 @@ async fn apply_prepared(
         api_secret,
         built,
         binary_path,
+        use_macos_tun_helper,
     } = prepared;
 
     *state.api_addr.write() = api_addr.clone();
@@ -693,6 +727,7 @@ async fn apply_prepared(
         api_addr,
         api_secret,
         runtime_config: built.config,
+        use_macos_tun_helper,
     };
 
     let handle = KernelHandle::spawn(kernel_config, app.clone())

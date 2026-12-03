@@ -16,6 +16,8 @@ fn install_panic_hook() {
         if let Err(e) = prism_proxy_lib::platform::clear_system_proxy() {
             eprintln!("panic hook: clear system proxy failed: {e}");
         }
+        #[cfg(target_os = "macos")]
+        prism_proxy_lib::platform::macos_tun_helper::stop_kernel_via_helper_best_effort();
         if let Some(pid) = prism_proxy_lib::core::kernel::current_kernel_pid() {
             prism_proxy_lib::platform::kill_pid(pid);
         }

@@ -50,7 +50,7 @@ import LogViewerModal from "@/components/LogViewerModal";
 import ProManageModal, { fmtDateTime } from "@/components/ProManageModal";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
-import { isMobile } from "@/pro/gating";
+import { isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
@@ -137,6 +137,7 @@ export default function Settings() {
   // 端口草稿：仅 blur/Enter 提交（校验 1024-65535），提交前不回写 form
   const [portDraft, setPortDraft] = useState<string | null>(null);
   const mobile = isMobile();
+  const macOS = isMacOS();
   const [showActivate, setShowActivate] = useState(false);
   // 【APP-12 任务2.2/2.3】Go Lan 配置弹窗与 Pro 授权详情弹窗开关
   const [goLanModalOpen, setGoLanModalOpen] = useState(false);
@@ -607,9 +608,16 @@ export default function Settings() {
             </div>
           )}
           {mode === "tun" && (
-            <div className="px-3 py-2.5 flex items-start gap-2 bg-yellow-500/5 text-yellow-400 text-xs border-t border-border">
+            <div
+              className={clsx(
+                "px-3 py-2.5 flex items-start gap-2 text-xs border-t border-border",
+                macOS
+                  ? "bg-accent/5 text-accent"
+                  : "bg-yellow-500/5 text-yellow-400",
+              )}
+            >
               <ShieldAlert size={14} className="mt-0.5 shrink-0" />
-              {t("settings.tunHint")}
+              {macOS ? t("settings.tunHintMac") : t("settings.tunHint")}
             </div>
           )}
         </SettingsGroup>
