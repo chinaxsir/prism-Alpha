@@ -1,6 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
-import { ShieldBan } from "lucide-react";
+import {
+  AppControlBanner,
+  AppControlModal,
+  UpdateSheetModal,
+} from "@/components/AppControlOverlay";
+import { useAppControlStore } from "@/stores/appControl";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import Sidebar from "@/components/Sidebar";
@@ -29,6 +34,7 @@ import { resolveLang, useTranslation } from "@/i18n";
 import { useAppVisible } from "@/hooks/useAppVisible";
 import {
   getControlBlock,
+  getVersionPolicy,
   getCoreStatus,
   getRuntimeSnapshot,
   getSettings,
@@ -43,6 +49,7 @@ import {
   type GoCusSettings,
   type GoLanSettings,
   type ProbeProgress,
+  type VersionPolicy,
 } from "@/api/ipc";
 import { isDesktop, isMobile } from "@/pro/gating";
 
@@ -55,11 +62,6 @@ export default function App() {
   const language = usePrefsStore((s) => s.language);
   const setLanguage = usePrefsStore((s) => s.setLanguage);
   const setTheme = usePrefsStore((s) => s.setTheme);
-  // APP 远程管控阻断状态（app://control 事件维护；null = 无管控）
-  const [controlBlock, setControlBlock] = useState<{
-    reason: string;
-    message: string;
-  } | null>(null);
 
   /** 拉取后端运行时快照并写入全局 store（今日流量 / 速率 / 60s 曲线 / 连接 / 分析）。
    *  【APP43 任务2.2】未运行时先拉一次内核状态：后端会借此检测「系统 VPN 仍在运行」
@@ -484,31 +486,52 @@ export default function App() {
     };
   }, [t]);
 
-  // APP 远程管控广播（APP-4 任务2）：allowed=false → 全屏不可关闭阻断框；
-  // allowed=true（解除管控）→ 撤下阻断框。挂起启动期同步拉取一次 getControlBlock，
-  // 消除 spawn_startup_check 早于前端注册监听导致的事件丢包竞态。
+  // APP 远程管控与商业版本生命周期同步（app://control + app://version-policy）：
+  // 挂载时主动拉取一次 getControlBlock + getVersionPolicy，消除启动检查早于监听注册的竞态。
   useEffect(() => {
+    const store = useAppControlStore.getState();
     getControlBlock()
       .then((blk) => {
-        if (blk) setControlBlock({ reason: blk.reason, message: blk.message });
+        store.setControlBlock(blk ?? null);
       })
       .catch(() => undefined);
-    const unlisten = listen<{
+    getVersionPolicy()
+      .then((pol) => {
+        if (pol) store.setVersionPolicy(pol);
+      })
+      .catch(() => undefined);
+    const unlistenControl = listen<{
       allowed: boolean;
       reason: string;
       message: string;
+      pendingDisconnect?: boolean;
+      versionPolicy?: VersionPolicy | null;
+      deviceShortId?: string | null;
     }>("app://control", (event) => {
+      const s = useAppControlStore.getState();
       if (event.payload.allowed) {
-        setControlBlock(null);
+        s.setControlBlock(null);
         return;
       }
-      setControlBlock({
+      s.setControlBlock({
         reason: event.payload.reason,
         message: event.payload.message,
+        pendingDisconnect: event.payload.pendingDisconnect ?? false,
+        versionPolicy: event.payload.versionPolicy ?? null,
+        deviceShortId: event.payload.deviceShortId ?? null,
       });
+      if (event.payload.versionPolicy) {
+        s.setVersionPolicy(event.payload.versionPolicy);
+      }
+    });
+    const unlistenPolicy = listen<VersionPolicy>("app://version-policy", (event) => {
+      if (event.payload) {
+        useAppControlStore.getState().setVersionPolicy(event.payload);
+      }
     });
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenControl.then((fn) => fn());
+      unlistenPolicy.then((fn) => fn());
     };
   }, []);
 
@@ -533,7 +556,9 @@ export default function App() {
           }
         >
           {/* APP-5 任务1：全局常驻横幅已移除。到期/解绑提示仅在激活 Pro 弹窗
-              与设置 → PRISM PRO 激活区内展示，平时界面保持清爽。 */}
+              与设置 → PRISM PRO 激活区内展示，平时界面保持清爽；仅在命中版本宽限期
+              或优雅退场待升级时展示单行非阻塞商业提示条。 */}
+          <AppControlBanner />
           <Suspense fallback={<div className="flex-1" />}>
             <Routes>
               <Route path="/" element={<Navigate to="/dashboard" replace />} />
@@ -550,29 +575,8 @@ export default function App() {
       </div>
       <BottomNav />
       <ToastViewport />
-      {/* APP 远程管控阻断框（APP-4 任务2）：全屏遮罩、不可关闭——被管控设备
-          内核已被后端停止且无法启动，用户只能按提示更新版本或联系客服 */}
-      {controlBlock && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-6">
-          <div className="w-full max-w-sm space-y-4 rounded-2xl border border-latency-bad/40 bg-surface-card p-6 text-center">
-            <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-latency-bad/15">
-              <ShieldBan size={22} className="text-latency-bad" />
-            </span>
-            <h2 className="text-base font-semibold text-gray-100">
-              {controlBlock.reason === "device_blocked"
-                ? t("appControl.deviceBlocked")
-                : controlBlock.reason === "user_blocked"
-                  ? t("appControl.userBlocked")
-                  : controlBlock.reason === "version_blocked"
-                    ? t("appControl.versionBlocked")
-                    : t("appControl.blocked")}
-            </h2>
-            <p className="break-all text-xs leading-relaxed text-gray-400">
-              {controlBlock.message}
-            </p>
-          </div>
-        </div>
-      )}
+      <AppControlModal />
+      <UpdateSheetModal />
     </div>
   );
 }

@@ -145,6 +145,18 @@ pub(crate) fn auto_detect_interface_enabled() -> bool {
     !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
+/// 平台 TUN 网卡名策略：
+/// - Android：TUN fd 由 VpnService.Builder 提供，严禁内核枚举/创建网卡；
+/// - macOS：Darwin utun 驱动强制要求 `utun[0-9]*`（或省略由 sing-tun 自动分配
+///   空闲 utunN），写入非 utun 名称（如 `prism-tun`）会导致 macOS TUN 启动必败；
+/// - Windows/Linux/iOS：保持既有 `prism-tun`（iOS 扩展层独立处理，零影响移动端）。
+pub(crate) fn tun_interface_name_for_target(target_os: &str) -> Option<&'static str> {
+    match target_os {
+        "android" | "macos" => None,
+        _ => Some("prism-tun"),
+    }
+}
+
 /// 【APP70 任务2.2】内置中国大陆核心域名后缀（不依赖 geosite.db）。
 ///
 /// iOS 网络扩展为控制内存剥离了订阅内联规则与部分 geosite 规则后，
@@ -2120,10 +2132,10 @@ pub fn build(
             // 【APP36 任务1.1】strict_route 固定 false：避免 iOS/桌面额外
             // 改写系统路由表，导致内网 Web 流量绕过 go-lan-home。
             obj.insert("strict_route".into(), json!(false));
-            if cfg!(target_os = "android") {
-                obj.remove("interface_name");
+            if let Some(iface) = tun_interface_name_for_target(std::env::consts::OS) {
+                obj.insert("interface_name".into(), json!(iface));
             } else {
-                obj.insert("interface_name".into(), json!("prism-tun"));
+                obj.remove("interface_name");
             }
             // 【APC4 任务1.4】国内直连网段预置为排除路由（等价 iOS
             // NEIPv4Route.include 裁剪）：规则/直连模式下 CN CIDR 与国内
@@ -8149,6 +8161,68 @@ rules:
             "prism.sarl 必须写入 dns-direct 规则"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tun_interface_name_omitted_on_macos_and_android() {
+        assert_eq!(
+            super::tun_interface_name_for_target("macos"),
+            None,
+            "macOS Darwin utun 禁止写入非 utun[0-9]* 网卡名，必须省略由内核自动分配 utunN"
+        );
+        assert_eq!(
+            super::tun_interface_name_for_target("android"),
+            None,
+            "Android TUN 由 VpnService 提供 fd，必须省略 interface_name"
+        );
+        assert_eq!(
+            super::tun_interface_name_for_target("windows"),
+            Some("prism-tun")
+        );
+        assert_eq!(
+            super::tun_interface_name_for_target("linux"),
+            Some("prism-tun")
+        );
+        assert_eq!(
+            super::tun_interface_name_for_target("ios"),
+            Some("prism-tun"),
+            "iOS 保持既定配置契约不变，零影响移动端"
+        );
+
+        let yaml = r#"
+proxies:
+  - { name: HK-1, type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: pass }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [HK-1] }
+rules:
+  - MATCH,Proxy
+"#;
+        let dir = std::env::temp_dir().join("prism-tun-iface-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let built = build(
+            &[("https://example.com/sub".into(), "Sub".into(), yaml.into())],
+            &[],
+            RunMode::Tun,
+            &UserSettings::default(),
+            &dir,
+            &dir,
+            "127.0.0.1:9090",
+            "",
+            &Default::default(),
+            &Default::default(),
+        )
+        .expect("TUN 配置构建失败");
+        let tun = built.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == TUN_TAG)
+            .expect("tun-in 缺失");
+        assert_eq!(
+            tun.get("interface_name").and_then(|v| v.as_str()),
+            super::tun_interface_name_for_target(std::env::consts::OS)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

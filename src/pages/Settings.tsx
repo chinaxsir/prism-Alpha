@@ -36,8 +36,11 @@ import {
   clearAppLogs,
   openExternalUrl,
   getKernelInfo,
+  recheckAppControl,
   type GoLanSettings,
 } from "@/api/ipc";
+import { useAppControlStore } from "@/stores/appControl";
+import { formatVersionTag, hasUpdateBadge } from "@/utils/versionPolicy";
 import type { RunMode, UserSettings } from "@/stores/core";
 import { useCoreStore } from "@/stores/core";
 import { RUN_MODES } from "@/constants/modes";
@@ -50,7 +53,7 @@ import { toast } from "@/components/ui/Toast";
 import { isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
-import { useTranslation } from "@/i18n";
+import { translateBackendMessage, useTranslation } from "@/i18n";
 import {
   clampScrollTop,
   shouldPreventTouchOverscroll,
@@ -109,8 +112,8 @@ const RUN_MODE_ICON: Record<RunMode, typeof Wifi> = {
 };
 
 export default function Settings() {
-  const { t } = useTranslation();
-  const [mode, setRunMode] = useState<RunMode>("systemProxy");
+  const { t, resolved: lang } = useTranslation();
+  const [mode, setRunMode] = useState<RunMode>(() => useCoreStore.getState().mode);
   const [modeBusy, setModeBusy] = useState(false);
   const [form, setForm] = useState<UserSettings>(() => ({
     // 【APP-10 任务4】首帧直出全局 store 中的真实设置（App 启动已水合），
@@ -144,6 +147,43 @@ export default function Settings() {
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
   const [appVersion, setAppVersion] = useState("");
   const [kernelVersion, setKernelVersion] = useState("1.11.15");
+  const versionPolicy = useAppControlStore((s) => s.versionPolicy);
+  const versionChecking = useAppControlStore((s) => s.rechecking);
+  const setVersionChecking = useAppControlStore((s) => s.setRechecking);
+  const setControlBlock = useAppControlStore((s) => s.setControlBlock);
+  const setVersionPolicy = useAppControlStore((s) => s.setVersionPolicy);
+  const setUpdateSheetOpen = useAppControlStore((s) => s.setUpdateSheetOpen);
+  const showUpdateBadge = hasUpdateBadge(versionPolicy);
+
+  const handleVersionClick = async () => {
+    if (showUpdateBadge) {
+      setUpdateSheetOpen(true);
+      return;
+    }
+    if (versionChecking) return;
+    setVersionChecking(true);
+    try {
+      const snap = await recheckAppControl();
+      setControlBlock(snap.controlBlock);
+      if (snap.versionPolicy) setVersionPolicy(snap.versionPolicy);
+      if (snap.controlBlock && !snap.controlBlock.pendingDisconnect) {
+        return;
+      }
+      if (hasUpdateBadge(snap.versionPolicy)) {
+        setUpdateSheetOpen(true);
+      } else {
+        toast.success(
+          appVersion
+            ? `${t("appControl.upToDate")} (v${appVersion})`
+            : t("appControl.upToDate"),
+        );
+      }
+    } catch (e) {
+      toast.error(translateBackendMessage(String(e), lang));
+    } finally {
+      setVersionChecking(false);
+    }
+  };
   useEffect(() => {
     import("@tauri-apps/api/app")
       .then((m) => m.getVersion())
@@ -391,6 +431,7 @@ export default function Settings() {
       return;
     }
     if (modeBusy || m === mode) return;
+    const prevMode = mode;
     setRunMode(m);
     setForm((f) => ({ ...f, mode: m }));
     useCoreStore.getState().setMode(m);
@@ -398,6 +439,8 @@ export default function Settings() {
     try {
       await setMode(m);
       const data = await getCoreStatus();
+      setRunMode(data.mode);
+      setForm((f) => ({ ...f, mode: data.mode }));
       useCoreStore.getState().setStatus(data.status);
       useCoreStore.getState().setMode(data.mode);
       toast.success(
@@ -407,7 +450,11 @@ export default function Settings() {
       );
     } catch (e) {
       console.error(e);
-      toast.error(String(e));
+      // 切换失败立即回滚本地与全局状态，防止界面残留「TUN 已选」和权限提示条
+      setRunMode(prevMode);
+      setForm((f) => ({ ...f, mode: prevMode }));
+      useCoreStore.getState().setMode(prevMode);
+      toast.error(translateBackendMessage(String(e), lang));
     } finally {
       setModeBusy(false);
     }
@@ -760,13 +807,50 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* 软件版本 / 内核版本（单行展示完整版本号） */}
-        <Row
-          icon={<Layers size={14} className="text-accent" />}
-          title={t("settings.appVersion")}
-          value={appVersion ? `v${appVersion}` : "—"}
-          valueClass="font-mono text-gray-300"
-        />
+        {/* 软件版本（带非打扰新版徽章，点击打开更新详情或即时查新）/ 内核版本 */}
+        <button
+          type="button"
+          onClick={handleVersionClick}
+          disabled={versionChecking}
+          style={{
+            WebkitTapHighlightColor: "transparent",
+            backgroundColor: "transparent",
+            boxShadow: "none",
+            outline: "none",
+          }}
+          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none disabled:opacity-70"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <RowIcon>
+              <Layers size={14} className="text-accent" />
+            </RowIcon>
+            <div className="text-sm truncate">{t("settings.appVersion")}</div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {showUpdateBadge && versionPolicy?.latestVersion && (
+              <span
+                className={clsx(
+                  "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                  versionPolicy.status === "warn" || versionPolicy.status === "force"
+                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                    : "bg-accent/15 text-accent",
+                )}
+              >
+                {t("appControl.newVersionBadge", {
+                  version: formatVersionTag(versionPolicy.latestVersion),
+                })}
+              </span>
+            )}
+            <span className="text-xs font-mono text-gray-300">
+              {appVersion ? `v${appVersion}` : "—"}
+            </span>
+            {versionChecking ? (
+              <RefreshCw size={13} className="animate-spin text-accent shrink-0" />
+            ) : (
+              <ChevronRight size={14} className="text-gray-600 shrink-0" />
+            )}
+          </div>
+        </button>
         <Row
           icon={<Cpu size={14} className="text-accent" />}
           title={t("settings.kernelVersion")}

@@ -275,9 +275,39 @@ export interface Entitlement {
   buyoutOutOfScope?: boolean;
 }
 
+export type VersionPolicyStatus = "ok" | "optional" | "warn" | "force";
+export type VersionEnforceMode = "graceful" | "immediate";
+export type VersionChannel = "stable" | "alpha";
+
+export interface VersionPolicy {
+  status: VersionPolicyStatus;
+  enforceMode: VersionEnforceMode;
+  channel: VersionChannel;
+  currentVersion: string;
+  latestVersion?: string | null;
+  minVersion?: string | null;
+  deadlineAt?: string | null;
+  title?: string | null;
+  summary?: string | null;
+  summaryEn?: string | null;
+  highlights: string[];
+  highlightsEn?: string[];
+  downloadUrl?: string | null;
+  webUrl?: string | null;
+  releaseNotesUrl?: string | null;
+}
+
 export interface ControlBlock {
   reason: string;
   message: string;
+  pendingDisconnect?: boolean;
+  versionPolicy?: VersionPolicy | null;
+  deviceShortId?: string | null;
+}
+
+export interface AppControlSnapshot {
+  controlBlock: ControlBlock | null;
+  versionPolicy: VersionPolicy | null;
 }
 
 export const activatePro = (code: string, email: string) =>
@@ -286,6 +316,10 @@ export const getEntitlement = () =>
   invoke<Entitlement>("get_entitlement");
 export const getControlBlock = () =>
   invoke<ControlBlock | null>("get_control_block");
+export const getVersionPolicy = () =>
+  invoke<VersionPolicy | null>("get_version_policy");
+export const recheckAppControl = () =>
+  invoke<AppControlSnapshot>("recheck_app_control");
 /** 最近一次授权剥夺原因：unbound / expired / alpha_unbound / alpha_expired / deactivated / null */
 export const getRevokeReason = () =>
   invoke<

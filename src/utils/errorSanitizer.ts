@@ -100,6 +100,8 @@ const TECH_SIGNATURES = [
   "singbox",
   "libbox",
   "decode config",
+  "invalid args",
+  "missing required key",
   "os error",
   "exit code",
   "error:",

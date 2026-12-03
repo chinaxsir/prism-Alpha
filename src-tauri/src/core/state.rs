@@ -660,6 +660,8 @@ pub struct AppState {
     /// APP 远程管控阻断状态（app-control：服务端返回 allowed=false 时置位）。
     /// None = 无管控；Some(block) = 阻止 start_core 并已广播前端。
     pub control_block: RwLock<Option<super::app_control::ControlBlock>>,
+    /// 商业化版本生命周期策略（ok / optional / warn / force），供设置页徽章与横幅展示。
+    pub version_policy: RwLock<Option<super::app_control::VersionPolicy>>,
     /// 强退重开认领流程是否已尝试过（进程内只尝试一次，避免每次状态
     /// 查询都重复读配置 + 探测内核 API）
     pub reattach_attempted: std::sync::atomic::AtomicBool,
@@ -742,6 +744,7 @@ impl AppState {
             conn_seq: std::sync::atomic::AtomicU64::new(0),
             app_in_foreground: std::sync::atomic::AtomicBool::new(true),
             control_block: RwLock::new(None),
+            version_policy: RwLock::new(None),
             reattach_attempted: std::sync::atomic::AtomicBool::new(false),
         }
     }

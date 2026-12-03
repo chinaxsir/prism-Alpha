@@ -28,6 +28,9 @@ use super::state::{AppState, CoreStatus};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCheckRequest {
     pub platform: String,
+    /// 可选架构标识（arm64 / x64），供 Stage 2 精准匹配 macos-arm64 / macos-x64 安装包；旧服务端自动忽略
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     pub device_model: String,
     pub os_version: String,
     pub app_version: String,
@@ -105,6 +108,70 @@ impl RuntimePerception {
     }
 }
 
+fn default_policy_status() -> String {
+    "ok".to_string()
+}
+
+fn default_enforce_mode() -> String {
+    "graceful".to_string()
+}
+
+fn default_channel() -> String {
+    "stable".to_string()
+}
+
+/// 商业化四级版本生命周期策略（与 /api/app/check & /api/app/heartbeat 响应对齐；
+/// 服务端未部署 Stage 2 时由 /api/downloads + /api/changelog 自动富化兜底）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionPolicy {
+    /// "ok" | "optional" | "warn" | "force"
+    #[serde(default = "default_policy_status")]
+    pub status: String,
+    /// "graceful"（不强杀在途连接，断开/下次启动拦截）| "immediate"（立即停内核）
+    #[serde(default = "default_enforce_mode", alias = "enforce_mode")]
+    pub enforce_mode: String,
+    /// "stable" | "alpha"
+    #[serde(default = "default_channel")]
+    pub channel: String,
+    /// 本机当前 APP 版本号（如 "0.4.38"）
+    #[serde(default, alias = "current_version")]
+    pub current_version: String,
+    /// 目标最新版本号（如 "0.4.39"）
+    #[serde(default, alias = "latest_version")]
+    pub latest_version: Option<String>,
+    /// 最低允许版本号（如 "0.4.38"）
+    #[serde(default, alias = "min_version")]
+    pub min_version: Option<String>,
+    /// 宽限期截止时间（ISO 8601 UTC，warn 阶段用于倒计时，超时自动升格为 force）
+    #[serde(default, alias = "deadline_at")]
+    pub deadline_at: Option<String>,
+    /// 标题（可选，空时前端使用双语商业默认标题）
+    #[serde(default)]
+    pub title: Option<String>,
+    /// 中文摘要（可选）
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// 英文摘要（可选）
+    #[serde(default, alias = "summary_en")]
+    pub summary_en: Option<String>,
+    /// 更新亮点（中文，最多 4 条）
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    /// 更新亮点（英文，最多 4 条）
+    #[serde(default, alias = "highlights_en")]
+    pub highlights_en: Vec<String>,
+    /// 平台精准下载入口（稳定版直链或下载页；Alpha 统一指向 /alpha 避免未登录直链 401）
+    #[serde(default, alias = "download_url")]
+    pub download_url: Option<String>,
+    /// 兜底网页地址（始终可点击或复制）
+    #[serde(default, alias = "web_url")]
+    pub web_url: Option<String>,
+    /// 更新日志页面链接
+    #[serde(default, alias = "release_notes_url")]
+    pub release_notes_url: Option<String>,
+}
+
 /// check/heartbeat 响应
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ControlResponse {
@@ -113,6 +180,9 @@ pub struct ControlResponse {
     pub reason: String,
     #[serde(default)]
     pub message: String,
+    /// Stage 2 结构化版本策略（旧服务端缺省时自动走 /api/downloads + /api/changelog 兜底富化）
+    #[serde(default, alias = "versionPolicy")]
+    pub version_policy: Option<VersionPolicy>,
     /// APP-7 新增：权威授权态感知（缺字段时旧版兼容不降级）
     #[serde(default)]
     pub runtime: Option<RuntimePerception>,
@@ -157,10 +227,29 @@ fn policy_runtime(
 }
 
 /// 当前阻断状态（存于 AppState.control_block）
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ControlBlock {
     pub reason: String,
     pub message: String,
+    /// 优雅退场标记：true 表示内核正在运行，不强断当前连接，前端展示顶部横幅，
+    /// 用户断开或重启 APP 后再进入全屏升级引导卡。
+    #[serde(default)]
+    pub pending_disconnect: bool,
+    /// 关联版本生命周期策略（version_blocked 场景下包含版本对比/更新要点/下载地址）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_policy: Option<VersionPolicy>,
+    /// 终端短标识（device_blocked / user_blocked 时展示前 8 位大写短码，便于提交工单排查）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_short_id: Option<String>,
+}
+
+/// 手动重检返回的完整管控与版本策略快照
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppControlSnapshot {
+    pub control_block: Option<ControlBlock>,
+    pub version_policy: Option<VersionPolicy>,
 }
 
 /// 【APC 任务4】管控原因完整集合（与 app-control-api.md §3 判定优先级一致）。
@@ -747,6 +836,523 @@ fn platform_name() -> &'static str {
     }
 }
 
+/// CPU 架构标识（arm64 / x64），供 Stage 2 后端与 /api/downloads 精准区分 macos-arm64 / macos-x64
+fn platform_arch() -> Option<&'static str> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("arm64")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("x64")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
+// ---------------- 商业化版本生命周期策略与 /api/downloads + /api/changelog 兜底富化 ----------------
+
+/// 仅接受安全 HTTPS 链接，拒绝 javascript:/file:/http: 等非法跳转协议
+fn is_safe_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://") && trimmed.len() > "https://".len() && !trimmed.contains(' ')
+}
+
+/// 将服务端返回的绝对 URL 或站内相对路径（如 `/download/prism-proxy/ios`）解析为安全 HTTPS URL
+fn resolve_prism_url(base: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{}{}", base.trim_end_matches('/'), trimmed)
+    } else {
+        return None;
+    };
+    is_safe_https_url(&resolved).then_some(resolved)
+}
+
+/// 语义版本号比较（如 `0.4.35` < `0.4.38`，`v0.4.9` < `0.4.10`）；任一无法解析返回 None
+pub(crate) fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse = |s: &str| -> Option<Vec<u32>> {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        let core = trimmed.split(['-', '+']).next()?;
+        if core.is_empty() {
+            return None;
+        }
+        let nums: Option<Vec<u32>> = core.split('.').map(|p| p.parse::<u32>().ok()).collect();
+        nums.filter(|v| !v.is_empty())
+    };
+    let pa = parse(a)?;
+    let pb = parse(b)?;
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return Some(ord),
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// 将 /api/changelog 的正文拆分为 1~4 条简洁更新要点（支持中英文分号、换行、序号前缀）
+pub(crate) fn split_changelog_highlights(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in body.split(['；', ';', '\n']) {
+        let cleaned = part
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '-' | '•' | '*' | '·'))
+            .trim();
+        let cleaned = cleaned
+            .strip_prefix("1、")
+            .or_else(|| cleaned.strip_prefix("2、"))
+            .or_else(|| cleaned.strip_prefix("3、"))
+            .or_else(|| cleaned.strip_prefix("4、"))
+            .or_else(|| cleaned.strip_prefix("1."))
+            .or_else(|| cleaned.strip_prefix("2."))
+            .or_else(|| cleaned.strip_prefix("3."))
+            .or_else(|| cleaned.strip_prefix("4."))
+            .unwrap_or(cleaned)
+            .trim()
+            .trim_end_matches(['。', '.', '；', ';']);
+        if cleaned.chars().count() < 2 {
+            continue;
+        }
+        let item: String = cleaned.chars().take(90).collect();
+        if !out.contains(&item) {
+            out.push(item);
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// 将 (platform, arch) 映射为官网 /api/downloads 使用的平台标识（无 Windows 桌面端计划）
+pub(crate) fn download_platform_key(platform: &str, arch: Option<&str>) -> &'static str {
+    match platform {
+        "ios" => "ios",
+        "android" => "android",
+        "macos" => match arch {
+            Some("x64") => "macos-x64",
+            _ => "macos-arm64",
+        },
+        _ => "macos-arm64",
+    }
+}
+
+/// 生成供客服工单定位的 8 位大写短码（不暴露完整硬件指纹）
+fn device_short_code(device_id: &str) -> Option<String> {
+    let clean: String = device_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if clean.len() < 4 {
+        None
+    } else {
+        Some(clean.to_ascii_uppercase())
+    }
+}
+
+/// 是否应启用优雅退场：仅版本强制升级 + enforce_mode != immediate + 内核正在运行时延后强断；
+/// 安全风控封禁（device_blocked / user_blocked）与紧急熔断（immediate）恒立即停止内核。
+pub(crate) fn should_gracefully_defer_block(
+    reason: &str,
+    enforce_mode: &str,
+    core_running: bool,
+) -> bool {
+    reason == REASON_VERSION
+        && !enforce_mode.eq_ignore_ascii_case("immediate")
+        && core_running
+}
+
+#[derive(Debug, Clone, Default)]
+struct SignedVersionClaims {
+    status: Option<String>,
+    min_version: Option<String>,
+    deadline_at: Option<String>,
+    enforce_mode: Option<String>,
+}
+
+fn extract_signed_version_claims(
+    payload: &crate::core::ed25519_verify::TokenPayload,
+) -> SignedVersionClaims {
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            payload
+                .extra
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+    SignedVersionClaims {
+        status: pick(&["versionPolicyStatus", "version_policy_status"]),
+        min_version: pick(&["versionPolicyMinVersion", "version_policy_min_version"]),
+        deadline_at: pick(&["versionPolicyDeadlineAt", "version_policy_deadline_at"]),
+        enforce_mode: pick(&["versionPolicyEnforceMode", "version_policy_enforce_mode"]),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DownloadItemDto {
+    platform: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    has_file: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DownloadAppDto {
+    id: String,
+    #[serde(default)]
+    requires_alpha_invite: bool,
+    #[serde(default)]
+    downloads: Vec<DownloadItemDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DownloadsApiResp {
+    #[serde(default)]
+    apps: Vec<DownloadAppDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ChangelogEntryDto {
+    #[serde(default)]
+    app_id: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    body_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ChangelogApiResp {
+    #[serde(default)]
+    entries: Vec<ChangelogEntryDto>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReleaseCatalog {
+    apps: Vec<DownloadAppDto>,
+    entries: Vec<ChangelogEntryDto>,
+}
+
+/// 公开下载目录与更新日志缓存（30 分钟 TTL）：仅在服务端尚未下发 Stage 2 `version_policy` 时使用，
+/// 配合官网服务端 60 秒内存缓存，避免对 VPS 造成额外数据库查询。
+const RELEASE_CATALOG_TTL_SECS: i64 = 30 * 60;
+static RELEASE_CATALOG_CACHE: std::sync::Mutex<Option<(i64, ReleaseCatalog)>> =
+    std::sync::Mutex::new(None);
+
+async fn fetch_release_catalog_cached(base: &str, force_refresh: bool) -> Option<ReleaseCatalog> {
+    let now = license::now_secs();
+    if !force_refresh
+        && let Ok(guard) = RELEASE_CATALOG_CACHE.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && now - *ts < RELEASE_CATALOG_TTL_SECS
+    {
+        return Some(cached.clone());
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .connect_timeout(REPORT_CONNECT_TIMEOUT)
+        .timeout(REPORT_TIMEOUT)
+        .build()
+        .ok()?;
+    let dl_url = format!("{}{}", base.trim_end_matches('/'), crate::obf!("/api/downloads"));
+    let cl_url = format!("{}{}", base.trim_end_matches('/'), crate::obf!("/api/changelog"));
+
+    let (dl_res, cl_res) = tokio::join!(
+        client
+            .get(&dl_url)
+            .header("X-Request-Source", super::license::REQUEST_SOURCE)
+            .send(),
+        client
+            .get(&cl_url)
+            .header("X-Request-Source", super::license::REQUEST_SOURCE)
+            .send(),
+    );
+
+    let apps = match dl_res {
+        Ok(r) if r.status().is_success() => r
+            .json::<DownloadsApiResp>()
+            .await
+            .map(|d| d.apps)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let entries = match cl_res {
+        Ok(r) if r.status().is_success() => r
+            .json::<ChangelogApiResp>()
+            .await
+            .map(|c| c.entries)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    if apps.is_empty() && entries.is_empty() {
+        return RELEASE_CATALOG_CACHE
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, c)| c.clone()));
+    }
+
+    let catalog = ReleaseCatalog { apps, entries };
+    if let Ok(mut guard) = RELEASE_CATALOG_CACHE.lock() {
+        *guard = Some((now, catalog.clone()));
+    }
+    Some(catalog)
+}
+
+/// 合并 Stage 2 `version_policy`、验签 `app_policy` 声明、宽限期自动升格，以及现网 `/api/downloads` + `/api/changelog` 兜底富化。
+#[allow(clippy::too_many_arguments)]
+fn resolve_effective_version_policy(
+    base: &str,
+    platform: &str,
+    arch: Option<&str>,
+    current_version: &str,
+    is_alpha: bool,
+    resp_allowed: bool,
+    resp_reason: &str,
+    resp_message: &str,
+    server_policy: Option<VersionPolicy>,
+    signed_claims: Option<&SignedVersionClaims>,
+    catalog: Option<&ReleaseCatalog>,
+    now_secs: i64,
+) -> VersionPolicy {
+    let base_clean = base.trim_end_matches('/');
+    let default_channel = if is_alpha { "alpha" } else { "stable" }.to_string();
+    let default_web = if is_alpha {
+        format!("{base_clean}/alpha")
+    } else {
+        format!("{base_clean}/downloads")
+    };
+    let default_notes = format!("{base_clean}/changelog");
+
+    // 1. 先按现网目录构造兜底（获取最新版本号、平台直链与双语更新亮点）
+    let mut fallback_latest: Option<String> = None;
+    let mut fallback_download: Option<String> = None;
+    let mut fallback_highlights: Vec<String> = Vec::new();
+    let mut fallback_highlights_en: Vec<String> = Vec::new();
+    if let Some(cat) = catalog {
+        let app_entry = cat
+            .apps
+            .iter()
+            .find(|a| a.requires_alpha_invite == is_alpha)
+            .or_else(|| cat.apps.first());
+        if let Some(app_entry) = app_entry {
+            let want_key = download_platform_key(platform, arch);
+            let dl = app_entry
+                .downloads
+                .iter()
+                .find(|d| d.platform.eq_ignore_ascii_case(want_key) && d.has_file)
+                .or_else(|| {
+                    app_entry
+                        .downloads
+                        .iter()
+                        .find(|d| d.platform.eq_ignore_ascii_case(platform) && d.has_file)
+                })
+                .or_else(|| app_entry.downloads.iter().find(|d| d.has_file));
+            if let Some(dl) = dl {
+                if !dl.version.trim().is_empty() {
+                    fallback_latest = Some(dl.version.trim().to_string());
+                }
+                // Alpha 安装包直链 /download/prism-test/* 需要浏览器登录 Cookie（未登录返 401），
+                // 因此 Alpha 通道统一导向 /alpha 内测页完成鉴权下载；正式版直连公开 R2 流式包。
+                fallback_download = if is_alpha || app_entry.requires_alpha_invite {
+                    Some(format!("{base_clean}/alpha"))
+                } else {
+                    resolve_prism_url(base_clean, &dl.url)
+                };
+            }
+            let cl = cat
+                .entries
+                .iter()
+                .find(|e| {
+                    e.app_id == app_entry.id
+                        && fallback_latest
+                            .as_deref()
+                            .is_some_and(|lv| compare_semver(&e.version, lv) == Some(std::cmp::Ordering::Equal))
+                })
+                .or_else(|| cat.entries.iter().find(|e| e.app_id == app_entry.id));
+            if let Some(cl) = cl {
+                fallback_highlights = split_changelog_highlights(&cl.body);
+                if let Some(en_body) = cl.body_en.as_deref() {
+                    fallback_highlights_en = split_changelog_highlights(en_body);
+                }
+            }
+        }
+    }
+
+    // 2. 以服务端 Stage 2 `version_policy` 为主，缺省时用兜底组装
+    let mut policy = if let Some(mut srv) = server_policy {
+        if srv.current_version.trim().is_empty() {
+            srv.current_version = current_version.to_string();
+        }
+        if srv.channel.trim().is_empty() {
+            srv.channel = default_channel.clone();
+        }
+        if srv.latest_version.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            srv.latest_version = fallback_latest.clone();
+        }
+        if srv.highlights.is_empty() {
+            srv.highlights = fallback_highlights.clone();
+        }
+        if srv.highlights_en.is_empty() {
+            srv.highlights_en = fallback_highlights_en.clone();
+        }
+        srv.download_url = srv
+            .download_url
+            .as_deref()
+            .and_then(|u| resolve_prism_url(base_clean, u))
+            .or(fallback_download.clone())
+            .or_else(|| Some(default_web.clone()));
+        srv.web_url = srv
+            .web_url
+            .as_deref()
+            .and_then(|u| resolve_prism_url(base_clean, u))
+            .or_else(|| Some(default_web.clone()));
+        srv.release_notes_url = srv
+            .release_notes_url
+            .as_deref()
+            .and_then(|u| resolve_prism_url(base_clean, u))
+            .or_else(|| Some(default_notes.clone()));
+        srv
+    } else {
+        let inferred_status = if !resp_allowed && resp_reason == REASON_VERSION {
+            "force"
+        } else if fallback_latest
+            .as_deref()
+            .and_then(|lv| compare_semver(current_version, lv))
+            == Some(std::cmp::Ordering::Less)
+        {
+            "optional"
+        } else {
+            "ok"
+        };
+        let summary = if !resp_allowed && resp_reason == REASON_VERSION && !resp_message.trim().is_empty() {
+            Some(resp_message.trim().to_string())
+        } else {
+            None
+        };
+        VersionPolicy {
+            status: inferred_status.to_string(),
+            enforce_mode: "graceful".to_string(),
+            channel: default_channel,
+            current_version: current_version.to_string(),
+            latest_version: fallback_latest,
+            min_version: None,
+            deadline_at: None,
+            title: None,
+            summary,
+            summary_en: None,
+            highlights: fallback_highlights,
+            highlights_en: fallback_highlights_en,
+            download_url: fallback_download.or_else(|| Some(default_web.clone())),
+            web_url: Some(default_web),
+            release_notes_url: Some(default_notes),
+        }
+    };
+
+    // 3. 验签通过的 app_policy 签名字段优先级最高（防止中间人篡改降级强制策略）
+    if let Some(claims) = signed_claims {
+        if let Some(st) = claims.status.as_deref()
+            && matches!(st, "ok" | "optional" | "warn" | "force")
+        {
+            policy.status = st.to_string();
+        }
+        if claims.min_version.is_some() {
+            policy.min_version = claims.min_version.clone();
+        }
+        if claims.deadline_at.is_some() {
+            policy.deadline_at = claims.deadline_at.clone();
+        }
+        if let Some(em) = claims.enforce_mode.as_deref()
+            && matches!(em, "graceful" | "immediate")
+        {
+            policy.enforce_mode = em.to_string();
+        }
+    }
+
+    // 4. 若处于 warn 宽限期但 deadline_at 已过期，自动升格为 force；
+    //    若服务端已返回 allowed=false + version_blocked，则 status 必为 force。
+    if !resp_allowed && resp_reason == REASON_VERSION {
+        policy.status = "force".to_string();
+    } else if policy.status == "warn"
+        && let Some(deadline_str) = policy.deadline_at.as_deref()
+        && let Some(deadline_unix) = license::parse_expires_at(deadline_str)
+        && now_secs >= deadline_unix
+    {
+        policy.status = "force".to_string();
+    }
+
+    // 归一化 status 与 enforce_mode
+    if !matches!(policy.status.as_str(), "ok" | "optional" | "warn" | "force") {
+        policy.status = "ok".to_string();
+    }
+    if !matches!(policy.enforce_mode.as_str(), "graceful" | "immediate") {
+        policy.enforce_mode = "graceful".to_string();
+    }
+
+    policy
+}
+
+fn publish_version_policy(app: &AppHandle, state: &AppState, policy: VersionPolicy) {
+    let changed = state.version_policy.read().as_ref() != Some(&policy);
+    *state.version_policy.write() = Some(policy.clone());
+    if changed {
+        let _ = app.emit("app://version-policy", &policy);
+    }
+}
+
+/// 优雅退场升格：用户在运行中命中 graceful 强制更新后，点击「停止」断开连接瞬间，
+/// 自动将顶部提示条升格为完整商业升级引导卡，彻底防止再启动旧版本。
+pub fn promote_pending_block_on_stop(app: &AppHandle, state: &AppState) {
+    let promoted = {
+        let mut guard = state.control_block.write();
+        if let Some(block) = guard.as_mut()
+            && block.pending_disconnect
+        {
+            block.pending_disconnect = false;
+            Some(block.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(block) = promoted {
+        let _ = app.emit(
+            "app://control",
+            &serde_json::json!({
+                "allowed": false,
+                "reason": block.reason,
+                "message": block.message,
+                "pendingDisconnect": false,
+                "versionPolicy": block.version_policy,
+                "deviceShortId": block.device_short_id,
+            }),
+        );
+    }
+}
+
 /// (device_model, os_version)——仅系统/机型名称，非设备唯一标识（供 app_control 与 license 复用）
 pub(crate) fn platform_device_info() -> (String, String) {
     device_info()
@@ -1052,9 +1658,13 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         .as_ref()
         .filter(|k| k.trim().starts_with("A-") || k.trim().starts_with("a-"))
         .cloned();
+    let has_alpha_key = alpha_key.is_some();
     let expected_license_ref = saved_key.as_deref().map(license::license_ref);
+    let platform = platform_name();
+    let arch = platform_arch();
     let payload = AppCheckRequest {
-        platform: platform_name().into(),
+        platform: platform.into(),
+        arch: arch.map(String::from),
         device_model,
         os_version,
         app_version: env!("CARGO_PKG_VERSION").into(),
@@ -1119,7 +1729,10 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
 
     // 1. 授权级熔断：优先使用 app_policy 签名 payload（【APC8 任务5】）。
     //    有 signed 但验签失败时**绝不回落到未签名字段**，本轮 runtime 直接忽略。
-    let effective_runtime: Option<RuntimePerception> = match resp.signed.as_ref() {
+    let (effective_runtime, signed_version_claims): (
+        Option<RuntimePerception>,
+        Option<SignedVersionClaims>,
+    ) = match resp.signed.as_ref() {
         Some(env) => match crate::core::ed25519_verify::verify(
             env,
             &device_id_str,
@@ -1128,16 +1741,19 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             Some("app_policy"),
             license::now_secs(),
         ) {
-            Ok(payload) => Some(policy_runtime(&payload, resp.runtime.as_ref())),
+            Ok(claims) => {
+                let vc = extract_signed_version_claims(&claims);
+                (Some(policy_runtime(&claims, resp.runtime.as_ref())), Some(vc))
+            }
             Err(e) => {
                 let msg = format!("app_policy 验签失败，忽略本次 runtime（不采信未签名字段）: {e}");
                 warn!("{msg}");
                 crate::core::logger::warn(crate::core::logger::MOD_PRO, &msg);
-                None
+                (None, None)
             }
         },
         // 旧服务端未下发签名信封：保留按未签名 runtime 的兼容行为
-        None => resp.runtime.clone(),
+        None => (resp.runtime.clone(), None),
     };
     if let Some(runtime) = effective_runtime.as_ref() {
         apply_runtime(app, state, &state.data_dir, runtime);
@@ -1161,13 +1777,93 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         }
     }
 
-    // 2. 管控级阻断（allowed=false）
-    if resp.allowed {
-        clear_control_block(app, state, &resp.reason, &resp.message);
-        return;
+    // 2. 版本生命周期策略 + 管控级阻断
+    let is_alpha = has_alpha_key
+        || effective_runtime.as_ref().is_some_and(|r| r.alpha)
+        || state.entitlement.read().alpha;
+    let _ = apply_control_and_version_policy(
+        app,
+        state,
+        &base,
+        platform,
+        arch,
+        is_alpha,
+        &device_id_str,
+        &resp,
+        signed_version_claims.as_ref(),
+        false,
+    )
+    .await;
+}
+
+/// 统一落地版本生命周期策略与管控级阻断（report_once / force_runtime_check / recheck_control_now 共用）
+#[allow(clippy::too_many_arguments)]
+async fn apply_control_and_version_policy(
+    app: &AppHandle,
+    state: &AppState,
+    base: &str,
+    platform: &str,
+    arch: Option<&str>,
+    is_alpha: bool,
+    device_id: &str,
+    resp: &ControlResponse,
+    signed_claims: Option<&SignedVersionClaims>,
+    force_refresh_catalog: bool,
+) -> Option<(String, String)> {
+    let norm_reason = normalize_block_reason(&resp.reason);
+    let need_catalog = force_refresh_catalog
+        || resp.version_policy.is_none()
+        || (!resp.allowed && norm_reason == REASON_VERSION);
+    let catalog = if need_catalog {
+        fetch_release_catalog_cached(base, force_refresh_catalog).await
+    } else {
+        None
+    };
+
+    let policy = resolve_effective_version_policy(
+        base,
+        platform,
+        arch,
+        env!("CARGO_PKG_VERSION"),
+        is_alpha,
+        resp.allowed,
+        &norm_reason,
+        &resp.message,
+        resp.version_policy.clone(),
+        signed_claims,
+        catalog.as_ref(),
+        license::now_secs(),
+    );
+    publish_version_policy(app, state, policy.clone());
+
+    if !resp.allowed {
+        let block_policy = (norm_reason == REASON_VERSION).then_some(policy);
+        let res = enforce_control_block(
+            app,
+            state,
+            &resp.reason,
+            &resp.message,
+            block_policy,
+            device_id,
+        )
+        .await;
+        return Some(res);
     }
 
-    enforce_control_block(app, state, &resp.reason, &resp.message).await;
+    if policy.status == "force" {
+        let msg = policy
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&resp.message)
+            .to_string();
+        let res =
+            enforce_control_block(app, state, REASON_VERSION, &msg, Some(policy), device_id).await;
+        return Some(res);
+    }
+
+    clear_control_block(app, state, &resp.reason, &resp.message);
+    None
 }
 
 /// 解除管控：清除 control_block 并广播 allowed=true（仅在确有阻断时广播）
@@ -1185,17 +1881,21 @@ fn clear_control_block(app: &AppHandle, state: &AppState, reason: &str, message:
     }
 }
 
-/// 【APC 任务4】应用管控级阻断（allowed=false）：
+/// 【APC 任务4 + 商业化版本管控】应用管控级阻断（allowed=false 或 force 策略到期）：
 /// - 保留服务端原始 reason（device_blocked / user_blocked / version_blocked / 未知）；
 /// - message 非空时优先展示，空才用默认文案；
-/// - 立即停止运行中的内核并写入 control_block（后续 start/restart 全部被拒）；
-/// - reason/message 未变化时跳过重复广播（心跳每 5 分钟一次）。
+/// - 版本升级且 enforce_mode="graceful" 时，若内核正在运行则不暴力掐断当前会话
+///   （标记 pending_disconnect=true，阻止再次启动，断开或重启后自动升格全屏引导）；
+/// - 安全风控封禁（device_blocked / user_blocked）与 immediate 紧急熔断恒立刻停止内核；
+/// - 阻断内容未变化时跳过重复广播（心跳每 5 分钟一次）。
 /// 返回最终 (reason, message)。
 async fn enforce_control_block(
     app: &AppHandle,
     state: &AppState,
     raw_reason: &str,
     raw_message: &str,
+    version_policy: Option<VersionPolicy>,
+    device_id: &str,
 ) -> (String, String) {
     let reason = normalize_block_reason(raw_reason);
     if !matches!(
@@ -1211,31 +1911,50 @@ async fn enforce_control_block(
         raw_message.to_string()
     };
 
-    let changed = {
-        let cur = state.control_block.read();
-        match cur.as_ref() {
-            Some(b) => b.reason != reason || b.message != message,
-            None => true,
+    let enforce_mode = version_policy
+        .as_ref()
+        .map(|p| p.enforce_mode.as_str())
+        .unwrap_or("graceful");
+    let core_running = *state.status.read() == CoreStatus::Running;
+    let pending_disconnect = should_gracefully_defer_block(&reason, enforce_mode, core_running);
+
+    if !pending_disconnect && core_running {
+        // 安全封禁或 immediate 紧急熔断：立即停止运行中的内核并同步状态机
+        let _ = state.transition(CoreStatus::Stopping);
+        if let Err(e) = crate::ipc::commands::do_stop(state).await {
+            warn!("app-control: stop kernel failed: {e}");
         }
+        *state.started_at.write() = None;
+        let _ = state.transition(CoreStatus::Stopped);
+    }
+
+    let device_short_id = if matches!(reason.as_str(), REASON_DEVICE | REASON_USER | REASON_GENERIC) {
+        device_short_code(device_id)
+    } else {
+        None
     };
 
-    // 阻断生效：停止运行中的内核（连接会话必须立即终止）
-    if *state.status.read() == CoreStatus::Running
-        && let Err(e) = crate::ipc::commands::do_stop(state).await
-    {
-        warn!("app-control: stop kernel failed: {e}");
-    }
-    *state.control_block.write() = Some(ControlBlock {
+    let next_block = ControlBlock {
         reason: reason.clone(),
         message: message.clone(),
-    });
+        pending_disconnect,
+        version_policy,
+        device_short_id,
+    };
+
+    let changed = state.control_block.read().as_ref() != Some(&next_block);
+    *state.control_block.write() = Some(next_block.clone());
+
     if changed {
         let _ = app.emit(
             "app://control",
             &serde_json::json!({
                 "allowed": false,
-                "reason": reason,
-                "message": message,
+                "reason": next_block.reason,
+                "message": next_block.message,
+                "pendingDisconnect": next_block.pending_disconnect,
+                "versionPolicy": next_block.version_policy,
+                "deviceShortId": next_block.device_short_id,
             }),
         );
     }
@@ -1284,9 +2003,13 @@ pub async fn force_runtime_check(
         .as_ref()
         .filter(|k| k.trim().starts_with("A-") || k.trim().starts_with("a-"))
         .cloned();
+    let has_alpha_key = alpha_key.is_some();
     let expected_license_ref = saved_key.as_deref().map(license::license_ref);
+    let platform = platform_name();
+    let arch = platform_arch();
     let payload = AppCheckRequest {
-        platform: platform_name().into(),
+        platform: platform.into(),
+        arch: arch.map(String::from),
         device_model,
         os_version,
         app_version: env!("CARGO_PKG_VERSION").into(),
@@ -1331,19 +2054,12 @@ pub async fn force_runtime_check(
     let parsed: ControlResponse = resp.json().await.map_err(|e| sanitize(&e.to_string()))?;
     LAST_SUCCESS_UNIX.store(license::now_secs(), Ordering::Release);
 
-    // 管控级阻断：与心跳完全一致（停止内核 + 写入 control_block + 广播）
-    if !parsed.allowed {
-        let (reason, message) =
-            enforce_control_block(app, state, &parsed.reason, &parsed.message).await;
-        return Err(sanitize(&format!(
-            "授权服务管控阻断（{reason}）：{message}"
-        )));
-    }
-    clear_control_block(app, state, &parsed.reason, &parsed.message);
-
     // 授权级熔断：与心跳走完全相同的 app_policy 验签 + apply_runtime（含 pro://revoked 广播），
     // 避免「立即校验」与后台心跳出现两套不一致的解绑/到期判定。
-    let effective_runtime: Option<RuntimePerception> = match parsed.signed.as_ref() {
+    let (effective_runtime, signed_version_claims): (
+        Option<RuntimePerception>,
+        Option<SignedVersionClaims>,
+    ) = match parsed.signed.as_ref() {
         Some(env) => match crate::core::ed25519_verify::verify(
             env,
             &payload.device_id,
@@ -1352,17 +2068,45 @@ pub async fn force_runtime_check(
             Some("app_policy"),
             license::now_secs(),
         ) {
-            Ok(claims) => Some(policy_runtime(&claims, parsed.runtime.as_ref())),
+            Ok(claims) => {
+                let vc = extract_signed_version_claims(&claims);
+                (Some(policy_runtime(&claims, parsed.runtime.as_ref())), Some(vc))
+            }
             Err(e) => {
                 let msg =
                     format!("force_runtime_check app_policy 验签失败，忽略未签名 runtime: {e}");
                 warn!("{msg}");
                 crate::core::logger::warn(crate::core::logger::MOD_PRO, &msg);
-                None
+                (None, None)
             }
         },
-        None => parsed.runtime.clone(),
+        None => (parsed.runtime.clone(), None),
     };
+
+    let is_alpha = has_alpha_key
+        || effective_runtime.as_ref().is_some_and(|r| r.alpha)
+        || state.entitlement.read().alpha;
+
+    // 管控级阻断与版本策略统一落地
+    if let Some((reason, message)) = apply_control_and_version_policy(
+        app,
+        state,
+        &base,
+        platform,
+        arch,
+        is_alpha,
+        &payload.device_id,
+        &parsed,
+        signed_version_claims.as_ref(),
+        false,
+    )
+    .await
+    {
+        return Err(sanitize(&format!(
+            "授权服务管控阻断（{reason}）：{message}"
+        )));
+    }
+
     let mut revoke_reason: Option<String> = None;
     if let Some(runtime) = effective_runtime.as_ref() {
         let reason = decide_revoke(runtime);
@@ -1379,6 +2123,123 @@ pub async fn force_runtime_check(
 
     let ent = state.entitlement.read().clone();
     Ok((ent, revoke_reason))
+}
+
+/// 前端手动重新检查管控与版本状态（升级弹窗「重新检查」与设置页「软件版本」共用）：
+/// 始终强制刷新 /api/downloads 与 /api/changelog 目录缓存，管理员放宽规则或上传新包后秒级可见。
+pub async fn recheck_control_now(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<AppControlSnapshot, String> {
+    let settings = state.settings.read().clone();
+    let base = super::license::api_base(&settings);
+    let url = format!("{base}{}", crate::obf!("/api/app/check"));
+    let (device_model, os_version) = device_info();
+
+    let device_id_str =
+        license::device_id(&state.data_dir).map_err(|e| sanitize(&e.to_string()))?;
+    let install_id =
+        license::get_or_create_install_id(&state.data_dir).map_err(|e| sanitize(&e.to_string()))?;
+
+    let saved_key = super::license::get_saved_license_key(&state.data_dir);
+    let alpha_key = saved_key
+        .as_ref()
+        .filter(|k| k.trim().starts_with("A-") || k.trim().starts_with("a-"))
+        .cloned();
+    let has_alpha_key = alpha_key.is_some();
+    let expected_license_ref = saved_key.as_deref().map(license::license_ref);
+    let platform = platform_name();
+    let arch = platform_arch();
+    let payload = AppCheckRequest {
+        platform: platform.into(),
+        arch: arch.map(String::from),
+        device_model,
+        os_version,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        license_key: saved_key,
+        alpha_license_key: alpha_key,
+        install_id,
+        device_id: device_id_str,
+    };
+
+    if REPORT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(AppControlSnapshot {
+            control_block: state.control_block.read().clone(),
+            version_policy: state.version_policy.read().clone(),
+        });
+    }
+    let _flight = ReportFlightGuard;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .connect_timeout(REPORT_CONNECT_TIMEOUT)
+        .timeout(REPORT_TIMEOUT)
+        .build()
+        .map_err(|e| sanitize(&e.to_string()))?;
+    let resp = client
+        .post(&url)
+        .header("X-Request-Source", super::license::REQUEST_SOURCE)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.to_string()))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("检查更新失败（HTTP {}），请稍后重试", resp.status().as_u16()));
+    }
+    let parsed: ControlResponse = resp.json().await.map_err(|e| sanitize(&e.to_string()))?;
+    LAST_SUCCESS_UNIX.store(license::now_secs(), Ordering::Release);
+
+    let (effective_runtime, signed_version_claims): (
+        Option<RuntimePerception>,
+        Option<SignedVersionClaims>,
+    ) = match parsed.signed.as_ref() {
+        Some(env) => match crate::core::ed25519_verify::verify(
+            env,
+            &payload.device_id,
+            &payload.install_id,
+            expected_license_ref.as_deref(),
+            Some("app_policy"),
+            license::now_secs(),
+        ) {
+            Ok(claims) => {
+                let vc = extract_signed_version_claims(&claims);
+                (Some(policy_runtime(&claims, parsed.runtime.as_ref())), Some(vc))
+            }
+            Err(_) => (None, None),
+        },
+        None => (parsed.runtime.clone(), None),
+    };
+    if let Some(runtime) = effective_runtime.as_ref() {
+        apply_runtime(app, state, &state.data_dir, runtime);
+    }
+
+    let is_alpha = has_alpha_key
+        || effective_runtime.as_ref().is_some_and(|r| r.alpha)
+        || state.entitlement.read().alpha;
+
+    let _ = apply_control_and_version_policy(
+        app,
+        state,
+        &base,
+        platform,
+        arch,
+        is_alpha,
+        &payload.device_id,
+        &parsed,
+        signed_version_claims.as_ref(),
+        true,
+    )
+    .await;
+
+    Ok(AppControlSnapshot {
+        control_block: state.control_block.read().clone(),
+        version_policy: state.version_policy.read().clone(),
+    })
 }
 
 /// 【APP23 任务2.1】巡检/云同步错误脱敏：先经授权模块统一剥离
@@ -1639,5 +2500,161 @@ mod tests {
         let src = include_str!("app_control.rs");
         assert!(src.contains("ent.status = \"inactive\".into();"));
         assert!(src.contains("ent.status = \"active\".into();"));
+    }
+
+    #[test]
+    fn version_policy_semver_and_highlights_parsing() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("0.4.35", "0.4.38"), Some(Ordering::Less));
+        assert_eq!(compare_semver("v0.4.9", "0.4.10"), Some(Ordering::Less));
+        assert_eq!(compare_semver("0.4.38", "v0.4.38"), Some(Ordering::Equal));
+        assert_eq!(compare_semver("1.0.0", "0.9.99"), Some(Ordering::Greater));
+        assert_eq!(compare_semver("invalid", "0.4.38"), None);
+
+        let bullets = split_changelog_highlights(
+            "1、修复 macOS TUN 切换报错；2、优化 iOS 流量波形图；3、提升 P2P 直连速度；4、优化日志；5、多余截断。",
+        );
+        assert_eq!(bullets.len(), 4);
+        assert_eq!(bullets[0], "修复 macOS TUN 切换报错");
+        assert_eq!(bullets[1], "优化 iOS 流量波形图");
+
+        assert_eq!(download_platform_key("ios", None), "ios");
+        assert_eq!(download_platform_key("android", None), "android");
+        assert_eq!(download_platform_key("macos", Some("arm64")), "macos-arm64");
+        assert_eq!(download_platform_key("macos", Some("x64")), "macos-x64");
+    }
+
+    #[test]
+    fn version_policy_graceful_defer_never_applies_to_security_blocks() {
+        // 普通版本升级运行中应优雅退场，不掐断当前会话
+        assert!(should_gracefully_defer_block(REASON_VERSION, "graceful", true));
+        // 内核未运行时直接展示全屏升级引导
+        assert!(!should_gracefully_defer_block(REASON_VERSION, "graceful", false));
+        // immediate 紧急安全更新立即停内核
+        assert!(!should_gracefully_defer_block(REASON_VERSION, "immediate", true));
+        // 终端/用户安全封禁永不延后
+        assert!(!should_gracefully_defer_block(REASON_DEVICE, "graceful", true));
+        assert!(!should_gracefully_defer_block(REASON_USER, "graceful", true));
+    }
+
+    #[test]
+    fn version_policy_fallback_enrichment_alpha_and_deadline_escalation() {
+        let catalog = ReleaseCatalog {
+            apps: vec![
+                DownloadAppDto {
+                    id: "stable-id".into(),
+                    requires_alpha_invite: false,
+                    downloads: vec![DownloadItemDto {
+                        platform: "ios".into(),
+                        version: "0.4.39".into(),
+                        url: "/download/prism-proxy/ios".into(),
+                        has_file: true,
+                    }],
+                },
+                DownloadAppDto {
+                    id: "alpha-id".into(),
+                    requires_alpha_invite: true,
+                    downloads: vec![DownloadItemDto {
+                        platform: "macos-arm64".into(),
+                        version: "0.4.39".into(),
+                        url: "/download/prism-test/macos-arm64".into(),
+                        has_file: true,
+                    }],
+                },
+            ],
+            entries: vec![ChangelogEntryDto {
+                app_id: "alpha-id".into(),
+                version: "0.4.39".into(),
+                body: "修复 macOS TUN 切换；升级商业化版本更新引导。".into(),
+                body_en: Some("Fixed macOS TUN switch; upgraded version lifecycle UI.".into()),
+            }],
+        };
+
+        // 1. 现网旧 API（无 version_policy）下，稳定版放行但有新版 → optional + 公开 R2 直链
+        let opt = resolve_effective_version_policy(
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.35",
+            false,
+            true,
+            "",
+            "",
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        assert_eq!(opt.status, "optional");
+        assert_eq!(opt.latest_version.as_deref(), Some("0.4.39"));
+        assert_eq!(
+            opt.download_url.as_deref(),
+            Some("https://prism.sarl/download/prism-proxy/ios")
+        );
+
+        // 2. Alpha 通道触发 version_blocked → force + 统一导向 /alpha（避免未登录直链 401）+ 携带更新要点
+        let alpha_force = resolve_effective_version_policy(
+            "https://prism.sarl",
+            "macos",
+            Some("arm64"),
+            "0.4.35",
+            true,
+            false,
+            REASON_VERSION,
+            "请升级到最新版本",
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        assert_eq!(alpha_force.status, "force");
+        assert_eq!(alpha_force.channel, "alpha");
+        assert_eq!(alpha_force.download_url.as_deref(), Some("https://prism.sarl/alpha"));
+        assert_eq!(alpha_force.highlights.len(), 2);
+
+        // 3. Stage 2 下发 warn + 已过 deadline_at → 自动升格为 force；且验签字段覆盖未签名篡改
+        let srv_warn = VersionPolicy {
+            status: "warn".into(),
+            enforce_mode: "graceful".into(),
+            channel: "stable".into(),
+            current_version: "0.4.35".into(),
+            latest_version: Some("0.4.39".into()),
+            min_version: Some("0.4.38".into()),
+            deadline_at: Some("2026-12-01T00:00:00.000Z".into()),
+            title: None,
+            summary: None,
+            summary_en: None,
+            highlights: vec![],
+            highlights_en: vec![],
+            download_url: Some("javascript:alert(1)".into()),
+            web_url: None,
+            release_notes_url: None,
+        };
+        let escalated = resolve_effective_version_policy(
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.35",
+            false,
+            true,
+            "",
+            "",
+            Some(srv_warn),
+            Some(&SignedVersionClaims {
+                status: Some("warn".into()),
+                min_version: Some("0.4.38".into()),
+                deadline_at: Some("2026-12-01T00:00:00.000Z".into()),
+                enforce_mode: Some("immediate".into()),
+            }),
+            Some(&catalog),
+            1_800_000_000,
+        );
+        assert_eq!(escalated.status, "force");
+        assert_eq!(escalated.enforce_mode, "immediate");
+        // 非法 javascript: 协议必须被拒绝并回落安全 HTTPS 链接
+        assert_eq!(
+            escalated.download_url.as_deref(),
+            Some("https://prism.sarl/download/prism-proxy/ios")
+        );
     }
 }

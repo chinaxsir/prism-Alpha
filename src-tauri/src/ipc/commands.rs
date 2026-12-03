@@ -224,6 +224,24 @@ struct PreparedStart {
 async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStart, String> {
     let mode = *state.mode.read();
     let settings = state.settings.read().clone();
+    let pro_unlocked = state.is_pro_active();
+
+    // 桌面端 TUN 属于 Pro 专属：必须在提权预检之前完成非 Pro 降级，
+    // 否则 Pro 过期/解绑后处于 TUN 模式的普通权限桌面用户会被误拦「需要管理员/root 权限」，
+    // 而不是自动降级为系统代理继续正常启动。
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let (mode, settings) = if !pro_unlocked && mode == RunMode::Tun {
+        tracing::info!("未激活 Pro，桌面端运行模式由 Tun 自动降级为 SystemProxy");
+        *state.mode.write() = RunMode::SystemProxy;
+        let mut downgraded = settings;
+        downgraded.mode = RunMode::SystemProxy;
+        if let Err(e) = state.save_settings(downgraded.clone()) {
+            tracing::warn!("持久化降级后的运行模式失败: {e}");
+        }
+        (RunMode::SystemProxy, downgraded)
+    } else {
+        (mode, settings)
+    };
 
     // 提权/授权预检：
     // - 桌面 TUN 模式：非管理员/root 时 tun inbound 必然失败，提前报错
@@ -358,7 +376,6 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
 
     // 配置构建：自定义规则 + Clash YAML（多订阅合并）→ sing-box runtime JSON
     // Go Lan / Go Cus / 自定义规则仅在授权激活时生效（未激活传入空配置 = 完全关闭）
-    let pro_unlocked = state.is_pro_active();
     let custom_rules = if pro_unlocked {
         crate::core::store::load_custom_rules(&state.data_dir)
     } else {
@@ -387,15 +404,6 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
     } else {
         crate::core::go_lan_p2p::stop_all_tunnels();
     }
-    // 桌面端 TUN 属于 Pro 专属：授权过期或撤销后自动降级为系统代理，确保重启/重连合规
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let mode = if !pro_unlocked && mode == RunMode::Tun {
-        tracing::info!("未激活 Pro，桌面端运行模式由 Tun 自动降级为 SystemProxy");
-        *state.mode.write() = RunMode::SystemProxy;
-        RunMode::SystemProxy
-    } else {
-        mode
-    };
     // 启动/重启前若历史缓存已确认默认节点死亡（delay == 0）或缺失，优先以缓存中
     // 确认存活的最优节点作为初始 Proxy.default，避免内核启动瞬间直撞死节点报错。
     let mut build_settings = settings.clone();
@@ -1283,6 +1291,8 @@ pub async fn stop_core(app: AppHandle, state: State<'_, AppState>) -> Result<(),
     state
         .transition(CoreStatus::Stopped)
         .map_err(|e| sanitize_err(&e.to_string()))?;
+    // 【版本管控优雅退场】若运行期间命中了 graceful 强制更新，在用户主动断开后立即升格为完整升级引导
+    crate::core::app_control::promote_pending_block_on_stop(&app, &state);
     // 【APP57 任务2】停止会话：分析统计已随 do_stop 清零，通知前端刷新
     let _ = app.emit("analytics://reset", serde_json::json!({ "reason": "stop" }));
     Ok(())
@@ -1504,7 +1514,7 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn set_mode(
-    requested_mode: RunMode,
+    mode: RunMode,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -1512,11 +1522,9 @@ pub async fn set_mode(
     // 前端若仍传 SystemProxy 一律归一为 Tun
     #[cfg(target_os = "ios")]
     let mode = {
-        let _ = requested_mode;
+        let _ = mode;
         RunMode::Tun
     };
-    #[cfg(not(target_os = "ios"))]
-    let mode = requested_mode;
     // 商业化门控：桌面端 TUN 虚拟网卡模式为 Pro 专属（移动端 VPN 统一为 TUN）
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if mode == RunMode::Tun && !state.is_pro_active() {
@@ -1536,15 +1544,28 @@ pub async fn set_mode(
     // 持久化到 settings.json，重启应用后恢复同一模式（仪表盘显示才有权威来源）
     let mut settings = state.settings.read().clone();
     settings.mode = mode;
-    state
-        .save_settings(settings)
-        .map_err(|e| format!("保存运行模式失败: {e}"))?;
+    if let Err(e) = state.save_settings(settings) {
+        *state.mode.write() = prev;
+        return Err(format!("保存运行模式失败: {e}"));
+    }
 
     // 内核运行中：模式决定入站结构与系统代理行为，必须重建配置重启才能真实生效，
-    // 否则显示的模式与实际代理效果必然不一致
+    // 否则显示的模式与实际代理效果必然不一致；若重启失败（例如桌面端无管理员/sudo 权限
+    // 或配置校验失败），必须事务性回滚内存与磁盘中的模式，保持现有连接与界面一致。
     if *state.status.read() == CoreStatus::Running {
         tracing::info!("mode changed {prev:?} -> {mode:?}, restarting core");
-        restart_core(&app, &state).await?;
+        if let Err(e) = restart_core(&app, &state).await {
+            tracing::warn!(
+                "mode switch {prev:?} -> {mode:?} failed during restart, rolling back: {e}"
+            );
+            *state.mode.write() = prev;
+            let mut rollback = state.settings.read().clone();
+            rollback.mode = prev;
+            if let Err(save_err) = state.save_settings(rollback) {
+                tracing::error!("rollback settings.mode failed: {save_err}");
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -4861,6 +4882,23 @@ pub async fn get_control_block(
     state: State<'_, AppState>,
 ) -> Result<Option<crate::core::app_control::ControlBlock>, String> {
     Ok(state.control_block.read().clone())
+}
+
+/// 查询当前版本生命周期策略（ok / optional / warn / force）
+#[tauri::command]
+pub async fn get_version_policy(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::core::app_control::VersionPolicy>, String> {
+    Ok(state.version_policy.read().clone())
+}
+
+/// 手动立即重新检查管控与版本更新状态（弹窗「重新检查」与设置页「软件版本」共用，跳过 30 分钟目录缓存）
+#[tauri::command]
+pub async fn recheck_app_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::app_control::AppControlSnapshot, String> {
+    crate::core::app_control::recheck_control_now(&app, &state).await
 }
 
 /// 读取本机设备 ID（激活绑定与设置页展示用；首次调用时生成并落盘）
