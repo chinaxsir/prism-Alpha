@@ -1,6 +1,7 @@
-import type { VersionPolicy } from "@/api/ipc";
+import type { ControlBlock, VersionPolicy } from "@/api/ipc";
 
 const WARN_DISMISS_STORAGE_KEY = "prism_version_warn_dismissed_v1";
+const OPTIONAL_DISMISS_STORAGE_KEY = "prism_version_optional_dismissed_v1";
 const DEFAULT_STABLE_WEB = "https://prism.sarl/downloads";
 const DEFAULT_ALPHA_WEB = "https://prism.sarl/alpha";
 const DEFAULT_CHANGELOG_WEB = "https://prism.sarl/changelog";
@@ -144,4 +145,54 @@ export function hasUpdateBadge(policy: VersionPolicy | null | undefined): boolea
     (policy.status === "optional" || policy.status === "warn" || policy.status === "force") &&
     Boolean(policy.latestVersion && policy.latestVersion.trim())
   );
+}
+
+/** 某个 optional 推荐版本的唯一去重键（同一新版本启动仅主动提醒一次；发布更新版自动再次提醒） */
+export function getOptionalDismissKey(policy: VersionPolicy | null | undefined): string {
+  const channel = (policy?.channel || "stable").trim();
+  const ver = (policy?.latestVersion || "").trim().replace(/^v/i, "");
+  return ver ? `${channel}:${ver}` : "";
+}
+
+export function isOptionalDismissed(policy: VersionPolicy | null | undefined): boolean {
+  if (!policy || policy.status !== "optional") return false;
+  const key = getOptionalDismissKey(policy);
+  if (!key) return false;
+  try {
+    return window.localStorage.getItem(OPTIONAL_DISMISS_STORAGE_KEY) === key;
+  } catch {
+    return false;
+  }
+}
+
+export function dismissOptionalVersion(policy: VersionPolicy | null | undefined): void {
+  const key = getOptionalDismissKey(policy);
+  if (!key) return;
+  try {
+    window.localStorage.setItem(OPTIONAL_DISMISS_STORAGE_KEY, key);
+  } catch {
+    // 隐私模式或存储受限时忽略
+  }
+}
+
+/** 启动自动检查后的提醒决策：
+ *  - 无新版本（status === "ok"）：恒返回 false，完全静默不打扰；
+ *  - 已有管控阻断（force）：由 AppControlModal / AppControlBanner 接管，不重复弹非阻塞弹窗；
+ *  - optional：每个目标新版本启动时主动提醒一次（点「稍后再说」后同版本不再弹窗，直至发布更新版）；
+ *  - warn：当日未忽略时提醒（同时顶部展示宽限期倒计时横幅）。 */
+export function shouldAutoPromptOnLaunch(
+  policy: VersionPolicy | null | undefined,
+  controlBlock: ControlBlock | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  if (!policy || controlBlock) return false;
+  if (policy.status === "ok" || policy.status === "force") return false;
+  if (!hasUpdateBadge(policy)) return false;
+  if (policy.status === "optional") {
+    return !isOptionalDismissed(policy);
+  }
+  if (policy.status === "warn") {
+    return !isWarnDismissedToday(policy, now);
+  }
+  return false;
 }

@@ -47,6 +47,22 @@ def lock_dark_interface_style(plist)
   system('/usr/bin/plutil', '-lint', plist, out: File::NULL, err: File::NULL)
 end
 
+# 确保主 App Info.plist 包含相机与相册用途说明（防止 tauri ios init 未合并自定义 Info.ios.plist 时扫码权限弹窗失效）
+def ensure_usage_descriptions(plist)
+  pb = '/usr/libexec/PlistBuddy'
+  {
+    'NSCameraUsageDescription' => '用于扫描订阅或节点二维码以快速导入节点配置 / Scan QR codes to import subscription or node settings',
+    'NSPhotoLibraryUsageDescription' => '用于从相册选取二维码图片以导入订阅或节点配置 / Access photo library to import subscription or node QR images',
+  }.each do |key, val|
+    exists = system(pb, '-c', "Print :#{key}", plist, out: File::NULL, err: File::NULL)
+    unless exists
+      ok = system('/usr/bin/plutil', '-replace', key, '-string', val, plist, out: File::NULL, err: File::NULL)
+      puts "  [privacy] #{key} added (#{ok ? 'ok' : 'FAILED'})"
+    end
+  end
+  system('/usr/bin/plutil', '-lint', plist, out: File::NULL, err: File::NULL)
+end
+
 def inject
   project_path = Dir[File.join(GEN_APPLE, '*.xcodeproj')].first
   abort "[inject-ios-vpn] #{GEN_APPLE} 不存在，请先执行 npx tauri ios init" unless project_path
@@ -101,6 +117,8 @@ def inject
   lock_portrait(app_plist) if File.exist?(app_plist)
   # APP26 任务3.1：强制深色外观，避免浅色主题下白底系统快照
   lock_dark_interface_style(app_plist) if File.exist?(app_plist)
+  # 相机与相册权限用途说明兜底（扫码 / 图片导入）
+  ensure_usage_descriptions(app_plist) if File.exist?(app_plist)
 
   # ---- 1. 拷贝扩展源文件 ----
   ext_dir = File.join(GEN_APPLE, EXT_NAME)

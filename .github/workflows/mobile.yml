@@ -299,6 +299,28 @@ jobs:
       - name: Inject Android VPN components
         run: node scripts/inject-android-vpn.cjs
 
+      # 权限防回归校验：确保 CAMERA / 网络 / 通知 / VPN 前台服务等必需权限已写入最终 AndroidManifest.xml
+      - name: Verify AndroidManifest required permissions
+        shell: bash
+        run: |
+          set -e
+          M=src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          cat "$M"
+          for perm in \
+            android.permission.INTERNET \
+            android.permission.ACCESS_NETWORK_STATE \
+            android.permission.ACCESS_WIFI_STATE \
+            android.permission.CHANGE_NETWORK_STATE \
+            android.permission.CAMERA \
+            android.permission.POST_NOTIFICATIONS \
+            android.permission.FOREGROUND_SERVICE \
+            android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED \
+            android.permission.FOREGROUND_SERVICE_SPECIAL_USE \
+            android.permission.WAKE_LOCK \
+            PrismVpnService; do
+            grep -q "$perm" "$M" || { echo "MISSING MANIFEST ENTRY: $perm"; exit 1; }
+          done
+
       # APK-3 保险：注入脚本已关闭 R8，此处再强制兜底一次（两种 DSL 写法
       # 都覆盖），防止 CI 环境中 build.gradle.kts 被重新生成或覆盖后
       # :app:minifyUniversalReleaseWithR8 复活导致构建失败

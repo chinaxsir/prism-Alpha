@@ -69,16 +69,25 @@ function patchMainActivity() {
 }
 patchMainActivity()
 
-// 3. AndroidManifest 注入权限与 Service
+// 3. AndroidManifest 注入权限、硬件特性、包可见性查询与 VPN Service
+// 全量权限清单（幂等注入，CI 每次执行 tauri android init 后重新生成工程）：
+//   - INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE / CHANGE_NETWORK_STATE：网络、Go Lan 局域网检测与底层切换
+//   - CAMERA + hardware.camera(required=false) + autofocus(required=false)：移动端扫码导入订阅/节点二维码
+//   - POST_NOTIFICATIONS：Android 13+ (API 33+) 前台 VPN 状态栏通知与系统提示权限
+//   - FOREGROUND_SERVICE / SYSTEM_EXEMPTED / SPECIAL_USE：VPN 前台保活服务（兼容 Android 14+ 与国产定制 ROM）
+//   - WAKE_LOCK：隧道与 Go Lan 心跳短时唤醒保活
+//   - <queries>：Android 11+ (API 30+) 包可见性（外部浏览器打开官网下载页、系统拍照/文件选择）
 function patchManifest() {
   const file = path.join(GEN, 'app', 'src', 'main', 'AndroidManifest.xml')
   let text = fs.readFileSync(file, 'utf8')
-  if (!text.includes('PrismVpnService')) {
-    const permissions = [
-      '<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>',
-      '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"/>',
-    ].join('\n    ')
+  if (!text.includes('</application>') || !text.includes('</manifest>')) {
+    console.error('[inject-android-vpn] AndroidManifest 结构异常')
+    process.exit(1)
+  }
 
+  let changed = false
+
+  if (!text.includes('PrismVpnService')) {
     const service = `
         <service
             android:name=".PrismVpnService"
@@ -89,38 +98,84 @@ function patchManifest() {
                 <action android:name="android.net.VpnService"/>
             </intent-filter>
         </service>`
-
-    if (!text.includes('</application>') || !text.includes('</manifest>')) {
-      console.error('[inject-android-vpn] AndroidManifest 结构异常')
-      process.exit(1)
-    }
     text = text.replace('</application>', `${service}\n        </application>`)
-    text = text.replace('</manifest>', `    ${permissions}\n</manifest>`)
-    fs.writeFileSync(file, text)
-    console.log('[inject-android-vpn] AndroidManifest patched')
-  } else {
-    console.log('[inject-android-vpn] AndroidManifest already patched')
+    changed = true
+    console.log('[inject-android-vpn] PrismVpnService injected')
   }
-  // IPA-12 2.4：Android 14+ 前台服务类型兼容声明。部分 ROM 校验
-  // SPECIAL_USE 类型时需此权限；systemExempted 主路径不变。
-  // 独立幂等判断，兼容旧版脚本已注入过 service 的工程
-  if (!text.includes('FOREGROUND_SERVICE_SPECIAL_USE')) {
-    text = text.replace(
-      '</manifest>',
-      `    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>\n</manifest>`,
-    )
-    fs.writeFileSync(file, text)
-    console.log('[inject-android-vpn] FOREGROUND_SERVICE_SPECIAL_USE added')
+
+  const requiredPermissions = [
+    'android.permission.INTERNET',
+    'android.permission.ACCESS_NETWORK_STATE',
+    'android.permission.ACCESS_WIFI_STATE',
+    'android.permission.CHANGE_NETWORK_STATE',
+    'android.permission.CAMERA',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.FOREGROUND_SERVICE',
+    'android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED',
+    'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
+    'android.permission.WAKE_LOCK',
+  ]
+  const missingPerms = requiredPermissions.filter(
+    (perm) => !text.includes(`android:name="${perm}"`),
+  )
+  if (missingPerms.length > 0) {
+    const block = missingPerms
+      .map((perm) => `    <uses-permission android:name="${perm}" />`)
+      .join('\n')
+    text = text.replace('</manifest>', `${block}\n</manifest>`)
+    changed = true
+    console.log(`[inject-android-vpn] permissions added: ${missingPerms.join(', ')}`)
   }
+
+  // 相机硬件标记为非必需（android:required="false"），避免平板/无摄像头设备被应用商店过滤
+  const optionalFeatures = [
+    'android.hardware.camera',
+    'android.hardware.camera.autofocus',
+  ]
+  const missingFeatures = optionalFeatures.filter(
+    (feat) => !text.includes(`android:name="${feat}"`),
+  )
+  if (missingFeatures.length > 0) {
+    const block = missingFeatures
+      .map((feat) => `    <uses-feature android:name="${feat}" android:required="false" />`)
+      .join('\n')
+    text = text.replace('</manifest>', `${block}\n</manifest>`)
+    changed = true
+    console.log(`[inject-android-vpn] features added: ${missingFeatures.join(', ')}`)
+  }
+
+  // Android 11+ (API 30+) 包可见性：允许查询 HTTPS 浏览器与系统相机 Intent
+  if (!text.includes('<queries>')) {
+    const queries = `    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>`
+    text = text.replace('</manifest>', `${queries}\n</manifest>`)
+    changed = true
+    console.log('[inject-android-vpn] <queries> package visibility block added')
+  }
+
   // 禁止 adb backup 导出应用私有目录（防止 license.dat / device.json 被离线提取）
   if (!text.includes('android:allowBackup=')) {
     text = text.replace(/<application\b/, '<application android:allowBackup="false"')
-    fs.writeFileSync(file, text)
+    changed = true
     console.log('[inject-android-vpn] android:allowBackup="false" enforced')
   } else if (/android:allowBackup\s*=\s*"true"/.test(text)) {
     text = text.replace(/android:allowBackup\s*=\s*"true"/, 'android:allowBackup="false"')
-    fs.writeFileSync(file, text)
+    changed = true
     console.log('[inject-android-vpn] android:allowBackup switched to false')
+  }
+
+  if (changed) {
+    fs.writeFileSync(file, text)
+    console.log('[inject-android-vpn] AndroidManifest patched')
+  } else {
+    console.log('[inject-android-vpn] AndroidManifest already up to date')
   }
 }
 patchManifest()

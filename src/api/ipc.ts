@@ -207,6 +207,10 @@ export interface ImportOutcome {
   name: string;
 }
 
+/** 桌面端交互式截屏返回 PNG Base64（macOS 原生 screencapture，取消返回 null） */
+export const captureScreenQrPng = () =>
+  invoke<string | null>("capture_screen_qr_png");
+
 /** 扫码 / 粘贴导入：自动识别订阅链接、节点 URI、Base64、YAML */
 export const importQrOrTextPayload = (payload: string, name?: string | null) =>
   invoke<ImportOutcome>("import_qr_or_text_payload", {

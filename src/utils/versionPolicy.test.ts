@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
-import type { VersionPolicy } from "@/api/ipc";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { ControlBlock, VersionPolicy } from "@/api/ipc";
 import {
+  dismissOptionalVersion,
+  dismissWarnForToday,
   formatDeadlineCountdown,
   formatVersionTag,
   hasUpdateBadge,
+  isOptionalDismissed,
   pickPolicyHighlights,
   resolvePolicyDownloadTarget,
+  shouldAutoPromptOnLaunch,
 } from "./versionPolicy";
 
 const basePolicy: VersionPolicy = {
@@ -65,5 +69,64 @@ describe("versionPolicy helpers", () => {
     expect(pickPolicyHighlights(basePolicy, "en")[0]).toBe("Fixed macOS TUN switch");
     expect(hasUpdateBadge(basePolicy)).toBe(true);
     expect(hasUpdateBadge({ ...basePolicy, status: "ok" })).toBe(false);
+  });
+});
+
+describe("shouldAutoPromptOnLaunch", () => {
+  const storage = new Map<string, string>();
+  beforeEach(() => {
+    storage.clear();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => storage.get(k) ?? null,
+          setItem: (k: string, v: string) => void storage.set(k, v),
+          removeItem: (k: string) => void storage.delete(k),
+        },
+      },
+    });
+  });
+
+  it("stays completely silent when no update is needed (status === ok)", () => {
+    expect(shouldAutoPromptOnLaunch({ ...basePolicy, status: "ok" }, null)).toBe(false);
+    expect(shouldAutoPromptOnLaunch(null, null)).toBe(false);
+  });
+
+  it("prompts once per optional target version and re-prompts when a newer version ships", () => {
+    const opt41: VersionPolicy = {
+      ...basePolicy,
+      status: "optional",
+      currentVersion: "0.4.40",
+      latestVersion: "0.4.41",
+    };
+    expect(shouldAutoPromptOnLaunch(opt41, null)).toBe(true);
+    dismissOptionalVersion(opt41);
+    expect(isOptionalDismissed(opt41)).toBe(true);
+    expect(shouldAutoPromptOnLaunch(opt41, null)).toBe(false);
+
+    const opt42: VersionPolicy = { ...opt41, latestVersion: "0.4.42" };
+    expect(isOptionalDismissed(opt42)).toBe(false);
+    expect(shouldAutoPromptOnLaunch(opt42, null)).toBe(true);
+  });
+
+  it("prompts on warn unless dismissed today, and defers when force/controlBlock is active", () => {
+    const today = new Date("2026-12-07T10:00:00Z");
+    const tomorrow = new Date("2026-12-08T10:00:00Z");
+    expect(shouldAutoPromptOnLaunch(basePolicy, null, today)).toBe(true);
+    dismissWarnForToday(basePolicy, today);
+    expect(shouldAutoPromptOnLaunch(basePolicy, null, today)).toBe(false);
+    expect(shouldAutoPromptOnLaunch(basePolicy, null, tomorrow)).toBe(true);
+
+    const forcePolicy: VersionPolicy = { ...basePolicy, status: "force" };
+    expect(shouldAutoPromptOnLaunch(forcePolicy, null, today)).toBe(false);
+
+    const block: ControlBlock = {
+      reason: "version_blocked",
+      message: "Required update",
+      pendingDisconnect: false,
+      versionPolicy: forcePolicy,
+    };
+    expect(shouldAutoPromptOnLaunch(basePolicy, block, tomorrow)).toBe(false);
   });
 });

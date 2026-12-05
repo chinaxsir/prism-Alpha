@@ -338,6 +338,7 @@ pub fn run() {
             ipc::commands::reset_node_selection_to_auto,
             ipc::commands::update_subscription,
             ipc::commands::update_all_subscriptions,
+            ipc::commands::capture_screen_qr_png,
             ipc::commands::import_qr_or_text_payload,
             ipc::commands::add_manual_node_struct,
             ipc::commands::rename_subscription,

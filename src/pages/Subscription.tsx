@@ -21,6 +21,7 @@ import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { useProStore } from "@/stores/pro";
 import { useCoreStore } from "@/stores/core";
+import { isDesktop } from "@/pro/gating";
 import { formatRelativeTime } from "@/utils/time";
 import { formatBytes } from "@/utils/format";
 
@@ -61,6 +62,7 @@ export default function Subscription() {
   const [scanOpen, setScanOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const unlocked = useProStore((s) => s.unlocked);
+  const desktop = isDesktop();
 
   const load = useCallback(async () => {
     try {
@@ -242,7 +244,7 @@ export default function Subscription() {
             className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent"
           >
             <ScanLine size={15} />
-            {t("sub.scanQr")}
+            {desktop ? t("sub.scanQrDesktop") : t("sub.scanQr")}
           </button>
           <button
             onClick={() => openImport("manual")}

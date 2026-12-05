@@ -2583,6 +2583,47 @@ async fn finalize_manual_import(
     Ok((touched, total))
 }
 
+/// 桌面端交互式截屏识别二维码（macOS 调用系统原生 `screencapture -i -x -t png`）：
+/// - 用户框选包含二维码的区域后，返回 Base64 编码的 PNG 给前端本地 `jsQR` 解码并立即清理临时文件；
+/// - 用户按 Esc 取消截屏时返回 `Ok(None)`（零报错）；
+/// - 非 macOS 平台返回 `Ok(None)`，前端自动引导选取图片或 `Ctrl+V` 粘贴截图。
+#[tauri::command]
+pub async fn capture_screen_qr_png() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine as _;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "prism-qr-capture-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        let status = tokio::process::Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-x", "-t", "png"])
+            .arg(&tmp_path)
+            .status()
+            .await
+            .map_err(|e| format!("无法拉起 macOS 截屏工具：{e}"))?;
+
+        if !status.success() || !tmp_path.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Ok(None);
+        }
+
+        let bytes = tokio::fs::read(&tmp_path).await.unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp_path);
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
 /// 【ACP7 任务1.1】扫码 / 粘贴导入：智能识别订阅链接、节点 URI、Base64、
 /// Clash YAML / JSON；全部落到 `local://manual-nodes` 本地订阅（订阅链接除外）。
 #[tauri::command]

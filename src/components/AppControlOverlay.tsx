@@ -1,40 +1,74 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowRight,
   ArrowUpCircle,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   ExternalLink,
+  FileText,
   RefreshCw,
   ShieldBan,
   Ticket,
+  WifiOff,
   X,
 } from "lucide-react";
 
-import { openExternalUrl, recheckAppControl, type VersionPolicy } from "@/api/ipc";
+import {
+  getKernelInfo,
+  openExternalUrl,
+  recheckAppControl,
+  type VersionPolicy,
+} from "@/api/ipc";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { isDesktop } from "@/pro/gating";
 import { useAppControlStore } from "@/stores/appControl";
 import { useProStore } from "@/stores/pro";
 import {
+  dismissOptionalVersion,
   dismissWarnForToday,
   formatDeadlineCountdown,
   formatVersionTag,
+  hasUpdateBadge,
   isWarnDismissedToday,
   pickPolicyHighlights,
   pickPolicySummary,
   resolvePolicyDownloadTarget,
 } from "@/utils/versionPolicy";
 
-const SUPPORT_TICKET_URL = "https://prism.sarl/ticket";
+const SUPPORT_TICKET_URL = "https://prism.sarl/tickets";
 
 function openExternally(url: string) {
   openExternalUrl(url).catch(() => {
     window.location.assign(url);
   });
+}
+
+function formatFriendlyRecheckError(
+  err: unknown,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  const raw = String(err ?? "");
+  if (raw.includes("update_service_unavailable")) {
+    return t("appControl.checkFailedServiceDesc");
+  }
+  return t("appControl.checkFailedNetworkDesc");
+}
+
+function formatCheckedTime(
+  ts: number | null,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  if (!ts) return t("appControl.notCheckedYet");
+  if (Date.now() - ts < 15_000) return t("appControl.justNow");
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -89,7 +123,7 @@ export function AppControlBanner() {
         </div>
         <button
           type="button"
-          onClick={() => setUpdateSheetOpen(true)}
+          onClick={() => setUpdateSheetOpen(true, "update")}
           className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover transition-colors"
         >
           {t("appControl.viewUpdate")}
@@ -119,7 +153,7 @@ export function AppControlBanner() {
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => setUpdateSheetOpen(true)}
+            onClick={() => setUpdateSheetOpen(true, "update")}
             className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 transition-colors"
           >
             {t("appControl.viewUpdate")}
@@ -155,15 +189,26 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
   const { t, resolved: lang } = useTranslation();
   const rechecking = useAppControlStore((s) => s.rechecking);
   const setRechecking = useAppControlStore((s) => s.setRechecking);
+  const setRecheckError = useAppControlStore((s) => s.setRecheckError);
+  const setLastCheckedAt = useAppControlStore((s) => s.setLastCheckedAt);
   const setControlBlock = useAppControlStore((s) => s.setControlBlock);
   const setVersionPolicy = useAppControlStore((s) => s.setVersionPolicy);
+  const setUpdateSheetOpen = useAppControlStore((s) => s.setUpdateSheetOpen);
+  const bumpWarnDismiss = useAppControlStore((s) => s.bumpWarnDismiss);
   const entitlementAlpha = useProStore((s) => s.entitlement.alpha);
   const [copied, setCopied] = useState(false);
 
-  const { primaryUrl, copyUrl, isAlpha } = resolvePolicyDownloadTarget(policy, entitlementAlpha);
+  const { primaryUrl, copyUrl, notesUrl, isAlpha } = resolvePolicyDownloadTarget(
+    policy,
+    entitlementAlpha,
+  );
   const currentTag = formatVersionTag(policy?.currentVersion);
   const latestTag = policy?.latestVersion ? formatVersionTag(policy.latestVersion) : null;
   const highlights = pickPolicyHighlights(policy, lang);
+  const warnCountdown =
+    policy?.status === "warn"
+      ? formatDeadlineCountdown(policy.deadlineAt, Date.now(), lang)
+      : null;
   const summary =
     pickPolicySummary(policy, lang) ||
     (fallbackMessage && !fallbackMessage.includes("https://prism.sarl") ? fallbackMessage : null) ||
@@ -183,11 +228,13 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
 
   const handleRecheck = async () => {
     if (rechecking) return;
+    setRecheckError(null);
     setRechecking(true);
     try {
       const snap = await recheckAppControl();
       setControlBlock(snap.controlBlock);
       if (snap.versionPolicy) setVersionPolicy(snap.versionPolicy);
+      setLastCheckedAt(Date.now());
       if (required) {
         if (!snap.controlBlock) {
           toast.success(t("appControl.recheckCleared"));
@@ -195,14 +242,28 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
           toast.info(t("appControl.recheckStillBlocked"));
         }
       } else if (!snap.versionPolicy || snap.versionPolicy.status === "ok") {
-        toast.success(t("appControl.upToDate"));
-        onClose?.();
+        setUpdateSheetOpen(true, "status");
       }
     } catch (e) {
-      toast.error(String(e));
+      if (required) {
+        toast.error(formatFriendlyRecheckError(e, t));
+      } else {
+        setRecheckError(String(e));
+        setUpdateSheetOpen(true, "status");
+      }
     } finally {
       setRechecking(false);
     }
+  };
+
+  const handleSecondaryDismiss = () => {
+    if (policy?.status === "warn") {
+      dismissWarnForToday(policy);
+      bumpWarnDismiss();
+    } else if (policy?.status === "optional") {
+      dismissOptionalVersion(policy);
+    }
+    onClose?.();
   };
 
   return (
@@ -219,8 +280,18 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
       )}
 
       <div className="flex flex-col items-center text-center">
-        <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent/12 text-accent ring-1 ring-accent/20">
-          <ArrowUpCircle size={24} />
+        <span
+          className={`flex h-12 w-12 items-center justify-center rounded-2xl ring-1 ${
+            policy?.status === "warn" && !required
+              ? "bg-amber-500/12 text-amber-500 ring-amber-500/25"
+              : "bg-accent/12 text-accent ring-accent/20"
+          }`}
+        >
+          {policy?.status === "warn" && !required ? (
+            <Clock size={23} />
+          ) : (
+            <ArrowUpCircle size={24} />
+          )}
         </span>
 
         <h2 className="mt-3.5 text-base font-semibold tracking-tight text-text">{title}</h2>
@@ -246,6 +317,13 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
             </span>
           )}
         </div>
+
+        {warnCountdown && !required && (
+          <div className="mt-2 inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-300">
+            <Clock size={11} />
+            <span>{t("appControl.warnDeadlinePill", { countdown: warnCountdown })}</span>
+          </div>
+        )}
 
         <p className="mt-3 text-xs leading-relaxed text-text-muted">{summary}</p>
       </div>
@@ -309,13 +387,229 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
           ) : (
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleSecondaryDismiss}
               className="flex items-center justify-center rounded-xl border border-border bg-surface py-2 px-3 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
             >
-              {t("appControl.later")}
+              {policy?.status === "warn" ? t("appControl.dismissToday") : t("appControl.later")}
             </button>
           )}
         </div>
+
+        {/* 底部轻量入口：查看更新日志 & 手动重检 */}
+        <div className="flex items-center justify-center gap-4 pt-1 text-[11px] text-text-muted">
+          <button
+            type="button"
+            onClick={() => openExternally(notesUrl)}
+            className="inline-flex items-center gap-1 hover:text-text transition-colors"
+          >
+            <FileText size={11} />
+            <span>{t("appControl.viewChangelog")}</span>
+          </button>
+          {!required && (
+            <button
+              type="button"
+              onClick={handleRecheck}
+              disabled={rechecking}
+              className="inline-flex items-center gap-1 hover:text-text disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw size={11} className={rechecking ? "animate-spin" : ""} />
+              <span>{rechecking ? t("appControl.rechecking") : t("appControl.recheck")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 商业化版本与更新状态中心（设置页点击「软件版本」弹出）：
+ *  - 检查中：品牌加载态 + 本地真实版本/通道/内核信息；
+ *  - 已是最新：绿盾校验态 + 当前版本/官方最新/通道/内核/检查时间 + 重检与更新日志；
+ *  - 网络/服务异常：友好引导 + 一键重试与官网直达（绝不暴露底层报错或误报内核启动失败）。 */
+function VersionCenterCard({
+  policy,
+  onClose,
+}: {
+  policy: VersionPolicy | null;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const rechecking = useAppControlStore((s) => s.rechecking);
+  const recheckError = useAppControlStore((s) => s.recheckError);
+  const lastCheckedAt = useAppControlStore((s) => s.lastCheckedAt);
+  const setRechecking = useAppControlStore((s) => s.setRechecking);
+  const setRecheckError = useAppControlStore((s) => s.setRecheckError);
+  const setLastCheckedAt = useAppControlStore((s) => s.setLastCheckedAt);
+  const setControlBlock = useAppControlStore((s) => s.setControlBlock);
+  const setVersionPolicy = useAppControlStore((s) => s.setVersionPolicy);
+  const setUpdateSheetOpen = useAppControlStore((s) => s.setUpdateSheetOpen);
+  const entitlementAlpha = useProStore((s) => s.entitlement.alpha);
+
+  const [localVersion, setLocalVersion] = useState("");
+  const [kernelVersion, setKernelVersion] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    import("@tauri-apps/api/app")
+      .then((m) => m.getVersion())
+      .then((v) => {
+        if (mounted && v) setLocalVersion(v);
+      })
+      .catch(() => undefined);
+    getKernelInfo()
+      .then((info) => {
+        if (mounted && info?.version) setKernelVersion(info.version);
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const { primaryUrl, notesUrl, isAlpha } = resolvePolicyDownloadTarget(policy, entitlementAlpha);
+  const currentTag = formatVersionTag(localVersion || policy?.currentVersion);
+  const latestTag = policy?.latestVersion ? formatVersionTag(policy.latestVersion) : null;
+
+  const handleRecheck = async () => {
+    if (rechecking) return;
+    setRecheckError(null);
+    setRechecking(true);
+    try {
+      const snap = await recheckAppControl();
+      setControlBlock(snap.controlBlock);
+      if (snap.versionPolicy) setVersionPolicy(snap.versionPolicy);
+      setLastCheckedAt(Date.now());
+      setRecheckError(null);
+      if (snap.controlBlock && !snap.controlBlock.pendingDisconnect) {
+        return;
+      }
+      if (hasUpdateBadge(snap.versionPolicy)) {
+        setUpdateSheetOpen(true, "update");
+      }
+    } catch (e) {
+      setRecheckError(String(e));
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  const isFailed = !rechecking && Boolean(recheckError);
+
+  return (
+    <div className="relative w-full max-w-sm rounded-2xl border border-border bg-surface-card p-6 shadow-2xl">
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label={t("common.close")}
+        className="absolute right-4 top-4 rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
+      >
+        <X size={16} />
+      </button>
+
+      <div className="flex flex-col items-center text-center">
+        {rechecking ? (
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent/12 text-accent ring-1 ring-accent/20">
+            <RefreshCw size={22} className="animate-spin" />
+          </span>
+        ) : isFailed ? (
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/12 text-amber-500 ring-1 ring-amber-500/25">
+            <WifiOff size={22} />
+          </span>
+        ) : (
+          <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/12 text-emerald-500 ring-1 ring-emerald-500/25">
+            <CheckCircle2 size={24} />
+          </span>
+        )}
+
+        <h2 className="mt-3.5 text-base font-semibold tracking-tight text-text">
+          {rechecking
+            ? t("appControl.checkingTitle")
+            : isFailed
+              ? t("appControl.checkFailedTitle")
+              : t("appControl.upToDateTitle")}
+        </h2>
+
+        <p className="mt-2 text-xs leading-relaxed text-text-muted">
+          {rechecking
+            ? t("appControl.checkingDesc")
+            : isFailed
+              ? formatFriendlyRecheckError(recheckError, t)
+              : t("appControl.upToDateDesc")}
+        </p>
+      </div>
+
+      {/* 真实版本与运行环境详情卡 */}
+      <div className="mt-4 divide-y divide-border/70 rounded-xl border border-border bg-surface/80 text-xs">
+        <div className="flex items-center justify-between px-3.5 py-2.5">
+          <span className="text-text-muted">{t("appControl.currentVersionLabel")}</span>
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono font-medium text-text">{currentTag}</span>
+            <span
+              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                isAlpha
+                  ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                  : "bg-accent/12 text-accent"
+              }`}
+            >
+              {isAlpha ? t("appControl.alphaChannel") : t("appControl.stableChannel")}
+            </span>
+          </div>
+        </div>
+
+        {!isFailed && latestTag && (
+          <div className="flex items-center justify-between px-3.5 py-2.5">
+            <span className="text-text-muted">{t("appControl.latestVersionLabel")}</span>
+            <span className="font-mono text-text">{latestTag}</span>
+          </div>
+        )}
+
+        {kernelVersion && (
+          <div className="flex items-center justify-between px-3.5 py-2.5">
+            <span className="text-text-muted">{t("appControl.kernelLabel")}</span>
+            <span className="font-mono text-text">sing-box v{kernelVersion}</span>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between px-3.5 py-2.5">
+          <span className="text-text-muted">{t("appControl.checkedAtLabel")}</span>
+          <span className="font-mono text-text-muted">
+            {rechecking ? t("appControl.rechecking") : formatCheckedTime(lastCheckedAt, t)}
+          </span>
+        </div>
+      </div>
+
+      {/* 操作区 */}
+      <div className="mt-5 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={handleRecheck}
+          disabled={rechecking}
+          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 px-3 text-xs font-medium transition-colors disabled:opacity-60 ${
+            isFailed
+              ? "bg-accent text-white hover:bg-accent-hover"
+              : "border border-border bg-surface text-text hover:bg-surface-hover"
+          }`}
+        >
+          <RefreshCw size={13} className={rechecking ? "animate-spin" : ""} />
+          <span className="truncate">
+            {rechecking
+              ? t("appControl.rechecking")
+              : isFailed
+                ? t("appControl.retryCheck")
+                : t("appControl.checkNow")}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openExternally(isFailed ? primaryUrl : notesUrl)}
+          className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-surface py-2.5 px-3 text-xs font-medium text-text hover:bg-surface-hover transition-colors"
+        >
+          {isFailed ? <ExternalLink size={13} /> : <FileText size={13} />}
+          <span className="truncate">
+            {isFailed ? t("appControl.openWebsite") : t("appControl.viewChangelog")}
+          </span>
+        </button>
       </div>
     </div>
   );
@@ -331,6 +625,7 @@ export function AppControlModal() {
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
   const rechecking = useAppControlStore((s) => s.rechecking);
   const setRechecking = useAppControlStore((s) => s.setRechecking);
+  const setLastCheckedAt = useAppControlStore((s) => s.setLastCheckedAt);
   const setControlBlock = useAppControlStore((s) => s.setControlBlock);
   const setVersionPolicy = useAppControlStore((s) => s.setVersionPolicy);
   const [refCopied, setRefCopied] = useState(false);
@@ -348,11 +643,12 @@ export function AppControlModal() {
       const snap = await recheckAppControl();
       setControlBlock(snap.controlBlock);
       if (snap.versionPolicy) setVersionPolicy(snap.versionPolicy);
+      setLastCheckedAt(Date.now());
       if (!snap.controlBlock) {
         toast.success(t("appControl.recheckCleared"));
       }
     } catch (e) {
-      toast.error(String(e));
+      toast.error(formatFriendlyRecheckError(e, t));
     } finally {
       setRechecking(false);
     }
@@ -432,32 +728,53 @@ export function AppControlModal() {
   );
 }
 
-/** 非阻塞更新详情弹窗（从设置页「软件版本」徽章或顶部宽限期/优雅退场横幅点开） */
+/** 非阻塞版本与更新弹窗：
+ *  - 启动自动发现新版本（optional/warn）或点击横幅「查看更新」→ 展示商业升级卡；
+ *  - 设置页点击「软件版本」→ 展示版本与更新中心（检查中 / 已是最新 / 发现新版 / 离线重试）。 */
 export function UpdateSheetModal() {
   const open = useAppControlStore((s) => s.updateSheetOpen);
+  const mode = useAppControlStore((s) => s.updateSheetMode);
   const setOpen = useAppControlStore((s) => s.setUpdateSheetOpen);
   const controlBlock = useAppControlStore((s) => s.controlBlock);
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
+  const rechecking = useAppControlStore((s) => s.rechecking);
+  const recheckError = useAppControlStore((s) => s.recheckError);
 
   if (!open) return null;
   // 若已进入全屏强阻断态，由 AppControlModal 唯一接管，避免双层弹窗叠加
   if (controlBlock && !controlBlock.pendingDisconnect) return null;
+
+  const effectivePolicy = controlBlock?.versionPolicy ?? versionPolicy;
+  const showStatusCenter =
+    mode === "status" &&
+    (rechecking || Boolean(recheckError) || !hasUpdateBadge(effectivePolicy));
+
+  const handleClose = () => {
+    if (!showStatusCenter && effectivePolicy?.status === "optional") {
+      dismissOptionalVersion(effectivePolicy);
+    }
+    setOpen(false);
+  };
 
   const desktopOffset = isDesktop() ? "top-11" : "top-0";
 
   return createPortal(
     <div
       onClick={(e) => {
-        if (e.target === e.currentTarget) setOpen(false);
+        if (e.target === e.currentTarget) handleClose();
       }}
       className={`fixed inset-x-0 bottom-0 ${desktopOffset} z-[95] flex items-center justify-center overflow-y-auto overscroll-contain bg-black/55 backdrop-blur-sm p-5`}
     >
-      <UpdateCard
-        policy={controlBlock?.versionPolicy ?? versionPolicy}
-        fallbackMessage={controlBlock?.message}
-        required={false}
-        onClose={() => setOpen(false)}
-      />
+      {showStatusCenter ? (
+        <VersionCenterCard policy={effectivePolicy} onClose={handleClose} />
+      ) : (
+        <UpdateCard
+          policy={effectivePolicy}
+          fallbackMessage={controlBlock?.message}
+          required={false}
+          onClose={handleClose}
+        />
+      )}
     </div>,
     document.body,
   );

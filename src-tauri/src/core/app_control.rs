@@ -1071,25 +1071,12 @@ async fn fetch_release_catalog_cached(base: &str, force_refresh: bool) -> Option
         return Some(cached.clone());
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .connect_timeout(REPORT_CONNECT_TIMEOUT)
-        .timeout(REPORT_TIMEOUT)
-        .build()
-        .ok()?;
     let dl_url = format!("{}{}", base.trim_end_matches('/'), crate::obf!("/api/downloads"));
     let cl_url = format!("{}{}", base.trim_end_matches('/'), crate::obf!("/api/changelog"));
 
     let (dl_res, cl_res) = tokio::join!(
-        client
-            .get(&dl_url)
-            .header("X-Request-Source", super::license::REQUEST_SOURCE)
-            .send(),
-        client
-            .get(&cl_url)
-            .header("X-Request-Source", super::license::REQUEST_SOURCE)
-            .send(),
+        get_control_resilient(&dl_url),
+        get_control_resilient(&cl_url),
     );
 
     let apps = match dl_res {
@@ -1597,10 +1584,81 @@ impl ReportKind {
     }
 }
 
-/// 【APC 任务2】控制协议超时：5s（连接 3s），远小于旧版 8s，
-/// 避免启动阶段与内核启动抢网络栈时界面长时间空转。
+/// 【APC 任务2/3】控制协议超时：5s（连接 3s），配合独立直连容灾（常规直连 → IPv4 强制直连 →
+/// DoH 固定 IP 直连，始终保持 no_proxy 与用户代理完全隔离），在 IPv6 黑洞与 DNS 污染下依然稳定。
 const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const REPORT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 管控/版本接口独立直连容灾传输（全程 no_proxy + https_only，绝不走用户代理节点）：
+/// 1) 常规直连（低延迟快路径）；
+/// 2) 强制 IPv4 直连（绕过移动端/宽带 IPv6 黑洞）；
+/// 3) DoH 解析真实 IP 固定直连（绕过本地 DNS 污染）。
+async fn send_control_direct_resilient(
+    make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let mut last_err: Option<String> = None;
+
+    for force_v4 in [false, true] {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .connect_timeout(REPORT_CONNECT_TIMEOUT)
+            .timeout(REPORT_TIMEOUT);
+        if force_v4 {
+            builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        }
+        if let Ok(client) = builder.build() {
+            match make(&client).send().await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(sanitize(&e.to_string())),
+            }
+        }
+    }
+
+    let resolved = super::license::doh_resolve_prism_ips().await;
+    for addr in resolved.into_iter().take(2) {
+        if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .connect_timeout(REPORT_CONNECT_TIMEOUT)
+            .timeout(REPORT_TIMEOUT)
+            .resolve(
+                super::license::PRISM_HOST,
+                std::net::SocketAddr::new(addr, 443),
+            )
+            .build()
+        {
+            match make(&client).send().await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(sanitize(&e.to_string())),
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "网络连接失败，请稍后重试".to_string()))
+}
+
+/// 管控/版本接口弹性 POST（独立直连容灾）
+async fn post_control_resilient(
+    url: &str,
+    payload: &AppCheckRequest,
+) -> Result<reqwest::Response, String> {
+    send_control_direct_resilient(|c| {
+        c.post(url)
+            .header("X-Request-Source", super::license::REQUEST_SOURCE)
+            .json(payload)
+    })
+    .await
+}
+
+/// 公开目录接口弹性 GET（/api/downloads、/api/changelog，独立直连容灾）
+async fn get_control_resilient(url: &str) -> Result<reqwest::Response, String> {
+    send_control_direct_resilient(|c| {
+        c.get(url)
+            .header("X-Request-Source", super::license::REQUEST_SOURCE)
+    })
+    .await
+}
 
 /// 【APC 任务2】单飞锁：check 与 heartbeat 共用，同一时刻只允许一个在途上报。
 static REPORT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -1674,29 +1732,8 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         device_id: device_id_str.clone(),
     };
 
-    // 专用客户端：绕过系统/内核代理直连上报（强制 HTTPS，禁止降级明文）
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .connect_timeout(REPORT_CONNECT_TIMEOUT)
-        .timeout(REPORT_TIMEOUT)
-        .build();
-    let resp = match client {
-        Ok(c) => {
-            c.post(&url)
-                .header("X-Request-Source", super::license::REQUEST_SOURCE)
-                .json(&payload)
-                .send()
-                .await
-        }
-        Err(e) => {
-            warn!(
-                "app-control: client build failed: {}",
-                sanitize(&e.to_string())
-            );
-            return;
-        }
-    };
+    // 弹性上报：优先最短直连，失败自动回落本地代理 / DoH 固定 IP / IPv4
+    let resp = post_control_resilient(&url, &payload).await;
     let parsed: Option<ControlResponse> = match resp {
         Ok(r) if r.status().is_success() => r.json().await.ok(),
         Ok(r) => {
@@ -1710,11 +1747,7 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             return;
         }
         Err(e) => {
-            warn!(
-                "app-control: {:?} failed (fail-open): {}",
-                kind,
-                sanitize(&e.to_string())
-            );
+            warn!("app-control: {:?} failed (fail-open): {}", kind, e);
             return;
         }
     };
@@ -2030,20 +2063,7 @@ pub async fn force_runtime_check(
     }
     let _flight = ReportFlightGuard;
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .connect_timeout(REPORT_CONNECT_TIMEOUT)
-        .timeout(REPORT_TIMEOUT)
-        .build()
-        .map_err(|e| sanitize(&e.to_string()))?;
-    let resp = client
-        .post(&url)
-        .header("X-Request-Source", super::license::REQUEST_SOURCE)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| sanitize(&e.to_string()))?;
+    let resp = post_control_resilient(&url, &payload).await?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -2136,10 +2156,14 @@ pub async fn recheck_control_now(
     let url = format!("{base}{}", crate::obf!("/api/app/check"));
     let (device_model, os_version) = device_info();
 
-    let device_id_str =
-        license::device_id(&state.data_dir).map_err(|e| sanitize(&e.to_string()))?;
-    let install_id =
-        license::get_or_create_install_id(&state.data_dir).map_err(|e| sanitize(&e.to_string()))?;
+    let device_id_str = license::device_id(&state.data_dir).map_err(|e| {
+        warn!("app-control: manual recheck device_id failed: {}", sanitize(&e.to_string()));
+        "update_service_unavailable".to_string()
+    })?;
+    let install_id = license::get_or_create_install_id(&state.data_dir).map_err(|e| {
+        warn!("app-control: manual recheck install_id failed: {}", sanitize(&e.to_string()));
+        "update_service_unavailable".to_string()
+    })?;
 
     let saved_key = super::license::get_saved_license_key(&state.data_dir);
     let alpha_key = saved_key
@@ -2162,36 +2186,64 @@ pub async fn recheck_control_now(
         device_id: device_id_str,
     };
 
-    if REPORT_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    // 若启动/心跳检查正在途，最多等待 5 秒汇合结果，避免误返回空快照导致前端误报「已是最新」
+    let prev_success = LAST_SUCCESS_UNIX.load(Ordering::Acquire);
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut waited_in_flight = false;
+    let mut acquired = false;
+    loop {
+        if REPORT_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            acquired = true;
+            break;
+        }
+        waited_in_flight = true;
+        if tokio::time::Instant::now() >= wait_deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    if !acquired {
+        let cb = state.control_block.read().clone();
+        let vp = state.version_policy.read().clone();
+        if LAST_SUCCESS_UNIX.load(Ordering::Acquire) > prev_success && (vp.is_some() || cb.is_some()) {
+            return Ok(AppControlSnapshot {
+                control_block: cb,
+                version_policy: vp,
+            });
+        }
+        return Err("update_network_unavailable".to_string());
+    }
+    let _flight = ReportFlightGuard;
+
+    if waited_in_flight
+        && LAST_SUCCESS_UNIX.load(Ordering::Acquire) > prev_success
+        && (state.version_policy.read().is_some() || state.control_block.read().is_some())
     {
         return Ok(AppControlSnapshot {
             control_block: state.control_block.read().clone(),
             version_policy: state.version_policy.read().clone(),
         });
     }
-    let _flight = ReportFlightGuard;
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .connect_timeout(REPORT_CONNECT_TIMEOUT)
-        .timeout(REPORT_TIMEOUT)
-        .build()
-        .map_err(|e| sanitize(&e.to_string()))?;
-    let resp = client
-        .post(&url)
-        .header("X-Request-Source", super::license::REQUEST_SOURCE)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| sanitize(&e.to_string()))?;
+    let resp = post_control_resilient(&url, &payload).await.map_err(|e| {
+        warn!("app-control: manual recheck network failed: {e}");
+        "update_network_unavailable".to_string()
+    })?;
 
     if !resp.status().is_success() {
-        return Err(format!("检查更新失败（HTTP {}），请稍后重试", resp.status().as_u16()));
+        warn!(
+            "app-control: manual recheck returned HTTP {}",
+            resp.status().as_u16()
+        );
+        return Err("update_service_unavailable".to_string());
     }
-    let parsed: ControlResponse = resp.json().await.map_err(|e| sanitize(&e.to_string()))?;
+    let parsed: ControlResponse = resp.json().await.map_err(|e| {
+        warn!("app-control: manual recheck invalid json: {}", sanitize(&e.to_string()));
+        "update_service_unavailable".to_string()
+    })?;
     LAST_SUCCESS_UNIX.store(license::now_secs(), Ordering::Release);
 
     let (effective_runtime, signed_version_claims): (

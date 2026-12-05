@@ -6,5 +6,7 @@
 	     缺失该键会在首次调用摄像头时直接失败且无法弹授权框 -->
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描订阅或节点二维码以快速导入节点配置 / Scan QR codes to import subscription or node settings</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于从相册选取二维码图片以导入订阅或节点配置 / Access photo library to import subscription or node QR images</string>
 </dict>
 </plist>

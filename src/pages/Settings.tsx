@@ -204,6 +204,8 @@ export default function Settings() {
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
   const versionChecking = useAppControlStore((s) => s.rechecking);
   const setVersionChecking = useAppControlStore((s) => s.setRechecking);
+  const setRecheckError = useAppControlStore((s) => s.setRecheckError);
+  const setLastCheckedAt = useAppControlStore((s) => s.setLastCheckedAt);
   const setControlBlock = useAppControlStore((s) => s.setControlBlock);
   const setVersionPolicy = useAppControlStore((s) => s.setVersionPolicy);
   const setUpdateSheetOpen = useAppControlStore((s) => s.setUpdateSheetOpen);
@@ -211,29 +213,28 @@ export default function Settings() {
 
   const handleVersionClick = async () => {
     if (showUpdateBadge) {
-      setUpdateSheetOpen(true);
+      setRecheckError(null);
+      setUpdateSheetOpen(true, "update");
       return;
     }
+    setRecheckError(null);
+    setUpdateSheetOpen(true, "status");
     if (versionChecking) return;
     setVersionChecking(true);
     try {
       const snap = await recheckAppControl();
       setControlBlock(snap.controlBlock);
       if (snap.versionPolicy) setVersionPolicy(snap.versionPolicy);
+      setLastCheckedAt(Date.now());
+      setRecheckError(null);
       if (snap.controlBlock && !snap.controlBlock.pendingDisconnect) {
         return;
       }
       if (hasUpdateBadge(snap.versionPolicy)) {
-        setUpdateSheetOpen(true);
-      } else {
-        toast.success(
-          appVersion
-            ? `${t("appControl.upToDate")} (v${appVersion})`
-            : t("appControl.upToDate"),
-        );
+        setUpdateSheetOpen(true, "update");
       }
     } catch (e) {
-      toast.error(translateBackendMessage(String(e), lang));
+      setRecheckError(String(e));
     } finally {
       setVersionChecking(false);
     }

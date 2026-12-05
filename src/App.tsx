@@ -60,6 +60,7 @@ import {
   type VersionPolicy,
 } from "@/api/ipc";
 import { isDesktop, isMobile } from "@/pro/gating";
+import { shouldAutoPromptOnLaunch } from "@/utils/versionPolicy";
 
 export default function App() {
   const { t } = useTranslation();
@@ -497,19 +498,40 @@ export default function App() {
   }, [t]);
 
   // APP 远程管控与商业版本生命周期同步（app://control + app://version-policy）：
-  // 挂载时主动拉取一次 getControlBlock + getVersionPolicy，消除启动检查早于监听注册的竞态。
+  // 1) 挂载时并行拉取 getControlBlock + getVersionPolicy，消除启动检查早于监听注册的竞态；
+  // 2) 若检测到新版本（optional/warn），按后台策略自动弹出一次商业升级卡；
+  // 3) 若已是最新（status === "ok"），保持 100% 静默不打扰；
+  // 4) 若触发强管控（force / device_blocked / user_blocked），交由 AppControlModal / AppControlBanner 接管。
+  const startupPromptedKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const store = useAppControlStore.getState();
-    getControlBlock()
-      .then((blk) => {
-        store.setControlBlock(blk ?? null);
-      })
-      .catch(() => undefined);
-    getVersionPolicy()
-      .then((pol) => {
-        if (pol) store.setVersionPolicy(pol);
-      })
-      .catch(() => undefined);
+    let active = true;
+    const maybePromptOnPolicy = (pol: VersionPolicy) => {
+      if (!active) return;
+      const s = useAppControlStore.getState();
+      s.setVersionPolicy(pol);
+      s.setLastCheckedAt(Date.now());
+      if (!shouldAutoPromptOnLaunch(pol, s.controlBlock)) {
+        return;
+      }
+      const promptKey = `${pol.status}:${pol.channel}:${pol.latestVersion ?? ""}`;
+      if (startupPromptedKeyRef.current === promptKey || s.updateSheetOpen) {
+        return;
+      }
+      startupPromptedKeyRef.current = promptKey;
+      s.setUpdateSheetOpen(true, "update");
+    };
+
+    Promise.all([
+      getControlBlock().catch(() => null),
+      getVersionPolicy().catch(() => null),
+    ]).then(([blk, pol]) => {
+      if (!active) return;
+      useAppControlStore.getState().setControlBlock(blk ?? null);
+      if (pol) {
+        maybePromptOnPolicy(pol);
+      }
+    });
+
     const unlistenControl = listen<{
       allowed: boolean;
       reason: string;
@@ -532,14 +554,16 @@ export default function App() {
       });
       if (event.payload.versionPolicy) {
         s.setVersionPolicy(event.payload.versionPolicy);
+        s.setLastCheckedAt(Date.now());
       }
     });
     const unlistenPolicy = listen<VersionPolicy>("app://version-policy", (event) => {
       if (event.payload) {
-        useAppControlStore.getState().setVersionPolicy(event.payload);
+        maybePromptOnPolicy(event.payload);
       }
     });
     return () => {
+      active = false;
       unlistenControl.then((fn) => fn());
       unlistenPolicy.then((fn) => fn());
     };
