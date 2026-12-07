@@ -9,9 +9,12 @@
 //! - `ed25519_verify`: 【110.txt】Ed25519 签名验签 + TLS SPKI pinning + 时钟回拨检测
 
 pub mod app_control;
+pub mod backup;
 pub mod config_builder;
+pub mod diagnostics;
 pub mod ed25519_verify;
 pub mod events;
+pub mod geo_updater;
 pub mod go_aim;
 pub mod go_cus;
 pub mod go_cus_script;
@@ -27,4 +30,5 @@ pub mod store;
 pub mod subscription;
 pub mod sync_links;
 pub mod tun;
+pub mod updater;
 pub mod uri_parser;

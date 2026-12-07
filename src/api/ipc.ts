@@ -50,6 +50,12 @@ export const stopCore = () => invoke<void>("stop_core");
 export const addTrafficTick = (up: number, down: number) =>
   invoke<{ todayBytes: number; weekBytes: number; monthBytes: number }>("add_traffic_tick", { up, down });
 
+export interface GoLanRelaySummary {
+  usedBytes: number;
+  quotaBytes: number;
+  effectiveRateMbps: number;
+}
+
 export interface CoreStatusDto {
   status: CoreStatus;
   mode: RunMode;
@@ -66,6 +72,10 @@ export interface CoreStatusDto {
   goLanAnyDirect?: boolean;
   /** 【APP54 任务1】档案 id → 是否直连 */
   goLanProfileDirectMap?: Record<string, boolean>;
+  /** 无公网穿透实时传输路径映射（档案 id/名称 → GoLanTransportMode） */
+  goLanProfileTransportMap?: Record<string, GoLanTransportMode>;
+  /** 聚合后的 Go Lan 密文中继月度配额摘要 */
+  goLanRelayQuota?: GoLanRelaySummary | null;
   /** 【APP54 任务4/5】全量测速进度快照 */
   delayProgress?: ProbeProgress;
   /** 【APP54 任务4/5】Go AIM 检测进度快照 */
@@ -168,10 +178,16 @@ export const updateAllSubscriptions = () =>
 export const renameSubscription = (url: string, name: string) =>
   invoke<void>("rename_subscription", { url, name });
 
+/** 设置订阅分组名（空串或 null 归入未分组） */
+export const setSubscriptionGroup = (url: string, group?: string | null) =>
+  invoke<void>("set_subscription_group", { url, group: group ?? null });
+
 export interface SubscriptionRecord {
   url: string;
   updatedAt: number;
   name?: string | null;
+  /** 可选订阅分组名 */
+  group?: string | null;
   /** 是否参与配置合并 */
   enabled: boolean;
   /** 节点数 */
@@ -299,6 +315,10 @@ export interface VersionPolicy {
   downloadUrl?: string | null;
   webUrl?: string | null;
   releaseNotesUrl?: string | null;
+  /** 安装包 SHA-256 校验值（桌面端应用内下载校验） */
+  sha256?: string | null;
+  /** 安装包字节大小（用于下载进度显示） */
+  fileSize?: number | null;
 }
 
 export interface ControlBlock {
@@ -956,3 +976,188 @@ export const getGoCusCaStatus = () =>
   invoke<CaInfo | null>("get_go_cus_ca_status");
 /** 重置 Go Cus 运行期命中统计 */
 export const resetGoCusHits = () => invoke<void>("reset_go_cus_hits");
+
+// ==================== 路由规则库热更新（GeoIP / GeoSite） ====================
+
+export interface GeoDbFileInfo {
+  exists: boolean;
+  bytes: number;
+  sha256Short: string;
+  updatedAt: number;
+}
+
+export interface GeoDbStatus {
+  format: string;
+  source: "bundled" | "online" | string;
+  appVersion: string;
+  updatedAt: number;
+  geoip: GeoDbFileInfo;
+  geosite: GeoDbFileInfo;
+  autoUpdateDays: number;
+  srsReady: boolean;
+}
+
+export interface GeoDbUpdateResult {
+  updated: boolean;
+  geoipChanged: boolean;
+  geositeChanged: boolean;
+  restarted: boolean;
+  status: GeoDbStatus;
+}
+
+export const getGeoDbStatus = () => invoke<GeoDbStatus>("get_geo_db_status");
+export const updateGeoDatabases = () =>
+  invoke<GeoDbUpdateResult>("update_geo_databases");
+
+// ==================== 商业化网络体检与分流命中实时测试 ====================
+
+export interface DiagProbeItem {
+  ok: boolean;
+  status: "ok" | "slow" | "failed" | "skipped" | string;
+  latencyMs?: number | null;
+  target: string;
+  detail: string;
+}
+
+export interface DnsLeakReport {
+  protected: boolean;
+  status: "protected" | "warning" | "unverified" | string;
+  directSampleIp?: string | null;
+  dohSampleIp?: string | null;
+  detail: string;
+}
+
+export interface NetworkDiagnosticsReport {
+  checkedAt: number;
+  coreRunning: boolean;
+  runMode: string;
+  outboundMode: string;
+  selectedNode?: string | null;
+  mixedPort: number;
+  cnDirect: DiagProbeItem;
+  proxyEgress: DiagProbeItem;
+  directDns: DiagProbeItem;
+  remoteDns: DiagProbeItem;
+  dnsLeak: DnsLeakReport;
+  sanitizedSummary: string;
+}
+
+export interface RouteMatchResult {
+  input: string;
+  normalizedTarget: string;
+  targetType: "domain" | "ipv4" | "ipv6" | string;
+  action: "direct" | "proxy" | "block" | "lan" | string;
+  outbound: string;
+  ruleSource: string;
+  matchedRule: string;
+  dnsRoute: string;
+  outboundMode: string;
+}
+
+export const runNetworkDiagnostics = () =>
+  invoke<NetworkDiagnosticsReport>("run_network_diagnostics");
+export const testRouteMatch = (target: string) =>
+  invoke<RouteMatchResult>("test_route_match", { target });
+
+// ==================== 桌面端应用内静默下载与 SHA-256 校验 ====================
+
+export interface UpdateProgressEvent {
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  percent: number;
+  stage: "downloading" | "verifying" | "ready" | "cancelled" | "error" | string;
+  fileName: string;
+  sha256?: string | null;
+}
+
+export interface DownloadedUpdateInfo {
+  filePath: string;
+  fileName: string;
+  bytes: number;
+  sha256: string;
+  verifiedAgainstExpected: boolean;
+  expectedSha256?: string | null;
+}
+
+export const downloadDesktopUpdate = (
+  url: string,
+  version: string,
+  expectedSha256?: string | null,
+) =>
+  invoke<DownloadedUpdateInfo>("download_desktop_update", {
+    url,
+    version,
+    expectedSha256: expectedSha256 ?? null,
+  });
+
+export const openDownloadedUpdate = (filePath: string) =>
+  invoke<void>("open_downloaded_update", { filePath });
+
+export const cancelDesktopUpdate = () =>
+  invoke<void>("cancel_desktop_update");
+
+// ==================== 加密配置备份与迁移（.prismbak） ====================
+
+export interface BackupSections {
+  subscriptions: boolean;
+  customRules: boolean;
+  goLan: boolean;
+  goCus: boolean;
+  settings: boolean;
+}
+
+export interface BackupExportResult {
+  fileName: string;
+  content: string;
+  savedPath?: string | null;
+  subscriptionsCount: number;
+  customRulesCount: number;
+  goLanProfilesCount: number;
+  goCusModulesCount: number;
+  includesSettings: boolean;
+}
+
+export interface BackupInspectResult {
+  appVersion: string;
+  createdAt: number;
+  subscriptionsCount: number;
+  customRulesCount: number;
+  goLanProfilesCount: number;
+  goCusModulesCount: number;
+  includesSettings: boolean;
+}
+
+export interface BackupImportResult {
+  subscriptionsImported: number;
+  customRulesImported: number;
+  goLanProfilesImported: number;
+  goCusModulesImported: number;
+  settingsRestored: boolean;
+  needsCoreRestart: boolean;
+}
+
+export const exportEncryptedBackup = (
+  passphrase: string,
+  sections: BackupSections,
+) => invoke<BackupExportResult>("export_encrypted_backup", { passphrase, sections });
+
+export const inspectEncryptedBackup = (content: string, passphrase: string) =>
+  invoke<BackupInspectResult>("inspect_encrypted_backup", { content, passphrase });
+
+export const importEncryptedBackup = (
+  content: string,
+  passphrase: string,
+  mode: "merge" | "replace",
+  sections: BackupSections,
+) =>
+  invoke<BackupImportResult>("import_encrypted_backup", {
+    content,
+    passphrase,
+    mode,
+    sections,
+  });
+
+// ==================== 移动端系统级快捷入口 ====================
+
+export const takePendingQuickAction = () =>
+  invoke<string | null>("take_pending_quick_action");

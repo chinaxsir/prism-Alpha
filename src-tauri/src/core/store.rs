@@ -22,6 +22,9 @@ pub struct SubscriptionRecord {
     /// 可选备注名
     #[serde(default)]
     pub name: Option<String>,
+    /// 可选订阅分组名（如 常用 / 备用 / 自建；旧记录缺省为 None）
+    #[serde(default)]
+    pub group: Option<String>,
     /// 是否参与配置合并（多订阅模型；旧记录缺省视为启用）
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -523,6 +526,7 @@ pub fn upsert_subscription(data_dir: &Path, url: &str) -> anyhow::Result<()> {
             url: url.to_string(),
             updated_at: now,
             name: None,
+            group: None,
             enabled: true,
             upload_bytes: None,
             download_bytes: None,
@@ -564,6 +568,7 @@ pub fn upsert_subscription_pending(data_dir: &Path, url: &str) -> anyhow::Result
             url: url.to_string(),
             updated_at: 0,
             name: None,
+            group: None,
             enabled: true,
             upload_bytes: None,
             download_bytes: None,
@@ -599,6 +604,24 @@ pub fn set_subscription_name(
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .map(|n| n.chars().take(100).collect());
+    write_subscriptions(data_dir, &records)?;
+    Ok(true)
+}
+
+/// 设置订阅分组名（空串/null 视为归入默认未分组）；返回是否存在该记录
+pub fn set_subscription_group(
+    data_dir: &Path,
+    url: &str,
+    group: Option<&str>,
+) -> anyhow::Result<bool> {
+    let mut records = load_subscriptions(data_dir);
+    let Some(record) = records.iter_mut().find(|r| r.url == url) else {
+        return Ok(false);
+    };
+    record.group = group
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| g.chars().take(48).collect());
     write_subscriptions(data_dir, &records)?;
     Ok(true)
 }

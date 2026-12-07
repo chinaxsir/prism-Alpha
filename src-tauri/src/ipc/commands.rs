@@ -46,6 +46,14 @@ fn with_code(msg: impl Into<String>, code: &str) -> String {
     msg
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoLanRelaySummaryDto {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub effective_rate_mbps: f64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreStatusDto {
@@ -67,6 +75,11 @@ pub struct CoreStatusDto {
     pub go_lan_any_direct: bool,
     /// 【APP54 任务1】档案 id → 是否直连（Dashboard/设置页副标题数据源）
     pub go_lan_profile_direct_map: std::collections::HashMap<String, bool>,
+    /// 无公网穿透实时路径映射（档案 id/名称 → direct_lan/direct_public/p2p_ipv6/p2p_udp/relay_udp/relay_tcp/connecting/idle）
+    pub go_lan_profile_transport_map: std::collections::HashMap<String, String>,
+    /// 聚合后的 Go Lan 密文中继月度配额摘要（存在托管中继档案时非空）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub go_lan_relay_quota: Option<GoLanRelaySummaryDto>,
     /// 【APP54 任务4】全量测速进度
     pub delay_progress: crate::core::state::ProbeProgress,
     /// 【APP54 任务4】Go AIM 探测进度
@@ -1380,6 +1393,7 @@ pub(crate) async fn do_stop(state: &AppState) -> anyhow::Result<()> {
     // 【APP57 任务2】内核已停：本次会话分析统计清零（重启后从 0 重新统计）
     state.reset_analytics_session();
     *state.today_bytes_cache.write() = crate::core::store::today_total_bytes(&state.data_dir);
+    sync_mobile_quick_state(state, false);
     // 【APP48 任务3】内核已停：授权请求不再借道本地代理，回落到 DoH/直连
     crate::core::license::clear_local_mixed_port();
 
@@ -1411,18 +1425,80 @@ pub async fn get_core_status(
     // 【APP54 任务1】Go Lan 直连状态随状态查询一起下发（Dashboard 副标题 /
     // 设置页徽章无需额外 IPC 往返）。未启用 Go Lan 时零开销直接返回空表。
     let lan = state.go_lan.read().clone();
-    let (go_lan_any_direct, go_lan_profile_direct_map) = if lan.enabled {
-        // 【APP59 任务1】全隧道统一走事件驱动直连缓存（id + name 双键），
-        // 签名未变时纯内存读取，零网络探测。
-        let map =
-            tokio::task::spawn_blocking(move || crate::core::go_lan::lan_direct_state_map(&lan))
-                .await
-                .unwrap_or_default();
-        let any = map.values().any(|v| *v);
-        (any, map)
-    } else {
-        (false, std::collections::HashMap::new())
-    };
+    let (go_lan_any_direct, go_lan_profile_direct_map, go_lan_profile_transport_map, go_lan_relay_quota) =
+        if lan.enabled {
+            let lan_for_direct = lan.clone();
+            let map = tokio::task::spawn_blocking(move || {
+                crate::core::go_lan::lan_direct_state_map(&lan_for_direct)
+            })
+            .await
+            .unwrap_or_default();
+            let any = map.values().any(|v| *v);
+
+            let p2p_map = crate::core::go_lan_p2p::get_runtime_status_map(&state.work_dir());
+            let mut transport_map = std::collections::HashMap::new();
+            let mut relay_summary: Option<GoLanRelaySummaryDto> = None;
+            for (tag, prof) in crate::core::go_lan::enabled_profiles(&lan) {
+                let is_direct = prof.bypass_on_local_lan
+                    && (map.get(&prof.id).copied().unwrap_or(false)
+                        || map.get(&prof.name).copied().unwrap_or(false));
+                let rt = p2p_map.get(&prof.id).or_else(|| p2p_map.get(&tag));
+                let mode_str = if is_direct {
+                    "direct_lan".to_string()
+                } else if let Some(st) = rt {
+                    if !st.transport_mode.trim().is_empty() {
+                        st.transport_mode.clone()
+                    } else {
+                        "connecting".to_string()
+                    }
+                } else if prof.p2p_config.as_ref().is_some_and(|p| !p.session_id.trim().is_empty()) {
+                    "idle".to_string()
+                } else {
+                    "direct_public".to_string()
+                };
+                transport_map.insert(prof.id.clone(), mode_str.clone());
+                transport_map.insert(prof.name.clone(), mode_str);
+
+                let used = rt
+                    .map(|s| s.relay_used_bytes)
+                    .filter(|&v| v > 0)
+                    .or_else(|| prof.p2p_config.as_ref().map(|p| p.relay_used_bytes))
+                    .unwrap_or(0);
+                let quota = rt
+                    .map(|s| s.relay_quota_bytes)
+                    .filter(|&v| v > 0)
+                    .or_else(|| prof.p2p_config.as_ref().map(|p| p.relay_quota_bytes))
+                    .unwrap_or(0);
+                let rate = rt
+                    .map(|s| s.effective_rate_mbps)
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| prof.p2p_config.as_ref().map(|p| p.effective_rate_mbps))
+                    .unwrap_or(0.0);
+                if quota > 0 {
+                    let replace = relay_summary
+                        .as_ref()
+                        .is_none_or(|cur| used > cur.used_bytes || quota > cur.quota_bytes);
+                    if replace {
+                        relay_summary = Some(GoLanRelaySummaryDto {
+                            used_bytes: used,
+                            quota_bytes: quota,
+                            effective_rate_mbps: rate,
+                        });
+                    }
+                }
+            }
+            (any, map, transport_map, relay_summary)
+        } else {
+            (
+                false,
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                None,
+            )
+        };
+
+    let running_now = *state.status.read() == CoreStatus::Running;
+    sync_mobile_quick_state(state.inner(), running_now);
 
     Ok(CoreStatusDto {
         status: *state.status.read(),
@@ -1434,6 +1510,8 @@ pub async fn get_core_status(
         selected_node: state.settings.read().selected_node.clone(),
         go_lan_any_direct,
         go_lan_profile_direct_map,
+        go_lan_profile_transport_map,
+        go_lan_relay_quota,
         delay_progress: state.delay_progress.lock().clone(),
         aim_progress: state.aim_progress.lock().clone(),
     })
@@ -1670,6 +1748,7 @@ pub async fn set_outbound_mode(
         use tauri::Emitter;
         let _ = app.emit("outbound-mode://changed", mode_str);
     }
+    sync_mobile_quick_state(state.inner(), *state.status.read() == CoreStatus::Running);
     Ok(())
 }
 
@@ -3539,6 +3618,8 @@ pub struct SubscriptionDto {
     pub url: String,
     pub updated_at: i64,
     pub name: Option<String>,
+    /// 可选订阅分组名
+    pub group: Option<String>,
     /// 是否参与配置合并
     pub enabled: bool,
     /// 节点数（解析该订阅自己的 profile 文件统计；文件缺失/解析失败为 None）
@@ -3656,6 +3737,7 @@ pub async fn list_subscriptions(
                 url: r.url,
                 updated_at: r.updated_at,
                 name: r.name,
+                group: r.group,
                 enabled: r.enabled,
                 node_count,
                 upload_bytes: r.upload_bytes,
@@ -7543,6 +7625,294 @@ pub async fn export_single_node_report(
             .map_err(|e| format!("写入单节点报告失败：{e}"))?;
     }
     Ok(filename)
+}
+
+// ============================================================================
+//  P0/P1/P2 新增商业化能力：路由库热更新 / 网络诊断与分流测试 /
+//  桌面端应用内更新 / 订阅分组 / 加密备份迁移 / 移动端快捷动作队列
+// ============================================================================
+
+/// 设置订阅分组（空串/None 表示清除分组归入默认）
+#[tauri::command]
+pub async fn set_subscription_group(
+    url: String,
+    group: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let found = crate::core::store::set_subscription_group(
+        &state.data_dir,
+        &url,
+        group.as_deref(),
+    )
+    .map_err(|e| format!("保存订阅分组失败: {e}"))?;
+    if !found {
+        return Err("订阅记录不存在".into());
+    }
+    use tauri::Emitter;
+    let _ = app.emit("subscriptions://changed", ());
+    Ok(())
+}
+
+/// 查询当前本地路由规则库（GeoIP / GeoSite）状态
+#[tauri::command]
+pub async fn get_geo_db_status(
+    state: State<'_, AppState>,
+) -> Result<crate::core::geo_updater::GeoDbStatus, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::core::geo_updater::get_status(&dir))
+        .await
+        .map_err(|e| format!("读取路由规则库状态失败: {e}"))
+}
+
+/// 在线拉取并校验最新路由规则库（GeoIP / GeoSite），变更且内核运行中时自动热重载
+#[tauri::command]
+pub async fn update_geo_databases(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::geo_updater::GeoDbUpdateResult, String> {
+    let running = *state.status.read() == CoreStatus::Running;
+    let proxy_port = if running {
+        Some(state.settings.read().mixed_port)
+    } else {
+        None
+    };
+    let (geoip_changed, geosite_changed, status) =
+        crate::core::geo_updater::update_online(&state.data_dir, proxy_port)
+            .await
+            .map_err(|e| e.to_string())?;
+    let updated = geoip_changed || geosite_changed;
+    let mut restarted = false;
+    if updated && running && restart_core(&app, state.inner()).await.is_ok() {
+        restarted = true;
+    }
+    Ok(crate::core::geo_updater::GeoDbUpdateResult {
+        updated,
+        geoip_changed,
+        geosite_changed,
+        restarted,
+        status,
+    })
+}
+
+/// 一键商业化网络体检（国内直连 / 海外代理 / 国内 DNS / 海外 DoH 与防污染）
+#[tauri::command]
+pub async fn run_network_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<crate::core::diagnostics::NetworkDiagnosticsReport, String> {
+    let status = *state.status.read();
+    let run_mode = *state.mode.read();
+    let settings = state.settings.read().clone();
+    Ok(crate::core::diagnostics::run_network_diagnostics(
+        status,
+        run_mode,
+        settings.outbound_mode,
+        settings.selected_node,
+        settings.mixed_port,
+    )
+    .await)
+}
+
+/// 分流命中实时测试：输入任意域名 / URL / IP，按实际生效规则链返回命中规则、出口与 DNS 路由
+#[tauri::command]
+pub async fn test_route_match(
+    target: String,
+    state: State<'_, AppState>,
+) -> Result<crate::core::diagnostics::RouteMatchResult, String> {
+    let settings = state.settings.read().clone();
+    let go_lan = state.go_lan.read().clone();
+    let go_cus = state.go_cus.read().clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let custom_rules = crate::core::store::load_custom_rules(&data_dir);
+        let subscriptions = crate::core::store::load_subscriptions(&data_dir);
+        let ctx = crate::core::diagnostics::RouteEvalContext {
+            outbound_mode: settings.outbound_mode,
+            selected_node: settings.selected_node,
+            custom_rules,
+            go_lan,
+            go_cus,
+            subscriptions,
+            data_dir,
+        };
+        crate::core::diagnostics::evaluate_route_match(&target, &ctx)
+    })
+    .await
+    .map_err(|e| format!("规则测试执行异常: {e}"))?
+}
+
+/// 桌面端应用内流式下载安装包并做 SHA-256 完整性校验
+#[tauri::command]
+pub async fn download_desktop_update(
+    url: String,
+    version: String,
+    expected_sha256: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::updater::DownloadedUpdateInfo, String> {
+    crate::core::updater::download_and_verify(
+        &app,
+        &state.data_dir,
+        &url,
+        &version,
+        expected_sha256,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 打开已校验完成的本地桌面安装包（严格限定在更新缓存目录内）
+#[tauri::command]
+pub fn open_downloaded_update(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::core::updater::open_downloaded_installer(&state.data_dir, &file_path)
+        .map_err(|e| e.to_string())
+}
+
+/// 取消正在进行的桌面应用内更新下载
+#[tauri::command]
+pub fn cancel_desktop_update() {
+    crate::core::updater::request_cancel();
+}
+
+/// 导出加密配置备份（AES-256-GCM，`.prismbak`）
+#[tauri::command]
+pub async fn export_encrypted_backup(
+    passphrase: String,
+    sections: crate::core::backup::BackupSections,
+    state: State<'_, AppState>,
+) -> Result<crate::core::backup::BackupExportResult, String> {
+    let data_dir = state.data_dir.clone();
+    let settings = state.settings.read().clone();
+    let go_lan = state.go_lan.read().clone();
+    let go_cus = state.go_cus.read().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::core::backup::export_backup(
+            &data_dir,
+            &passphrase,
+            &sections,
+            &settings,
+            &go_lan,
+            &go_cus,
+        )
+    })
+    .await
+    .map_err(|e| format!("备份线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+/// 校验并预览加密备份文件包含的条目数量（只读，不修改本地配置）
+#[tauri::command]
+pub async fn inspect_encrypted_backup(
+    content: String,
+    passphrase: String,
+) -> Result<crate::core::backup::BackupInspectResult, String> {
+    tokio::task::spawn_blocking(move || crate::core::backup::inspect_backup(&content, &passphrase))
+        .await
+        .map_err(|e| format!("解析备份线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// 导入恢复加密配置备份（mode: "merge" | "replace"）
+#[tauri::command]
+pub async fn import_encrypted_backup(
+    content: String,
+    passphrase: String,
+    mode: String,
+    sections: crate::core::backup::BackupSections,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::backup::BackupImportResult, String> {
+    let data_dir = state.data_dir.clone();
+    let pro_active = state.is_pro_active();
+    let mut settings = state.settings.read().clone();
+    let mut go_lan = state.go_lan.read().clone();
+    let mut go_cus = state.go_cus.read().clone();
+
+    let (result, next_settings, next_go_lan, next_go_cus) = tokio::task::spawn_blocking(move || {
+        let res = crate::core::backup::apply_backup(
+            &data_dir,
+            &content,
+            &passphrase,
+            &mode,
+            &sections,
+            pro_active,
+            &mut settings,
+            &mut go_lan,
+            &mut go_cus,
+        )?;
+        Ok::<_, anyhow::Error>((res, settings, go_lan, go_cus))
+    })
+    .await
+    .map_err(|e| format!("恢复备份线程异常: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    *state.settings.write() = next_settings.clone();
+    *state.go_lan.write() = next_go_lan.clone();
+    *state.go_cus.write() = next_go_cus.clone();
+
+    use tauri::Emitter;
+    let _ = app.emit("settings://updated", next_settings);
+    let _ = app.emit("go-lan://updated", next_go_lan);
+    let _ = app.emit("go-cus://updated", next_go_cus);
+    let _ = app.emit("subscriptions://changed", ());
+
+    if result.needs_core_restart && *state.status.read() == CoreStatus::Running {
+        let _ = restart_core(&app, state.inner()).await;
+    }
+
+    crate::core::logger::info(
+        crate::core::logger::MOD_RULE,
+        format!(
+            "已从加密备份恢复配置：订阅 {} 条，自定义规则 {} 条，Go Lan {} 组，Go Cus {} 个模块",
+            result.subscriptions_imported,
+            result.custom_rules_imported,
+            result.go_lan_profiles_imported,
+            result.go_cus_modules_imported,
+        ),
+    );
+    Ok(result)
+}
+
+/// 移动端系统快捷入口（Android 通知栏磁贴 / App Shortcuts / iOS 主屏长按 / `prism://` URL）待执行动作槽
+static PENDING_QUICK_ACTION: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// 原生桥接层推入快捷动作：若前端已就绪则立即广播 `prism://quick-action`，同时暂存防冷启动丢失
+pub fn dispatch_quick_action(app: Option<&AppHandle>, action: &str) {
+    let clean = action.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return;
+    }
+    *PENDING_QUICK_ACTION.lock() = Some(clean.clone());
+    if let Some(handle) = app {
+        use tauri::Emitter;
+        let _ = handle.emit("prism://quick-action", clean);
+    }
+}
+
+/// 同步移动端系统级快捷入口状态（Android Quick Settings Tile / iOS 主屏快捷动作与 App Group 快照）
+pub(crate) fn sync_mobile_quick_state(state: &AppState, running: bool) {
+    let s = state.settings.read();
+    let mode_str = match s.outbound_mode {
+        OutboundMode::Rule => "rule",
+        OutboundMode::Global => "global",
+        OutboundMode::Direct => "direct",
+    };
+    let node_name = s.selected_node.as_deref().unwrap_or("");
+    #[cfg(target_os = "android")]
+    crate::platform::android::sync_quick_tile_state(running, mode_str, node_name);
+    #[cfg(target_os = "ios")]
+    crate::platform::ios::sync_widget_state(running, mode_str, node_name);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let _ = (running, mode_str, node_name);
+}
+
+/// 前端启动 / 切回前台时原子取出待处理的系统快捷动作
+#[tauri::command]
+pub fn take_pending_quick_action() -> Option<String> {
+    PENDING_QUICK_ACTION.lock().take()
 }
 
 #[cfg(test)]

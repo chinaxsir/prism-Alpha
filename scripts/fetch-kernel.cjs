@@ -10,6 +10,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 
 const KERNEL_VERSION = "1.11.15";
@@ -129,19 +130,55 @@ const GEO_DBS = [
   ["geosite.db", "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db"],
 ];
 
-async function ensureGeoDbs(force) {
-  for (const [name, official] of GEO_DBS) {
-    const dest = path.join(OUT_DIR, name);
-    if (!force && fs.existsSync(dest)) {
-      console.log(`[fetch-kernel] 已存在，跳过: src-tauri/binaries/${name}`);
-      continue;
-    }
-    await download(mirrorUrls(official), dest);
-    console.log(`[fetch-kernel] 数据库就绪: src-tauri/binaries/${name}`);
+const MMDB_MARKER = Buffer.from([
+  0xab, 0xcd, 0xef, 0x4d, 0x61, 0x78, 0x4d, 0x69, 0x6e, 0x64, 0x2e, 0x63, 0x6f, 0x6d,
+]);
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function validateGeoBuffer(name, buf) {
+  if (buf.length < 512 * 1024) {
+    throw new Error(`${name} 文件过小 (${buf.length} B)，疑似损坏`);
+  }
+  const head = buf.subarray(0, 32).toString("utf8").trimStart();
+  if (head.startsWith("<") || head.startsWith("{")) {
+    throw new Error(`${name} 返回非二进制响应（疑似网页错误页）`);
+  }
+  if (name === "geoip.db" && buf.indexOf(MMDB_MARKER) === -1) {
+    throw new Error(`${name} 缺少 MMDB 元数据签名，校验失败`);
   }
 }
 
-async function download(urls, dest) {
+async function ensureGeoDbs(forceGeo) {
+  const meta = {
+    schemaVersion: 1,
+    format: "db",
+    source: "bundled",
+    updatedAt: Math.floor(Date.now() / 1000),
+    geoip: null,
+    geosite: null,
+  };
+  for (const [name, official] of GEO_DBS) {
+    const dest = path.join(OUT_DIR, name);
+    if (!forceGeo && fs.existsSync(dest)) {
+      console.log(`[fetch-kernel] 已存在，跳过: src-tauri/binaries/${name}`);
+    } else {
+      const tmp = `${dest}.tmp`;
+      await download(mirrorUrls(official), tmp, (buf) => validateGeoBuffer(name, buf));
+      fs.renameSync(tmp, dest);
+      console.log(`[fetch-kernel] 数据库就绪: src-tauri/binaries/${name}`);
+    }
+    const buf = fs.readFileSync(dest);
+    const info = { sha256: sha256Hex(buf), bytes: buf.length };
+    if (name === "geoip.db") meta.geoip = info;
+    if (name === "geosite.db") meta.geosite = info;
+  }
+  fs.writeFileSync(path.join(OUT_DIR, "geo-meta.json"), JSON.stringify(meta, null, 2));
+}
+
+async function download(urls, dest, validator) {
   let lastErr;
   for (const url of urls) {
     try {
@@ -149,7 +186,11 @@ async function download(urls, dest) {
       const resp = await fetch(url, { redirect: "follow" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length < 1024 * 1024) throw new Error(`文件过小 (${buf.length} B)，疑似损坏`);
+      if (validator) {
+        validator(buf);
+      } else if (buf.length < 1024 * 1024) {
+        throw new Error(`文件过小 (${buf.length} B)，疑似损坏`);
+      }
       fs.writeFileSync(dest, buf);
       return;
     } catch (e) {
@@ -222,12 +263,13 @@ async function ensureKernel(triplet, force) {
 
 async function main() {
   const force = process.argv.includes("--force");
+  const forceGeo = force || process.argv.includes("--force-geo");
   const geoOnly = process.argv.includes("--geo-only");
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
-  // 数据库与内核独立获取：内核已存在时也要保证数据库就位
-  await ensureGeoDbs(force);
+  // 数据库与内核独立获取：内核已存在时也要保证数据库就位（CI 发版传 --force-geo 强制拉取最新）
+  await ensureGeoDbs(forceGeo);
 
   if (geoOnly) return;
 

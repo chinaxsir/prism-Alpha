@@ -36,6 +36,11 @@ const zh: Record<string, string> = {
   "sub.namePlaceholder": "备注名（可选）",
   "sub.rename": "重命名",
   "sub.renamed": "备注名已更新",
+  "sub.groupDefault": "未分组",
+  "sub.groupSet": "分组",
+  "sub.groupEdit": "设置订阅分组",
+  "sub.groupPlaceholder": "如 常用 / 备用",
+  "sub.groupSaved": "订阅分组已更新",
   // 【ACP7 任务1】扫码 / 手动节点
   "sub.scanQr": "扫码导入",
   "sub.scanQrDesktop": "识别二维码",
@@ -124,6 +129,11 @@ const en: Record<string, string> = {
   "sub.namePlaceholder": "Name (optional)",
   "sub.rename": "Rename",
   "sub.renamed": "Subscription renamed",
+  "sub.groupDefault": "Ungrouped",
+  "sub.groupSet": "Group",
+  "sub.groupEdit": "Set subscription group",
+  "sub.groupPlaceholder": "e.g. Primary / Backup",
+  "sub.groupSaved": "Subscription group updated",
   // 【ACP7 任务1】QR scan / manual node
   "sub.scanQr": "Scan QR",
   "sub.scanQrDesktop": "Import QR Code",

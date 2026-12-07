@@ -44,8 +44,8 @@ jobs:
 
       # sing-box 内核以 sidecar 随包分发（bundle.externalBin），
       # 构建前必须按目标平台抓取，否则 tauri build 会因缺少 externalBin 失败
-      - name: Fetch sing-box sidecar
-        run: node scripts/fetch-kernel.cjs --triplet ${{ matrix.target }}
+      - name: Fetch sing-box sidecar & latest geo databases
+        run: node scripts/fetch-kernel.cjs --force-geo --triplet ${{ matrix.target }}
 
       # 硬校验：内核 sidecar 与 geo 数据库必须随包分发——
       # 终端用户网络可能完全不支持外网，应用任何时候都不联网下载必需文件

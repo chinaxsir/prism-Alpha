@@ -9,7 +9,9 @@ import type {
   GoAimSnapshot,
   GoAimStatus,
   GoCusSettings,
+  GoLanRelaySummary,
   GoLanSettings,
+  GoLanTransportMode,
   ProbeProgress,
   SubscriptionRecord,
 } from "@/api/ipc";
@@ -287,6 +289,10 @@ interface CoreState {
   goAimStatus: GoAimStatus | null;
   /** Go Lan 设置缓存；null = 尚未加载 */
   goLanSettings: GoLanSettings | null;
+  /** Go Lan 各档案实时传输路径映射（本地直连 / IPv6 P2P / UDP 打洞 / 加密中继） */
+  goLanTransportMap: Record<string, GoLanTransportMode>;
+  /** Go Lan 密文中继月度配额摘要 */
+  goLanRelayQuota: GoLanRelaySummary | null;
   /** Go Cus 设置缓存；null = 尚未加载 */
   goCusSettings: GoCusSettings | null;
   /** 【APP-10 任务4】订阅列表缓存；null = 尚未加载（订阅页首帧直出，
@@ -313,6 +319,8 @@ interface CoreState {
   aimFinishedAt: number | null;
   setGoAimStatus: (s: GoAimStatus | null) => void;
   setGoLanSettings: (s: GoLanSettings | null) => void;
+  setGoLanTransportMap: (m: Record<string, GoLanTransportMode>) => void;
+  setGoLanRelayQuota: (q: GoLanRelaySummary | null) => void;
   setGoCusSettings: (s: GoCusSettings | null) => void;
   setSubscriptions: (s: SubscriptionRecord[] | null) => void;
   /** 合并写入延迟（0 = 超时，保留区分未测速）并同步 localStorage */
@@ -509,6 +517,8 @@ export const useCoreStore = create<CoreState>((set, get) => ({
   // ---- Go 三引擎状态缓存 ----
   goAimStatus: null,
   goLanSettings: null,
+  goLanTransportMap: {},
+  goLanRelayQuota: null,
   goCusSettings: null,
   subscriptions: null,
   nodeDelays: loadNodeMetricsMirror().delays,
@@ -523,6 +533,8 @@ export const useCoreStore = create<CoreState>((set, get) => ({
   aimFinishedAt: null,
   setGoAimStatus: (goAimStatus) => set({ goAimStatus }),
   setGoLanSettings: (goLanSettings) => set({ goLanSettings }),
+  setGoLanTransportMap: (goLanTransportMap) => set({ goLanTransportMap }),
+  setGoLanRelayQuota: (goLanRelayQuota) => set({ goLanRelayQuota }),
   setGoCusSettings: (goCusSettings) => set({ goCusSettings }),
   setSubscriptions: (subscriptions) => set({ subscriptions }),
 

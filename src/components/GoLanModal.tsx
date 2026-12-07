@@ -1193,8 +1193,26 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
               const modeKey = liveSt?.transportMode ?? "idle";
               const usedBytes = liveSt?.relayUsedBytes ?? p2p.relayUsedBytes ?? 0;
               const quotaBytes = liveSt?.relayQuotaBytes ?? p2p.relayQuotaBytes ?? 0;
+              const rateMbps = liveSt?.effectiveRateMbps ?? p2p.effectiveRateMbps ?? 0;
+              const quotaPct = quotaBytes > 0 ? Math.min(100, (usedBytes / quotaBytes) * 100) : 0;
+              const activeTier =
+                modeKey === "direct_lan"
+                  ? 0
+                  : modeKey === "direct_public" || modeKey === "p2p_ipv6"
+                    ? 1
+                    : modeKey === "p2p_udp"
+                      ? 2
+                      : modeKey === "relay_udp" || modeKey === "relay_tcp"
+                        ? 3
+                        : -1;
+              const tiers = [
+                { idx: 0, label: t("goLan.tier.local") },
+                { idx: 1, label: t("goLan.tier.ipv6") },
+                { idx: 2, label: t("goLan.tier.p2p") },
+                { idx: 3, label: t("goLan.tier.relay") },
+              ];
               return (
-                <div className="space-y-1.5 rounded-lg border border-border bg-surface-hover/40 px-3 py-2 text-[11px]">
+                <div className="space-y-2 rounded-xl border border-border bg-surface-hover/40 px-3 py-2.5 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 font-medium text-gray-200">
                       <span
@@ -1218,6 +1236,26 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
                       {t(`goLan.path.${modeKey}`)}
                     </span>
                   </div>
+
+                  {/* 四层自适应穿透路径指示器（本地直连 → IPv6 直连 → UDP P2P → 加密中继） */}
+                  <div className="grid grid-cols-4 gap-1">
+                    {tiers.map((tier) => (
+                      <div
+                        key={tier.idx}
+                        className={clsx(
+                          "rounded-md border px-1.5 py-1 text-center text-[10px] font-medium truncate transition-colors",
+                          activeTier === tier.idx
+                            ? tier.idx === 3
+                              ? "border-amber-400/50 bg-amber-500/15 text-amber-300"
+                              : "border-emerald-400/50 bg-emerald-500/15 text-emerald-400"
+                            : "border-border/60 bg-surface/50 text-text-muted/70",
+                        )}
+                      >
+                        {tier.label}
+                      </div>
+                    ))}
+                  </div>
+
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-gray-400">
                     {p2p.gatewayDirect && (
                       <span className="rounded bg-surface px-1.5 py-0.5 font-mono">
@@ -1239,13 +1277,36 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
                         UDP/TLS Relay
                       </span>
                     )}
+                    {rateMbps > 0 && (
+                      <span className="ml-auto rounded bg-surface px-1.5 py-0.5 font-mono text-text-muted">
+                        {t("goLan.relayRateCap", { mbps: rateMbps.toFixed(0) })}
+                      </span>
+                    )}
                   </div>
                   {quotaBytes > 0 && (
-                    <div className="text-[10px] text-gray-400">
-                      {t("goLan.quotaText", {
-                        used: fmtQuotaBytes(usedBytes),
-                        total: fmtQuotaBytes(quotaBytes),
-                      })}
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex items-center justify-between text-[10px] text-gray-400">
+                        <span>
+                          {t("goLan.quotaText", {
+                            used: fmtQuotaBytes(usedBytes),
+                            total: fmtQuotaBytes(quotaBytes),
+                          })}
+                        </span>
+                        <span className="font-mono tabular-nums">{quotaPct.toFixed(0)}%</span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/80">
+                        <div
+                          className={clsx(
+                            "h-full rounded-full transition-all",
+                            quotaPct >= 90
+                              ? "bg-red-400"
+                              : quotaPct >= 70
+                                ? "bg-amber-400"
+                                : "bg-emerald-400",
+                          )}
+                          style={{ width: `${Math.max(quotaPct > 0 ? 3 : 0, quotaPct)}%` }}
+                        />
+                      </div>
                     </div>
                   )}
                 </div>

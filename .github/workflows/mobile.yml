@@ -370,7 +370,7 @@ jobs:
       # geoip/geosite 数据库在 Android 上于编译期 include_bytes! 内嵌
       # （kernel.rs），cargo 构建前必须就位；终端用户无需联网下载
       - name: Fetch geo databases
-        run: node scripts/fetch-kernel.cjs --geo-only
+        run: node scripts/fetch-kernel.cjs --geo-only --force-geo
 
       # Android 内核与 iOS 同为进程内承载，但 Go 在 android 上不支持 c-archive，
       # 改用 c-shared 产出 .so，build.rs 以 dylib 方式链接；.so 还需拷入
@@ -677,7 +677,7 @@ jobs:
       # iOS 无 sidecar：geoip/geosite 数据库作为 bundle resources 随包分发
       # （tauri.ios.conf.json resources；内核启动时从 resource_dir 拷贝到工作目录）
       - name: Fetch geo databases
-        run: node scripts/fetch-kernel.cjs --geo-only
+        run: node scripts/fetch-kernel.cjs --geo-only --force-geo
 
       - name: Install frontend dependencies
         run: npm ci
@@ -1294,7 +1294,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          node scripts/fetch-kernel.cjs --triplet ${{ matrix.target }}
+          node scripts/fetch-kernel.cjs --force-geo --triplet ${{ matrix.target }}
           TARGET_BIN="src-tauri/binaries/sing-box-${{ matrix.target }}"
           test -f "$TARGET_BIN"
           test -f src-tauri/binaries/geoip.db

@@ -63,6 +63,43 @@ def ensure_usage_descriptions(plist)
   system('/usr/bin/plutil', '-lint', plist, out: File::NULL, err: File::NULL)
 end
 
+# 系统级快捷入口：注入 prism:// URL Scheme（兼容 Apple 快捷指令 / 锁屏与桌面快捷小组件 / Action Button）
+# 与主屏长按快捷动作 UIApplicationShortcutItems（一键启停 / 规则 / 全局 / 直连）。
+# 不增加第二份 .appex，100% 保持 TrollStore 单扩展签名与 pkd 注册零回归。
+def ensure_quick_entries(plist)
+  pb = '/usr/libexec/PlistBuddy'
+
+  # 1. prism:// URL Scheme
+  has_url_types = system(pb, '-c', 'Print :CFBundleURLTypes', plist, out: File::NULL, err: File::NULL)
+  unless has_url_types
+    system(pb, '-c', 'Add :CFBundleURLTypes array', plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', 'Add :CFBundleURLTypes:0 dict', plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLName string com.prism.proxy.scheme', plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array', plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string prism', plist, out: File::NULL, err: File::NULL)
+    puts '  [quick-entry] CFBundleURLTypes prism:// added'
+  end
+
+  # 2. 主屏长按快捷菜单 UIApplicationShortcutItems
+  system(pb, '-c', 'Delete :UIApplicationShortcutItems', plist, out: File::NULL, err: File::NULL)
+  system(pb, '-c', 'Add :UIApplicationShortcutItems array', plist, out: File::NULL, err: File::NULL)
+  shortcuts = [
+    ['com.prism.proxy.quick.toggle', '切换连接', '一键启动或断开 Prism', 'power'],
+    ['com.prism.proxy.quick.rule', '规则模式', '国内外智能分流', 'arrow.triangle.branch'],
+    ['com.prism.proxy.quick.global', '全局模式', '全部流量经代理转发', 'globe'],
+    ['com.prism.proxy.quick.direct', '直连模式', '全部流量直连网络', 'bolt'],
+  ]
+  shortcuts.each_with_index do |(type, title, subtitle, symbol), idx|
+    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx} dict", plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemType string #{type}", plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemTitle string #{title}", plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemSubtitle string #{subtitle}", plist, out: File::NULL, err: File::NULL)
+    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemIconSymbolName string #{symbol}", plist, out: File::NULL, err: File::NULL)
+  end
+  puts '  [quick-entry] UIApplicationShortcutItems configured (4 items)'
+  system('/usr/bin/plutil', '-lint', plist, out: File::NULL, err: File::NULL)
+end
+
 def inject
   project_path = Dir[File.join(GEN_APPLE, '*.xcodeproj')].first
   abort "[inject-ios-vpn] #{GEN_APPLE} 不存在，请先执行 npx tauri ios init" unless project_path
@@ -119,6 +156,8 @@ def inject
   lock_dark_interface_style(app_plist) if File.exist?(app_plist)
   # 相机与相册权限用途说明兜底（扫码 / 图片导入）
   ensure_usage_descriptions(app_plist) if File.exist?(app_plist)
+  # iOS 主屏长按快捷动作与 prism:// 快捷指令 URL Scheme
+  ensure_quick_entries(app_plist) if File.exist?(app_plist)
 
   # ---- 1. 拷贝扩展源文件 ----
   ext_dir = File.join(GEN_APPLE, EXT_NAME)

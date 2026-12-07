@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
+  ExternalLink,
   Fingerprint,
   RefreshCw,
   ShieldAlert,
@@ -12,7 +13,7 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 
-import { getDeviceId, type EntitlementState } from "@/api/ipc";
+import { getDeviceId, openExternalUrl, type EntitlementState } from "@/api/ipc";
 import { useAppVisible } from "@/hooks/useAppVisible";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
@@ -398,6 +399,20 @@ export default function ProManageModal({ open, onClose }: Props) {
               {deactivating ? t("common.processing") : t("pro.remove")}
             </button>
           )}
+        </div>
+        <div className="border-t border-border/60 px-5 py-2.5 text-center">
+          <button
+            type="button"
+            onClick={() => {
+              openExternalUrl("https://prism.sarl/license").catch(() => {
+                void navigator.clipboard?.writeText("https://prism.sarl/license");
+              });
+            }}
+            className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-accent transition-colors"
+          >
+            <span>{t("pro.manageWebLicense")}</span>
+            <ExternalLink size={11} />
+          </button>
         </div>
       </div>
     </div>

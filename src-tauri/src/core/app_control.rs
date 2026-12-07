@@ -170,6 +170,12 @@ pub struct VersionPolicy {
     /// 更新日志页面链接
     #[serde(default, alias = "release_notes_url")]
     pub release_notes_url: Option<String>,
+    /// 安装包 SHA-256 校验值（64 位 hex，桌面端应用内下载自动校验；旧服务端缺省为 None）
+    #[serde(default, alias = "checksum", alias = "file_sha256")]
+    pub sha256: Option<String>,
+    /// 安装包预期字节大小（用于下载进度估算）
+    #[serde(default, alias = "file_size", alias = "size")]
+    pub file_size: Option<u64>,
 }
 
 /// check/heartbeat 响应
@@ -935,11 +941,15 @@ pub(crate) fn split_changelog_highlights(body: &str) -> Vec<String> {
     out
 }
 
-/// 将 (platform, arch) 映射为官网 /api/downloads 使用的平台标识（无 Windows 桌面端计划）
+/// 将 (platform, arch) 映射为官网 /api/downloads 使用的平台标识
 pub(crate) fn download_platform_key(platform: &str, arch: Option<&str>) -> &'static str {
     match platform {
         "ios" => "ios",
         "android" => "android",
+        "windows" => match arch {
+            Some("arm64") => "windows-arm64",
+            _ => "windows-x64",
+        },
         "macos" => match arch {
             Some("x64") => "macos-x64",
             _ => "macos-arm64",
@@ -1014,6 +1024,10 @@ struct DownloadItemDto {
     url: String,
     #[serde(default)]
     has_file: bool,
+    #[serde(default, alias = "checksum", alias = "file_sha256")]
+    sha256: Option<String>,
+    #[serde(default, alias = "file_size", alias = "size")]
+    file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1135,9 +1149,11 @@ fn resolve_effective_version_policy(
     };
     let default_notes = format!("{base_clean}/changelog");
 
-    // 1. 先按现网目录构造兜底（获取最新版本号、平台直链与双语更新亮点）
+    // 1. 先按现网目录构造兜底（获取最新版本号、平台直链、SHA-256 校验值与双语更新亮点）
     let mut fallback_latest: Option<String> = None;
     let mut fallback_download: Option<String> = None;
+    let mut fallback_sha256: Option<String> = None;
+    let mut fallback_file_size: Option<u64> = None;
     let mut fallback_highlights: Vec<String> = Vec::new();
     let mut fallback_highlights_en: Vec<String> = Vec::new();
     if let Some(cat) = catalog {
@@ -1163,6 +1179,13 @@ fn resolve_effective_version_policy(
                 if !dl.version.trim().is_empty() {
                     fallback_latest = Some(dl.version.trim().to_string());
                 }
+                fallback_sha256 = dl
+                    .sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                    .map(|s| s.to_ascii_lowercase());
+                fallback_file_size = dl.file_size.filter(|&n| n > 0);
                 // Alpha 安装包直链 /download/prism-test/* 需要浏览器登录 Cookie（未登录返 401），
                 // 因此 Alpha 通道统一导向 /alpha 内测页完成鉴权下载；正式版直连公开 R2 流式包。
                 fallback_download = if is_alpha || app_entry.requires_alpha_invite {
@@ -1223,6 +1246,12 @@ fn resolve_effective_version_policy(
             .as_deref()
             .and_then(|u| resolve_prism_url(base_clean, u))
             .or_else(|| Some(default_notes.clone()));
+        if srv.sha256.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            srv.sha256 = fallback_sha256.clone();
+        }
+        if srv.file_size.is_none() {
+            srv.file_size = fallback_file_size;
+        }
         srv
     } else {
         let inferred_status = if !resp_allowed && resp_reason == REASON_VERSION {
@@ -1257,6 +1286,8 @@ fn resolve_effective_version_policy(
             download_url: fallback_download.or_else(|| Some(default_web.clone())),
             web_url: Some(default_web),
             release_notes_url: Some(default_notes),
+            sha256: fallback_sha256,
+            file_size: fallback_file_size,
         }
     };
 
@@ -2601,6 +2632,8 @@ mod tests {
                         version: "0.4.39".into(),
                         url: "/download/prism-proxy/ios".into(),
                         has_file: true,
+                        sha256: None,
+                        file_size: None,
                     }],
                 },
                 DownloadAppDto {
@@ -2611,6 +2644,8 @@ mod tests {
                         version: "0.4.39".into(),
                         url: "/download/prism-test/macos-arm64".into(),
                         has_file: true,
+                        sha256: None,
+                        file_size: None,
                     }],
                 },
             ],
@@ -2681,6 +2716,8 @@ mod tests {
             download_url: Some("javascript:alert(1)".into()),
             web_url: None,
             release_notes_url: None,
+            sha256: None,
+            file_size: None,
         };
         let escalated = resolve_effective_version_policy(
             "https://prism.sarl",

@@ -184,6 +184,26 @@ pub fn run() {
                 ipc::commands::auto_update_subscriptions_daily(auto_update_handle).await;
             });
 
+            // 路由规则数据库（GeoIP / GeoSite）定期静默保鲜（每 7 天一次）：
+            // 启动后延迟 45 秒待网络与隧道稳定后再检查，绝不阻塞冷启动，也不打断在途连接。
+            let geo_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                let state = geo_handle.state::<core::state::AppState>();
+                if !core::geo_updater::is_auto_update_due(&state.data_dir) {
+                    return;
+                }
+                let running = *state.status.read() == core::state::CoreStatus::Running;
+                let proxy_port = if running {
+                    Some(state.settings.read().mixed_port)
+                } else {
+                    None
+                };
+                if let Err(e) = core::geo_updater::update_online(&state.data_dir, proxy_port).await {
+                    tracing::debug!("background geo db refresh skipped: {e}");
+                }
+            });
+
             // 授权到期实时巡检（每 10 秒一次纯内存整数比较）+ 运行期反调试完整性复核（前台每 30 秒）：
             // 无论是否联网，跨过 expires_at、时钟回拨或运行时被附加调试/注入，立即终止全部 Pro 功能并通知前端。
             let expiry_handle = app.handle().clone();
@@ -342,6 +362,7 @@ pub fn run() {
             ipc::commands::import_qr_or_text_payload,
             ipc::commands::add_manual_node_struct,
             ipc::commands::rename_subscription,
+            ipc::commands::set_subscription_group,
             ipc::commands::list_subscriptions,
             ipc::commands::get_cached_proxies,
             ipc::commands::test_cached_proxies,
@@ -405,6 +426,17 @@ pub fn run() {
             ipc::commands::export_app_logs,
             ipc::commands::export_diagnostic_logs,
             ipc::commands::export_single_node_report,
+            ipc::commands::get_geo_db_status,
+            ipc::commands::update_geo_databases,
+            ipc::commands::run_network_diagnostics,
+            ipc::commands::test_route_match,
+            ipc::commands::download_desktop_update,
+            ipc::commands::open_downloaded_update,
+            ipc::commands::cancel_desktop_update,
+            ipc::commands::export_encrypted_backup,
+            ipc::commands::inspect_encrypted_backup,
+            ipc::commands::import_encrypted_backup,
+            ipc::commands::take_pending_quick_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

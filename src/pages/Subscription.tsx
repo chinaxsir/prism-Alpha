@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { RefreshCw, Rss, Trash2, Pencil, Check, X, ScanLine, Plus } from "lucide-react";
+import { RefreshCw, Rss, Trash2, Pencil, Check, X, ScanLine, Plus, Folder } from "lucide-react";
 
 import {
   deleteSubscription,
   listSubscriptions,
   renameSubscription,
+  setSubscriptionGroup,
   toggleSubscription,
   updateAllSubscriptions,
   updateSubscription,
@@ -58,6 +59,10 @@ export default function Subscription() {
   // 行内重命名：正在编辑的 URL 与草稿值
   const [editingUrl, setEditingUrl] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  // 订阅分组：当前筛选分组与行内分组编辑态
+  const [activeGroup, setActiveGroup] = useState<string>("__all__");
+  const [editingGroupUrl, setEditingGroupUrl] = useState<string | null>(null);
+  const [draftGroup, setDraftGroup] = useState("");
   // 【ACP7 任务1】扫码 / 手动节点双入口
   const [scanOpen, setScanOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
@@ -147,6 +152,36 @@ export default function Subscription() {
       toast.error(String(e));
     }
   };
+
+  /// 设置订阅分组（空串表示清除分组）
+  const handleSaveGroup = async (record: SubscriptionRecord, nextRaw?: string) => {
+    const next = (nextRaw ?? draftGroup).trim();
+    setEditingGroupUrl(null);
+    const prev = (record.group ?? "").trim();
+    if (next === prev) return;
+    try {
+      await setSubscriptionGroup(record.url, next || null);
+      toast.success(t("sub.groupSaved"));
+      await load();
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const groupNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of subs) {
+      const g = (s.group ?? "").trim();
+      if (g) set.add(g);
+    }
+    return Array.from(set);
+  }, [subs]);
+
+  const visibleSubs = useMemo(() => {
+    if (activeGroup === "__all__") return subs;
+    if (activeGroup === "__ungrouped__") return subs.filter((s) => !(s.group ?? "").trim());
+    return subs.filter((s) => (s.group ?? "").trim() === activeGroup);
+  }, [subs, activeGroup]);
 
   /// 【APP49 任务2.2】一键更新全部已启用订阅
   const handleUpdateAll = async () => {
@@ -305,6 +340,50 @@ export default function Subscription() {
           )}
         </div>
 
+        {/* 订阅分组筛选条：存在分组或多订阅时显示，单订阅零干扰 */}
+        {!loading && subs.length > 0 && (groupNames.length > 0 || subs.length >= 2) && (
+          <div className="mb-3.5 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActiveGroup("__all__")}
+              className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                activeGroup === "__all__"
+                  ? "bg-accent text-white"
+                  : "bg-surface-hover text-text-muted hover:text-text"
+              }`}
+            >
+              {t("common.all")} ({subs.length})
+            </button>
+            {groupNames.map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setActiveGroup(g)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  activeGroup === g
+                    ? "bg-accent text-white"
+                    : "bg-surface-hover text-text-muted hover:text-text"
+                }`}
+              >
+                {g} ({subs.filter((s) => (s.group ?? "").trim() === g).length})
+              </button>
+            ))}
+            {groupNames.length > 0 && subs.some((s) => !(s.group ?? "").trim()) && (
+              <button
+                type="button"
+                onClick={() => setActiveGroup("__ungrouped__")}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  activeGroup === "__ungrouped__"
+                    ? "bg-accent text-white"
+                    : "bg-surface-hover text-text-muted hover:text-text"
+                }`}
+              >
+                {t("sub.groupDefault")}
+              </button>
+            )}
+          </div>
+        )}
+
         {loading ? (
           <div className="flex justify-center py-10">
             <Spinner />
@@ -317,7 +396,7 @@ export default function Subscription() {
           />
         ) : (
           <div className="space-y-3">
-            {subs.map((record) => (
+            {visibleSubs.map((record) => (
               <div
                 key={record.url}
                 className="flex flex-col gap-3 rounded-lg bg-surface-hover p-4 md:flex-row md:items-center"
@@ -374,6 +453,51 @@ export default function Subscription() {
                       <span className="shrink-0 rounded bg-accent/20 px-1.5 py-0.5 text-[11px] text-accent">
                         {t("sub.badgeEnabled")}
                       </span>
+                    )}
+                    {editingGroupUrl === record.url ? (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <input
+                          autoFocus
+                          value={draftGroup}
+                          onChange={(e) => setDraftGroup(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void handleSaveGroup(record);
+                            if (e.key === "Escape") setEditingGroupUrl(null);
+                          }}
+                          placeholder={t("sub.groupPlaceholder")}
+                          maxLength={24}
+                          className="w-24 rounded-md border border-accent bg-background px-1.5 py-0.5 text-[11px] outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveGroup(record)}
+                          className="rounded p-0.5 text-latency-good hover:bg-surface-card"
+                          title={t("common.save")}
+                        >
+                          <Check size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingGroupUrl(null)}
+                          className="rounded p-0.5 text-gray-400 hover:bg-surface-card"
+                          title={t("common.cancel")}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingGroupUrl(record.url);
+                          setDraftGroup(record.group ?? "");
+                        }}
+                        title={t("sub.groupEdit")}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-surface px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent transition-colors"
+                      >
+                        <Folder size={10} />
+                        <span>{record.group?.trim() || t("sub.groupSet")}</span>
+                      </button>
                     )}
                   </div>
                   <div className="mt-1 truncate font-mono text-[11px] text-gray-500">

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowRight,
   ArrowUpCircle,
@@ -7,21 +8,30 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   FileText,
+  FolderOpen,
   RefreshCw,
   ShieldBan,
+  ShieldCheck,
   Ticket,
   WifiOff,
   X,
 } from "lucide-react";
 
 import {
+  cancelDesktopUpdate,
+  downloadDesktopUpdate,
   getKernelInfo,
+  openDownloadedUpdate,
   openExternalUrl,
   recheckAppControl,
+  type DownloadedUpdateInfo,
+  type UpdateProgressEvent,
   type VersionPolicy,
 } from "@/api/ipc";
+import { formatBytes } from "@/utils/format";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { isDesktop } from "@/pro/gating";
@@ -203,11 +213,80 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
   const bumpWarnDismiss = useAppControlStore((s) => s.bumpWarnDismiss);
   const entitlementAlpha = useProStore((s) => s.entitlement.alpha);
   const [copied, setCopied] = useState(false);
+  const desktop = isDesktop();
+  const [dlBusy, setDlBusy] = useState(false);
+  const [dlProgress, setDlProgress] = useState<UpdateProgressEvent | null>(null);
+  const [dlReady, setDlReady] = useState<DownloadedUpdateInfo | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
 
   const { primaryUrl, copyUrl, notesUrl, isAlpha } = resolvePolicyDownloadTarget(
     policy,
     entitlementAlpha,
   );
+  // 桌面端稳定版且具备官方安装包直链（非网页页）时，支持应用内流式下载 + SHA-256 校验 + 一键安装
+  const canInAppDownload =
+    desktop &&
+    !isAlpha &&
+    Boolean(policy?.downloadUrl) &&
+    !primaryUrl.endsWith("/downloads") &&
+    !primaryUrl.endsWith("/alpha");
+
+  useEffect(() => {
+    if (!desktop) return;
+    const unlisten = listen<UpdateProgressEvent>("updater://progress", (e) => {
+      if (e.payload) setDlProgress(e.payload);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [desktop]);
+
+  const handleInAppDownload = async () => {
+    if (dlBusy) return;
+    setDlBusy(true);
+    setDlError(null);
+    setDlReady(null);
+    setDlProgress({
+      downloadedBytes: 0,
+      totalBytes: policy?.fileSize ?? null,
+      percent: 0,
+      stage: "downloading",
+      fileName: "",
+    });
+    try {
+      const info = await downloadDesktopUpdate(
+        primaryUrl,
+        policy?.latestVersion || "latest",
+        policy?.sha256 ?? null,
+      );
+      setDlReady(info);
+      toast.success(t("appControl.downloadVerifiedToast"));
+    } catch (e) {
+      const msg = String(e);
+      if (!msg.includes("已取消")) {
+        setDlError(msg);
+      }
+      setDlProgress(null);
+    } finally {
+      setDlBusy(false);
+    }
+  };
+
+  const handleOpenInstaller = async () => {
+    if (!dlReady) return;
+    try {
+      await openDownloadedUpdate(dlReady.filePath);
+      toast.success(t("appControl.installerLaunched"));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleCancelDownload = () => {
+    void cancelDesktopUpdate();
+    setDlBusy(false);
+    setDlProgress(null);
+  };
   const currentTag = formatVersionTag(policy?.currentVersion);
   const latestTag = policy?.latestVersion ? formatVersionTag(policy.latestVersion) : null;
   const highlights = pickPolicyHighlights(policy, lang);
@@ -357,16 +436,96 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
         </p>
       )}
 
+      {/* 桌面端应用内下载进度与 SHA-256 校验结果卡 */}
+      {canInAppDownload && (dlBusy || dlReady || dlError) && (
+        <div className="mt-3.5 rounded-xl border border-border bg-surface/80 p-3 text-left text-xs space-y-2">
+          {dlBusy && dlProgress && (
+            <>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-text">
+                  {dlProgress.stage === "verifying"
+                    ? t("appControl.verifyingSha256")
+                    : t("appControl.downloadingPkg")}
+                </span>
+                <span className="font-mono text-text-muted tabular-nums">
+                  {dlProgress.totalBytes
+                    ? `${formatBytes(dlProgress.downloadedBytes)} / ${formatBytes(dlProgress.totalBytes)} (${dlProgress.percent}%)`
+                    : formatBytes(dlProgress.downloadedBytes)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-hover">
+                <div
+                  className="h-full rounded-full bg-accent transition-all duration-150"
+                  style={{ width: `${Math.max(4, dlProgress.percent)}%` }}
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleCancelDownload}
+                  className="text-[11px] text-text-muted hover:text-text"
+                >
+                  {t("common.cancel")}
+                </button>
+              </div>
+            </>
+          )}
+          {dlReady && !dlBusy && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-500">
+                <ShieldCheck size={14} className="shrink-0" />
+                <span className="truncate">
+                  {dlReady.verifiedAgainstExpected
+                    ? t("appControl.sha256Matched")
+                    : t("appControl.sha256Computed")}
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-text-muted break-all">
+                {dlReady.fileName} ({formatBytes(dlReady.bytes)}) · SHA-256: {dlReady.sha256.slice(0, 16)}…
+              </div>
+            </div>
+          )}
+          {dlError && !dlBusy && (
+            <div className="text-[11px] text-amber-500 leading-relaxed break-words">
+              {dlError}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 主操作 + 辅助操作 */}
       <div className="mt-5 space-y-2.5">
-        <button
-          type="button"
-          onClick={() => openExternally(primaryUrl)}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-2.5 px-4 text-sm font-medium text-white hover:bg-accent-hover active:opacity-90 transition-all"
-        >
-          <ExternalLink size={15} />
-          <span>{t("appControl.downloadNow")}</span>
-        </button>
+        {canInAppDownload && dlReady ? (
+          <button
+            type="button"
+            onClick={() => void handleOpenInstaller()}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 py-2.5 px-4 text-sm font-medium text-white hover:bg-emerald-600 active:opacity-90 transition-all"
+          >
+            <FolderOpen size={15} />
+            <span>{t("appControl.installNow")}</span>
+          </button>
+        ) : canInAppDownload ? (
+          <button
+            type="button"
+            disabled={dlBusy}
+            onClick={() => void handleInAppDownload()}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-2.5 px-4 text-sm font-medium text-white hover:bg-accent-hover active:opacity-90 disabled:opacity-60 transition-all"
+          >
+            <Download size={15} className={dlBusy ? "animate-bounce" : ""} />
+            <span>
+              {dlBusy ? t("appControl.downloadingPkg") : t("appControl.inAppDownloadNow")}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => openExternally(primaryUrl)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-2.5 px-4 text-sm font-medium text-white hover:bg-accent-hover active:opacity-90 transition-all"
+          >
+            <ExternalLink size={15} />
+            <span>{t("appControl.downloadNow")}</span>
+          </button>
+        )}
 
         <div className="grid grid-cols-2 gap-2">
           <button

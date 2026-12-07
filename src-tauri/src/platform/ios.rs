@@ -45,6 +45,12 @@ mod sys {
             filename: *const std::os::raw::c_char,
             content: *const std::os::raw::c_char,
         ) -> bool;
+        /// 同步连接状态到 App Group 共享快照与主屏长按快捷动作菜单
+        pub fn prism_ios_sync_widget_state(
+            running: i32,
+            outbound_mode: *const std::os::raw::c_char,
+            node_name: *const std::os::raw::c_char,
+        );
     }
 }
 
@@ -86,6 +92,12 @@ mod sys {
         _content: *const c_char,
     ) -> bool {
         false
+    }
+    pub unsafe fn prism_ios_sync_widget_state(
+        _running: i32,
+        _outbound_mode: *const c_char,
+        _node_name: *const c_char,
+    ) {
     }
 }
 
@@ -192,4 +204,17 @@ pub fn share_text_file(filename: &str, content: &str) -> bool {
         return false;
     };
     unsafe { sys::prism_ios_share_text_file(name.as_ptr(), body.as_ptr()) }
+}
+
+/// 同步连接状态与出站模式到 iOS App Group 共享状态文件与主屏快捷动作
+pub fn sync_widget_state(running: bool, outbound_mode: &str, node_name: &str) {
+    let Ok(m) = CString::new(outbound_mode) else {
+        return;
+    };
+    let Ok(n) = CString::new(node_name) else {
+        return;
+    };
+    unsafe {
+        sys::prism_ios_sync_widget_state(if running { 1 } else { 0 }, m.as_ptr(), n.as_ptr());
+    }
 }

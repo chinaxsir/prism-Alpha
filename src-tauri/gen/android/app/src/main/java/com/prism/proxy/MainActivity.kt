@@ -12,5 +12,12 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    PrismVpnBridge.onActivityCreated(this)
   }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        PrismVpnBridge.handleNewIntent(intent)
+    }
 }

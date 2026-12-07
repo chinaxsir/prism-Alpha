@@ -45,8 +45,10 @@ import {
   getCoreStatus,
   getRuntimeSnapshot,
   getSettings,
+  setOutboundMode,
   startCore,
   stopCore,
+  takePendingQuickAction,
   getGoAimStatus,
   getGoLanSettings,
   getGoCusSettings,
@@ -97,6 +99,10 @@ export default function App() {
         store.setStatus(st.status);
         store.setMode(st.mode);
         if (st.outboundMode) store.setOutboundMode(st.outboundMode);
+        if (st.goLanProfileTransportMap) {
+          store.setGoLanTransportMap(st.goLanProfileTransportMap);
+        }
+        store.setGoLanRelayQuota(st.goLanRelayQuota ?? null);
         // 【APP54 任务4/5】状态查询同时对齐测速 / Go AIM 进度
         store.setDelayProgress({
           running: st.delayProgress?.running === true,
@@ -374,6 +380,56 @@ export default function App() {
     });
     return () => {
       unlisten.then((fn) => fn());
+    };
+  }, [t]);
+
+  // 移动端系统级快捷入口统一执行器（Android 通知栏磁贴 / 桌面长按快捷方式 / iOS 主屏快捷动作 / prism://）
+  useEffect(() => {
+    const runQuickAction = async (raw: string | null | undefined) => {
+      const act = (raw ?? "").trim().toLowerCase();
+      if (!act) return;
+      const store = useCoreStore.getState();
+      try {
+        if (act === "start" || (act === "toggle" && store.status !== "running")) {
+          if (store.status !== "running") {
+            await startCore();
+            store.setStatus("running");
+          }
+        } else if (act === "stop" || (act === "toggle" && store.status === "running")) {
+          if (store.status === "running") {
+            await stopCore();
+            store.setStatus("stopped");
+          }
+        } else if (act === "mode:rule" || act === "mode:global" || act === "mode:direct") {
+          const next = act.split(":")[1] as OutboundMode;
+          await setOutboundMode(next);
+          store.setOutboundMode(next);
+          toast.success(t("toast.outboundSwitched"));
+        }
+      } catch (e) {
+        toast.error(String(e));
+      }
+    };
+
+    const drainPending = () => {
+      takePendingQuickAction()
+        .then((act) => {
+          if (act) void runQuickAction(act);
+        })
+        .catch(() => undefined);
+    };
+
+    drainPending();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") drainPending();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    const unlisten = listen<string>("prism://quick-action", (event) => {
+      void runQuickAction(event.payload);
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      void unlisten.then((fn) => fn());
     };
   }, [t]);
 

@@ -117,13 +117,20 @@ fn cache_bridge(env: &mut JNIEnv) -> Result<()> {
         .context("cache global ref for PrismVpnBridge")?;
     let _ = BRIDGE.set(global);
 
-    let methods = [jni::NativeMethod {
-        name: "nativeVpnRevoked".into(),
-        sig: "()V".into(),
-        fn_ptr: native_vpn_revoked as *mut std::ffi::c_void,
-    }];
+    let methods = [
+        jni::NativeMethod {
+            name: "nativeVpnRevoked".into(),
+            sig: "()V".into(),
+            fn_ptr: native_vpn_revoked as *mut std::ffi::c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeQuickAction".into(),
+            sig: "(Ljava/lang/String;)V".into(),
+            fn_ptr: native_quick_action as *mut std::ffi::c_void,
+        },
+    ];
     env.register_native_methods(bridge_class()?, &methods)
-        .map_err(|e| anyhow!(jni_err(env, "register nativeVpnRevoked", e)))?;
+        .map_err(|e| anyhow!(jni_err(env, "register native callbacks", e)))?;
     Ok(())
 }
 
@@ -312,11 +319,44 @@ fn protect_socket(fd: c_int) -> Result<()> {
     })
 }
 
-// ---------------- 系统撤销 VPN ----------------
+/// 同步连接状态与出站模式到 Android 通知栏快速设置磁贴（Quick Settings Tile）
+pub fn sync_quick_tile_state(running: bool, outbound_mode: &str, node_name: &str) {
+    let _ = with_env(|env| {
+        let mode_arg = env.new_string(outbound_mode).context("new mode jstring")?;
+        let node_arg = env.new_string(node_name).context("new node jstring")?;
+        env.call_static_method(
+            bridge_class()?,
+            "syncQuickTileState",
+            "(ZLjava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Bool(if running { 1 } else { 0 }),
+                JValue::Object(mode_arg.as_ref()),
+                JValue::Object(node_arg.as_ref()),
+            ],
+        )
+        .map_err(|e| anyhow!(jni_err(env, "call syncQuickTileState", e)))?;
+        Ok(())
+    });
+}
+
+// ---------------- 系统撤销 VPN & 快捷磁贴动作回调 ----------------
 
 extern "C" fn native_vpn_revoked(_env: JNIEnv, _class: JClass) {
     tracing::warn!("Android VPN revoked by system");
     if let Some(app) = APP.get() {
         let _ = app.emit("pro://vpn-revoked", ());
     }
+}
+
+extern "C" fn native_quick_action(
+    mut env: JNIEnv,
+    _class: JClass,
+    action: jni::objects::JString,
+) {
+    let Ok(s) = env.get_string(&action) else {
+        return;
+    };
+    let act: String = s.into();
+    tracing::info!("Android quick action received: {act}");
+    crate::ipc::commands::dispatch_quick_action(APP.get(), &act);
 }

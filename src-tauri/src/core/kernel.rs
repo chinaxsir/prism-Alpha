@@ -835,19 +835,26 @@ fn ensure_geo_databases(config: &KernelConfig, app_handle: &AppHandle) -> Result
     // dev：内核二进制在 target/debug，数据库在源码树 src-tauri/binaries
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"));
 
+    let app_ver = env!("CARGO_PKG_VERSION");
+    let mut refreshed_any = false;
     for db in DBS {
         let dest = config.work_dir.join(db);
-        if dest.is_file() {
+        let need_refresh = super::geo_updater::should_refresh_bundled_db(&config.work_dir, db, app_ver);
+        if dest.is_file() && !need_refresh {
             continue;
         }
         let mut provisioned = false;
         for dir in &candidates {
             let src = dir.join(db);
             if src.is_file() {
-                match std::fs::copy(&src, &dest) {
+                match std::fs::read(&src).and_then(|bytes| {
+                    super::store::atomic_write(&dest, &bytes)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                }) {
                     Ok(_) => {
-                        tracing::info!("copied {} -> {}", src.display(), dest.display());
+                        tracing::info!("synced {} -> {}", src.display(), dest.display());
                         provisioned = true;
+                        refreshed_any = true;
                         break;
                     }
                     Err(e) => tracing::warn!("copy {} failed: {e}", src.display()),
@@ -863,13 +870,19 @@ fn ensure_geo_databases(config: &KernelConfig, app_handle: &AppHandle) -> Result
                 "geosite.db" => include_bytes!("../../binaries/geosite.db").as_slice(),
                 _ => unreachable!(),
             };
-            match std::fs::write(&dest, bytes) {
+            match super::store::atomic_write(&dest, bytes) {
                 Ok(_) => {
                     tracing::info!("wrote embedded {db} -> {}", dest.display());
                     provisioned = true;
+                    refreshed_any = true;
                 }
                 Err(e) => tracing::warn!("write embedded {db} failed: {e}"),
             }
+        }
+
+        // 若旧副本仍存在且新源不可用（例如极少数开发目录场景），保留现有可用副本而非阻断启动
+        if !provisioned && dest.is_file() {
+            provisioned = true;
         }
 
         if !provisioned {
@@ -877,6 +890,9 @@ fn ensure_geo_databases(config: &KernelConfig, app_handle: &AppHandle) -> Result
                 "必需的 {db} 缺失且安装包内未找到（Prism 不会联网下载内核文件）：请重新安装 Prism，或检查安全软件是否删除了应用文件"
             );
         }
+    }
+    if refreshed_any || !config.work_dir.join("geo-meta.json").is_file() {
+        super::geo_updater::record_bundled_provision(&config.work_dir, app_ver);
     }
     Ok(())
 }

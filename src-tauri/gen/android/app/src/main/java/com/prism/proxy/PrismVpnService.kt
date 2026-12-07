@@ -3,8 +3,10 @@ package com.prism.proxy
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
@@ -24,6 +26,7 @@ class PrismVpnService : VpnService() {
         private const val TAG = "PrismVpn"
         private const val NOTIFICATION_ID = 0x7012
         private const val CHANNEL_ID = "prism_vpn"
+        const val ACTION_DISCONNECT = "com.prism.proxy.ACTION_DISCONNECT"
     }
 
     private var tunFd: ParcelFileDescriptor? = null
@@ -35,6 +38,18 @@ class PrismVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            Log.i(TAG, "disconnect triggered from notification action")
+            if (!PrismVpnBridge.tryDispatchQuickActionDirectly(this, "stop")) {
+                try {
+                    PrismVpnBridge.nativeVpnRevoked()
+                } catch (_: Throwable) {
+                }
+                shutdown()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
         // 桥已在 onCreate 完成 attach；保持粘性以应对系统回收
         return START_STICKY
     }
@@ -176,15 +191,34 @@ class PrismVpnService : VpnService() {
             manager.createNotificationChannel(channel)
         }
 
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val openPi = PendingIntent.getActivity(this, 0x7013, openIntent, piFlags)
+        val stopIntent = Intent(this, PrismVpnService::class.java).apply {
+            action = ACTION_DISCONNECT
+        }
+        val stopPi = PendingIntent.getService(this, 0x7014, stopIntent, piFlags)
+
         // Notification.Builder(Context, String) 为 API 26(Android 8.0) 起新增构造器，
         // minSdk=24，Android 7.x 直接调用会抛 NoSuchMethodError 导致前台服务崩溃，
         // 故按系统版本选择构造器。
         @Suppress("DEPRECATION")
         val notification: Notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val stopIcon: Icon = Icon.createWithResource(this, R.mipmap.ic_launcher_foreground)
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Prism")
                 .setContentText("VPN 已连接")
                 .setSmallIcon(R.mipmap.ic_launcher_foreground)
+                .setContentIntent(openPi)
+                .addAction(
+                    Notification.Action.Builder(stopIcon, "断开连接", stopPi).build()
+                )
                 .setOngoing(true)
                 .build()
         } else {
@@ -192,6 +226,8 @@ class PrismVpnService : VpnService() {
                 .setContentTitle("Prism")
                 .setContentText("VPN 已连接")
                 .setSmallIcon(R.mipmap.ic_launcher_foreground)
+                .setContentIntent(openPi)
+                .addAction(0, "断开连接", stopPi)
                 .setOngoing(true)
                 .build()
         }

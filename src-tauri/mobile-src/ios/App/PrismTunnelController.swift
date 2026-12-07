@@ -2605,3 +2605,67 @@ private extension String {
         return hash.map { String(format: "%02x", $0) }.joined()
     }
 }
+
+// MARK: - iOS 主屏快捷动作与 App Group 实时状态快照（供快捷指令 / 小组件共享）
+
+@_cdecl("prism_ios_sync_widget_state")
+func prismIosSyncWidgetState(
+    _ running: Int32,
+    _ outboundMode: UnsafePointer<CChar>?,
+    _ nodeName: UnsafePointer<CChar>?
+) {
+    let isRunning = (running != 0)
+    let mode = outboundMode.map { String(cString: $0) } ?? "rule"
+    let node = nodeName.map { String(cString: $0) } ?? ""
+
+    // 1. 写入 App Group 共享容器状态快照（供扩展及后续小组件读取）
+    if let groupURL = FileManager.default.containerURL(
+        forSecurityApplicationGroupIdentifier: prismAppGroupID
+    ) {
+        let payload: [String: Any] = [
+            "running": isRunning,
+            "outboundMode": mode,
+            "nodeName": node,
+            "updatedAt": Int(Date().timeIntervalSince1970),
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: payload) {
+            let dest = groupURL.appendingPathComponent("prism_widget_state.json")
+            try? jsonData.write(to: dest, options: .atomic)
+        }
+    }
+
+    // 2. 同步刷新主屏长按快捷菜单文案（动态展示「断开连接」或「一键连接」）
+    DispatchQueue.main.async {
+        let toggleItem = UIApplicationShortcutItem(
+            type: "com.prism.proxy.quick.toggle",
+            localizedTitle: isRunning ? "断开 Prism" : "一键连接 Prism",
+            localizedSubtitle: isRunning
+                ? (node.isEmpty ? "当前已连接" : "已连接 · \(node)")
+                : "快速开启加密代理",
+            icon: UIApplicationShortcutIcon(systemImageName: isRunning ? "stop.circle" : "power"),
+            userInfo: nil
+        )
+        let ruleItem = UIApplicationShortcutItem(
+            type: "com.prism.proxy.quick.rule",
+            localizedTitle: "规则模式",
+            localizedSubtitle: mode == "rule" ? "当前已选" : "国内外智能分流",
+            icon: UIApplicationShortcutIcon(systemImageName: "arrow.triangle.branch"),
+            userInfo: nil
+        )
+        let globalItem = UIApplicationShortcutItem(
+            type: "com.prism.proxy.quick.global",
+            localizedTitle: "全局模式",
+            localizedSubtitle: mode == "global" ? "当前已选" : "全部流量走代理",
+            icon: UIApplicationShortcutIcon(systemImageName: "globe"),
+            userInfo: nil
+        )
+        let directItem = UIApplicationShortcutItem(
+            type: "com.prism.proxy.quick.direct",
+            localizedTitle: "直连模式",
+            localizedSubtitle: mode == "direct" ? "当前已选" : "全部流量直连",
+            icon: UIApplicationShortcutIcon(systemImageName: "bolt"),
+            userInfo: nil
+        )
+        UIApplication.shared.shortcutItems = [toggleItem, ruleItem, globalItem, directItem]
+    }
+}

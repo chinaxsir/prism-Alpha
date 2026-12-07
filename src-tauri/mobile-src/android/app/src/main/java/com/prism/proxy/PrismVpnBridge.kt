@@ -6,11 +6,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Looper
 import android.provider.Settings
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
@@ -29,6 +33,18 @@ object PrismVpnBridge {
     private const val TAG = "PrismVpn"
     /// 已处理的安装指纹（APP-5 任务2）
     private const val PREF_UPGRADE_FP = "prism_android_install_fingerprint"
+    private const val PREF_QUICK_STATE = "prism_quick_state"
+    const val ACTION_QUICK_TRIGGER = "com.prism.proxy.QUICK_TRIGGER"
+    const val EXTRA_QUICK_ACTION = "prism_quick_action"
+
+    data class QuickStateSnapshot(
+        val running: Boolean,
+        val outboundMode: String,
+        val nodeName: String,
+    )
+
+    @Volatile
+    private var nativeReady = false
 
     @Volatile
     private var activity: ComponentActivity? = null
@@ -47,6 +63,9 @@ object PrismVpnBridge {
 
     @JvmStatic
     external fun nativeVpnRevoked()
+
+    @JvmStatic
+    external fun nativeQuickAction(action: String)
 
     // Rust 侧初始化入口：在「携带应用 ClassLoader 的主线程」里解析
     // com/prism/proxy/PrismVpnBridge 并缓存为 JNI GlobalRef。
@@ -70,6 +89,7 @@ object PrismVpnBridge {
         try {
             System.loadLibrary("prism_proxy_lib")
             initNative()
+            nativeReady = true
         } catch (t: Throwable) {
             Log.e(TAG, "load native lib / initNative failed", t)
         }
@@ -86,6 +106,15 @@ object PrismVpnBridge {
         } catch (t: Throwable) {
             Log.e(TAG, "registerForActivityResult failed", t)
         }
+    }
+
+    // 由 MainActivity.onCreate（super.onCreate 之后）调用：此时 Context 与 Intent 均已就绪，
+    // 可安全注册桌面动态快捷方式并处理冷启动携带的磁贴/深度链接动作。
+    @JvmStatic
+    fun onActivityCreated(activity: ComponentActivity) {
+        this.activity = activity
+        registerDynamicShortcuts(activity)
+        handleNewIntent(activity.intent)
     }
 
     // 系统 VPN 授权检查：
@@ -323,6 +352,112 @@ object PrismVpnBridge {
         } catch (t: Throwable) {
             Log.e(TAG, "openExternalUrl failed: $trimmed", t)
             return false
+        }
+    }
+
+    // ==================== 快捷磁贴与桌面长按快捷方式 ====================
+
+    fun readQuickState(ctx: Context): QuickStateSnapshot {
+        val prefs = ctx.applicationContext.getSharedPreferences(PREF_QUICK_STATE, Context.MODE_PRIVATE)
+        return QuickStateSnapshot(
+            running = prefs.getBoolean("running", false),
+            outboundMode = prefs.getString("outboundMode", "rule") ?: "rule",
+            nodeName = prefs.getString("nodeName", "") ?: "",
+        )
+    }
+
+    fun saveQuickStateLocal(ctx: Context, running: Boolean, outboundMode: String, nodeName: String) {
+        ctx.applicationContext
+            .getSharedPreferences(PREF_QUICK_STATE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("running", running)
+            .putString("outboundMode", outboundMode)
+            .putString("nodeName", nodeName)
+            .apply()
+    }
+
+    @JvmStatic
+    fun syncQuickTileState(running: Boolean, outboundMode: String, nodeName: String) {
+        val ctx = this.activity?.applicationContext ?: this.service?.applicationContext ?: return
+        saveQuickStateLocal(ctx, running, outboundMode, nodeName)
+        try {
+            TileService.requestListeningState(
+                ctx,
+                ComponentName(ctx, PrismQuickTileService::class.java),
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "requestListeningState failed", t)
+        }
+    }
+
+    fun tryDispatchQuickActionDirectly(ctx: Context, action: String): Boolean {
+        if (!nativeReady) return false
+        if ((action == "start" || action == "toggle") && !readQuickState(ctx).running) {
+            if (VpnService.prepare(ctx) != null) {
+                return false
+            }
+        }
+        return try {
+            nativeQuickAction(action)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeQuickAction($action) failed", t)
+            false
+        }
+    }
+
+    @JvmStatic
+    fun handleNewIntent(intent: Intent?) {
+        if (intent == null) return
+        val extra = intent.getStringExtra(EXTRA_QUICK_ACTION)?.trim()
+        val parsed = when {
+            !extra.isNullOrEmpty() -> extra
+            intent.data?.scheme.equals("prism", ignoreCase = true) -> {
+                val host = intent.data?.host?.lowercase() ?: ""
+                val seg = intent.data?.pathSegments?.firstOrNull()?.lowercase() ?: ""
+                when {
+                    host == "toggle" || host == "start" || host == "stop" -> host
+                    host == "mode" && seg in listOf("rule", "global", "direct") -> "mode:$seg"
+                    else -> ""
+                }
+            }
+            else -> ""
+        }
+        if (parsed.isNotEmpty() && nativeReady) {
+            try {
+                nativeQuickAction(parsed)
+            } catch (t: Throwable) {
+                Log.w(TAG, "handleNewIntent nativeQuickAction($parsed) failed", t)
+            }
+        }
+    }
+
+    private fun registerDynamicShortcuts(ctx: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return
+        try {
+            val sm = ctx.getSystemService(ShortcutManager::class.java) ?: return
+            val icon = Icon.createWithResource(ctx, R.mipmap.ic_launcher_foreground)
+            fun make(id: String, shortLabel: String, action: String): ShortcutInfo {
+                val intent = Intent(ctx, MainActivity::class.java).apply {
+                    this.action = ACTION_QUICK_TRIGGER
+                    putExtra(EXTRA_QUICK_ACTION, action)
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                return ShortcutInfo.Builder(ctx, id)
+                    .setShortLabel(shortLabel)
+                    .setLongLabel(shortLabel)
+                    .setIcon(icon)
+                    .setIntent(intent)
+                    .build()
+            }
+            sm.dynamicShortcuts = listOf(
+                make("prism_toggle", "切换连接", "toggle"),
+                make("prism_mode_rule", "规则模式", "mode:rule"),
+                make("prism_mode_global", "全局模式", "mode:global"),
+                make("prism_mode_direct", "直连模式", "mode:direct"),
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerDynamicShortcuts failed", t)
         }
     }
 }

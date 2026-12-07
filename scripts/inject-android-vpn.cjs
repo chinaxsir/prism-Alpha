@@ -60,6 +60,39 @@ function patchMainActivity() {
     }
     touched = true
   }
+  if (!text.includes('PrismVpnBridge.onActivityCreated')) {
+    if (/super\.onCreate\([^\n]*\)/.test(text)) {
+      text = text.replace(
+        /(super\.onCreate\([^\n]*\))/,
+        '$1\n    PrismVpnBridge.onActivityCreated(this)',
+      )
+      touched = true
+    } else {
+      const onCreateBlock =
+        '    override fun onCreate(savedInstanceState: android.os.Bundle?) {\n' +
+        '        super.onCreate(savedInstanceState)\n' +
+        '        PrismVpnBridge.onActivityCreated(this)\n' +
+        '    }'
+      const lastBrace = text.lastIndexOf('}')
+      if (lastBrace >= 0) {
+        text = text.slice(0, lastBrace) + '\n' + onCreateBlock + '\n' + text.slice(lastBrace)
+        touched = true
+      }
+    }
+  }
+  if (!text.includes('PrismVpnBridge.handleNewIntent')) {
+    const newIntentOverride =
+      '    override fun onNewIntent(intent: android.content.Intent) {\n' +
+      '        super.onNewIntent(intent)\n' +
+      '        setIntent(intent)\n' +
+      '        PrismVpnBridge.handleNewIntent(intent)\n' +
+      '    }'
+    const lastBrace = text.lastIndexOf('}')
+    if (lastBrace >= 0) {
+      text = text.slice(0, lastBrace) + '\n' + newIntentOverride + '\n' + text.slice(lastBrace)
+      touched = true
+    }
+  }
   if (touched) {
     fs.writeFileSync(file, text)
     console.log('[inject-android-vpn] MainActivity patched')
@@ -101,6 +134,44 @@ function patchManifest() {
     text = text.replace('</application>', `${service}\n        </application>`)
     changed = true
     console.log('[inject-android-vpn] PrismVpnService injected')
+  }
+
+  // Android 通知栏快速设置磁贴（Quick Settings Tile）
+  if (!text.includes('PrismQuickTileService')) {
+    const tileService = `
+        <service
+            android:name=".PrismQuickTileService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_foreground"
+            android:label="Prism"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>`
+    text = text.replace('</application>', `${tileService}\n        </application>`)
+    changed = true
+    console.log('[inject-android-vpn] PrismQuickTileService injected')
+  }
+
+  // prism:// 深度链接 Intent Filter（快捷方式 / 外部自动化一键启停与切模式）
+  if (!text.includes('android:scheme="prism"')) {
+    const deepLink = `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="prism" />
+            </intent-filter>`
+    const mainActClose = /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>[\s\S]*?)(<\/activity>)/m
+    if (mainActClose.test(text)) {
+      text = text.replace(mainActClose, `$1${deepLink}\n        $2`)
+      changed = true
+      console.log('[inject-android-vpn] prism:// deep link intent-filter injected')
+    }
   }
 
   const requiredPermissions = [

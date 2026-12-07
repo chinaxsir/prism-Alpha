@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
+  Activity,
   Lock,
   ShieldAlert,
   Sparkles,
@@ -21,14 +22,14 @@ import {
   BookOpen,
   Ticket,
   Layers,
-  History,
-  KeyRound,
-  AlertCircle,
-  ExternalLink,
+  Database,
+  FileKey2,
+  Wrench,
 } from "lucide-react";
 
 import {
   getCoreStatus,
+  getGeoDbStatus,
   getLanIp,
   getSettings,
   saveSettings,
@@ -39,9 +40,11 @@ import {
   clearAppLogs,
   openExternalUrl,
   recheckAppControl,
+  updateGeoDatabases,
   getMacOsTunHelperStatus,
   installMacOsTunHelper,
   uninstallMacOsTunHelper,
+  type GeoDbStatus,
   type GoLanSettings,
   type MacOsTunHelperStatus,
 } from "@/api/ipc";
@@ -51,8 +54,10 @@ import type { RunMode, UserSettings } from "@/stores/core";
 import { useCoreStore } from "@/stores/core";
 import { RUN_MODES } from "@/constants/modes";
 import { ActivateProModal } from "@/components/ProGate";
+import BackupMigrateModal from "@/components/BackupMigrateModal";
 import GoLanModal from "@/components/GoLanModal";
 import LogViewerModal from "@/components/LogViewerModal";
+import NetworkDiagnosticsModal from "@/components/NetworkDiagnosticsModal";
 import ProManageModal, { fmtDateTime } from "@/components/ProManageModal";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
@@ -60,6 +65,7 @@ import { isDesktop, isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
+import { formatBytes } from "@/utils/format";
 import {
   clampScrollTop,
   shouldPreventTouchOverscroll,
@@ -67,51 +73,10 @@ import {
 } from "@/utils/settingsScrollBounds";
 import clsx from "clsx";
 
-/// 【APP58 / v0.4.42】关于与支持：按商业 APP 惯例分层组织（帮助自助支持 / 法律合规），
-/// 所有地址严格与官网 prism.sarl 路由对齐，走全平台原生浏览器打开（Android Intent / iOS UIApplication / 桌面系统浏览器）。
-const SUPPORT_LINKS = [
-  {
-    labelKey: "settings.helpGuide",
-    descKey: "settings.helpGuideDesc",
-    url: "https://prism.sarl/guide",
-    Icon: BookOpen,
-  },
-  {
-    labelKey: "settings.helpErrors",
-    descKey: "settings.helpErrorsDesc",
-    url: "https://prism.sarl/errors",
-    Icon: AlertCircle,
-  },
-  {
-    labelKey: "settings.helpLicenseLookup",
-    descKey: "settings.helpLicenseLookupDesc",
-    url: "https://prism.sarl/license",
-    Icon: KeyRound,
-  },
-  {
-    labelKey: "settings.helpTickets",
-    descKey: "settings.helpTicketsDesc",
-    url: "https://prism.sarl/tickets",
-    Icon: Ticket,
-  },
-] as const;
-
-const LEGAL_LINKS = [
-  {
-    labelKey: "settings.helpTerms",
-    descKey: "settings.helpTermsDesc",
-    url: "https://prism.sarl/terms",
-    Icon: ShieldAlert,
-  },
-  {
-    labelKey: "settings.helpPrivacy",
-    descKey: "settings.helpPrivacyDesc",
-    url: "https://prism.sarl/privacy",
-    Icon: Lock,
-  },
-] as const;
-
-const OFFICIAL_CHANGELOG_URL = "https://prism.sarl/changelog";
+const OFFICIAL_GUIDE_URL = "https://prism.sarl/guide";
+const OFFICIAL_TICKETS_URL = "https://prism.sarl/tickets";
+const OFFICIAL_TERMS_URL = "https://prism.sarl/terms";
+const OFFICIAL_PRIVACY_URL = "https://prism.sarl/privacy";
 const OFFICIAL_WEBSITE_URL = "https://prism.sarl";
 const OFFICIAL_TG_URL = "https://t.me/prism_proxy";
 const OFFICIAL_X_URL = "https://x.com/prism_sarl";
@@ -152,6 +117,7 @@ const RUN_MODE_ICON: Record<RunMode, typeof Wifi> = {
 
 export default function Settings() {
   const { t, resolved: lang } = useTranslation();
+  const navigate = useNavigate();
   const [mode, setRunMode] = useState<RunMode>(() => useCoreStore.getState().mode);
   const [modeBusy, setModeBusy] = useState(false);
   const [form, setForm] = useState<UserSettings>(() => ({
@@ -231,8 +197,14 @@ export default function Settings() {
   const [goLanModalOpen, setGoLanModalOpen] = useState(false);
   const closeGoLanModal = useCallback(() => setGoLanModalOpen(false), []);
   const [proManageOpen, setProManageOpen] = useState(false);
-  // 【APP6 任务1.2】运行日志弹窗
+  // 【APP6 任务1.2】运行日志弹窗（仅移动端展示入口，桌面端走左侧栏 /logs 避免重复）
   const [logViewerOpen, setLogViewerOpen] = useState(false);
+  // P0/P2 工具弹窗：一键网络诊断与分流命中测试 / 加密配置备份迁移
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+  // P0 路由规则库（GeoIP / GeoSite）本地状态与按需热更新
+  const [geoStatus, setGeoStatus] = useState<GeoDbStatus | null>(null);
+  const [geoUpdating, setGeoUpdating] = useState(false);
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
   const [appVersion, setAppVersion] = useState("");
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
@@ -278,7 +250,28 @@ export default function Settings() {
       .then((m) => m.getVersion())
       .then((v) => setAppVersion(v))
       .catch(() => undefined);
+    getGeoDbStatus()
+      .then(setGeoStatus)
+      .catch(() => undefined);
   }, []);
+
+  const handleUpdateGeoDb = async () => {
+    if (geoUpdating) return;
+    setGeoUpdating(true);
+    try {
+      const res = await updateGeoDatabases();
+      setGeoStatus(res.status);
+      toast.success(
+        res.updated
+          ? t("settings.toolGeoDbUpdatedToast")
+          : t("settings.toolGeoDbUpToDateToast"),
+      );
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setGeoUpdating(false);
+    }
+  };
   const proUnlocked = useProStore((s) => s.unlocked);
   const entitlement = useProStore((s) => s.entitlement);
   // 【APP-13 任务4】到期胶囊：永久/买断版直接显示「永久有效」，
@@ -376,9 +369,14 @@ export default function Settings() {
   }, []);
 
   // 跳转锚点：支持 ?focus=goLan / ?focus=mode / ?focus=pro 平滑定位
+  // 桌面端已有左侧独立 /go-lan 一级工作区，收到 ?focus=goLan 时直接跳转避免重复卡片
   const [searchParams] = useSearchParams();
   useEffect(() => {
     const focus = searchParams.get("focus");
+    if (focus === "goLan" && desktop) {
+      navigate("/go-lan", { replace: true });
+      return;
+    }
     const targetId =
       focus === "goLan"
         ? "go-lan-card"
@@ -394,14 +392,15 @@ export default function Settings() {
         ?.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 150);
     return () => clearTimeout(timer);
-  }, [searchParams]);
+  }, [searchParams, desktop, navigate]);
 
   // 【APP-9 任务1.3】本机局域网 IP（allow_lan 开启后展示给其他设备配置代理）
   const [lanIp, setLanIp] = useState<string | null>(null);
 
   // Go Lan · 回家网络（Pro）：【APP-12 任务2.2】配置编辑已收进 GoLanModal，
-  // 设置页只读全局 store 渲染紧凑卡片（首帧直出缓存，消除开关闪烁）
+  // 设置页仅移动端渲染紧凑卡片（桌面端已移至左侧栏 /go-lan，零重复）
   const goLanCfg = useCoreStore((s) => s.goLanSettings);
+  const goLanTransportMap = useCoreStore((s) => s.goLanTransportMap);
   const goLanConfigured = goLanCfg ? isGoLanConfigured(goLanCfg) : false;
 
   useEffect(() => {
@@ -838,8 +837,8 @@ export default function Settings() {
         )}
       </SettingsGroup>
 
-      {/* Go Lan · 回家网络（Pro 门控）：【APP59】背景改为 bg-surface-card，
-          与下方各设置板块完全一致（浅色主题下同为白色卡片） */}
+      {/* Go Lan · 回家网络：桌面端已设独立一级工作区 /go-lan，此处仅移动端渲染避免重复模块 */}
+      {!desktop && (
       <div
         id="go-lan-card"
         className="rounded-xl border border-border bg-surface-card px-4 py-3 flex items-center justify-between gap-3"
@@ -850,8 +849,6 @@ export default function Settings() {
             <span className="font-semibold text-sm text-text">{t("engine.goLan")}</span>
           </div>
           <div className="text-xs text-text-muted mt-1 leading-relaxed break-words">
-            {/* 【APP60 任务1.1】未激活/未开启/未配置时统一显示 Go Lan 功能简介，
-                已开启时显示各隧道实时 (⚡ 直连) / (🔒 隧道) 状态 */}
             {!proUnlocked
               ? t("engine.goLan.desc")
               : goLanCfg?.enabled && goLanConfigured
@@ -859,19 +856,19 @@ export default function Settings() {
                   (goLanCfg?.profiles ?? [])
                     .filter((p) => p.enabled)
                     .map((p) => {
-                      // 【APP56 任务3 / APP57 任务1.3】严格只读本档案自身结果，
-                      // 同时兼容 id 与名称两种映射键
                       const isDirect = Boolean(
                         p.enabled &&
                           p.bypassOnLocalLan &&
                           (goLanCfg?.goLanProfileDirectMap?.[p.id] === true ||
                             goLanCfg?.goLanProfileDirectMap?.[p.name] === true),
                       );
-                      return `${p.name} (${
-                        isDirect
-                          ? t("goLan.statusDirect")
-                          : t("goLan.statusTunnel")
-                      })`;
+                      const tMode = goLanTransportMap[p.id] ?? goLanTransportMap[p.name];
+                      const badge = isDirect
+                        ? t("goLan.path.direct_lan")
+                        : tMode && tMode !== "idle"
+                          ? t(`goLan.path.${tMode}`)
+                          : t("goLan.statusTunnel");
+                      return `${p.name} (${badge})`;
                     })
                     .join(" · ") ||
                   (goLanCfg?.wgConfig?.server
@@ -898,6 +895,7 @@ export default function Settings() {
           />
         </div>
       </div>
+      )}
 
       {/* 高级 */}
       <SettingsGroup
@@ -937,18 +935,140 @@ export default function Settings() {
         />
       </SettingsGroup>
 
-      {/* 【APP59 / v0.4.42】关于与支持：商业化三段式结构（版本与诊断 / 帮助与自助支持 / 官方社区与合规） */}
+      {/* 工具与数据：网络诊断与分流测试 / 路由规则库热更新 / 加密配置备份迁移 / 移动端运行日志 */}
+      <SettingsGroup
+        title={t("settings.toolsGroup")}
+        desc={t("settings.toolsGroupDesc")}
+        icon={<Wrench size={17} />}
+        iconColor="text-surge-blue"
+      >
+        {/* 一键网络诊断与分流命中实时测试 */}
+        <button
+          type="button"
+          onClick={() => setDiagOpen(true)}
+          style={CLEAN_TAP_STYLE}
+          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+        >
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <RowIcon>
+              <Activity size={14} className="text-emerald-400" />
+            </RowIcon>
+            <div className="min-w-0">
+              <div className="text-sm truncate">{t("settings.toolDiag")}</div>
+              <div className="text-[11px] text-gray-500 truncate">
+                {t("settings.toolDiagDesc")}
+              </div>
+            </div>
+          </div>
+          <ChevronRight size={14} className="shrink-0 text-gray-600" />
+        </button>
+
+        {/* 路由规则数据库（GeoIP / GeoSite）：展示版本/体积 + 一键在线热更新 */}
+        <div className="flex items-center justify-between gap-3 border-b border-border px-3 py-3">
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <RowIcon>
+              <Database size={14} className="text-surge-teal" />
+            </RowIcon>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm truncate">{t("settings.toolGeoDb")}</span>
+                {geoStatus && (
+                  <span className="shrink-0 rounded-md bg-surface-hover px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
+                    {geoStatus.source === "online" && geoStatus.updatedAt > 0
+                      ? t("settings.toolGeoDbOnline", {
+                          date: new Date(geoStatus.updatedAt * 1000).toLocaleDateString(),
+                        })
+                      : t("settings.toolGeoDbBundled", { ver: geoStatus.appVersion })}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-gray-500 truncate">
+                {geoStatus && (geoStatus.geoip.bytes > 0 || geoStatus.geosite.bytes > 0)
+                  ? `GeoIP ${formatBytes(geoStatus.geoip.bytes)} · GeoSite ${formatBytes(geoStatus.geosite.bytes)}`
+                  : t("settings.toolGeoDbDesc")}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={geoUpdating}
+            onClick={() => void handleUpdateGeoDb()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-glass px-3 py-1.5 text-xs font-medium text-text hover:text-accent disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw size={12} className={geoUpdating ? "animate-spin text-accent" : ""} />
+            <span>
+              {geoUpdating
+                ? t("settings.toolGeoDbUpdating")
+                : t("settings.toolGeoDbUpdateBtn")}
+            </span>
+          </button>
+        </div>
+
+        {/* 配置备份与迁移（AES-256-GCM 加密 .prismbak） */}
+        <button
+          type="button"
+          onClick={() => setBackupOpen(true)}
+          style={CLEAN_TAP_STYLE}
+          className={clsx(
+            "flex w-full select-none items-center justify-between gap-3 px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none",
+            !desktop && "border-b border-border",
+          )}
+        >
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <RowIcon>
+              <FileKey2 size={14} className="text-accent" />
+            </RowIcon>
+            <div className="min-w-0">
+              <div className="text-sm truncate">{t("settings.toolBackup")}</div>
+              <div className="text-[11px] text-gray-500 truncate">
+                {t("settings.toolBackupDesc")}
+              </div>
+            </div>
+          </div>
+          <ChevronRight size={14} className="shrink-0 text-gray-600" />
+        </button>
+
+        {/* 运行日志：仅移动端展示入口（桌面端左侧栏已有独立 /logs 工作区，绝不重复） */}
+        {!desktop && (
+          <div className="flex items-center justify-between gap-3 px-3 py-3">
+            <div className="flex items-center gap-3 flex-1 min-w-0">
+              <RowIcon>
+                <FileTerminal size={14} className="text-surge-purple" />
+              </RowIcon>
+              <div className="min-w-0">
+                <div className="text-sm truncate">{t("logs.cardTitle")}</div>
+                <div className="text-[11px] text-gray-500 truncate">
+                  {t("logs.cardDesc")}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setLogViewerOpen(true)}
+                className="px-3 py-1.5 rounded-lg bg-glass text-xs text-gray-300 hover:text-white transition-colors"
+              >
+                {t("logs.view")}
+              </button>
+              <button
+                type="button"
+                onClick={handleClearLogs}
+                className="px-3 py-1.5 rounded-lg bg-red-500/90 text-xs text-white hover:opacity-90 transition-colors"
+              >
+                {t("logs.clear")}
+              </button>
+            </div>
+          </div>
+        )}
+      </SettingsGroup>
+
+      {/* 关于与支持：极简商业化结构（版本中心内含更新日志；授权查询归入下方 Prism Pro 弹窗；合规与官网合并为极简底栏，彻底消除重复项） */}
       <SettingsGroup
         title={t("settings.aboutHelp")}
         desc={t("settings.aboutHelpDesc")}
         icon={<BookOpen size={17} />}
       >
-        {/* ---- 分组 1：版本与诊断 ---- */}
-        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
-          {t("settings.aboutGroupVersion")}
-        </div>
-
-        {/* 软件版本（点击打开商业化版本与更新中心，内含核心引擎版本、发布通道与在线校验） */}
+        {/* 软件版本（点击打开商业化版本与更新中心：含核心版本、更新日志、桌面应用内下载校验） */}
         <button
           type="button"
           onClick={handleVersionClick}
@@ -993,90 +1113,49 @@ export default function Settings() {
           </div>
         </button>
 
-        {/* 更新日志 */}
+        {/* 帮助中心（快速上手、分流教程与常见错误排查统一入口） */}
         <button
           type="button"
-          onClick={() => openHelpLink(OFFICIAL_CHANGELOG_URL, t("settings.helpOpenFailedCopied"))}
+          onClick={() => openHelpLink(OFFICIAL_GUIDE_URL, t("settings.helpOpenFailedCopied"))}
           style={CLEAN_TAP_STYLE}
           className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
         >
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
-              <History size={14} className="text-accent" />
+              <BookOpen size={14} className="text-accent" />
             </RowIcon>
             <div className="min-w-0">
-              <div className="text-sm truncate">{t("settings.helpChangelog")}</div>
+              <div className="text-sm truncate">{t("settings.helpGuide")}</div>
               <div className="text-[11px] text-gray-500 truncate">
-                {t("settings.helpChangelogDesc")}
+                {t("settings.helpGuideDesc")}
               </div>
             </div>
           </div>
           <ChevronRight size={14} className="shrink-0 text-gray-600" />
         </button>
 
-        {/* 运行日志：查看 + 清空 */}
-        <div className="flex items-center justify-between gap-3 px-3 py-3 border-b border-border">
+        {/* 客服工单 */}
+        <button
+          type="button"
+          onClick={() => openHelpLink(OFFICIAL_TICKETS_URL, t("settings.helpOpenFailedCopied"))}
+          style={CLEAN_TAP_STYLE}
+          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+        >
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
-              <FileTerminal size={14} className="text-surge-purple" />
+              <Ticket size={14} className="text-accent" />
             </RowIcon>
             <div className="min-w-0">
-              <div className="text-sm truncate">{t("logs.cardTitle")}</div>
+              <div className="text-sm truncate">{t("settings.helpTickets")}</div>
               <div className="text-[11px] text-gray-500 truncate">
-                {t("logs.cardDesc")}
+                {t("settings.helpTicketsDesc")}
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setLogViewerOpen(true)}
-              className="px-3 py-1.5 rounded-lg bg-glass text-xs text-gray-300 hover:text-white transition-colors"
-            >
-              {t("logs.view")}
-            </button>
-            <button
-              type="button"
-              onClick={handleClearLogs}
-              className="px-3 py-1.5 rounded-lg bg-red-500/90 text-xs text-white hover:opacity-90 transition-colors"
-            >
-              {t("logs.clear")}
-            </button>
-          </div>
-        </div>
+          <ChevronRight size={14} className="shrink-0 text-gray-600" />
+        </button>
 
-        {/* ---- 分组 2：帮助与自助支持 ---- */}
-        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
-          {t("settings.aboutGroupSupport")}
-        </div>
-
-        {SUPPORT_LINKS.map(({ labelKey, descKey, url, Icon }) => (
-          <button
-            key={labelKey}
-            type="button"
-            onClick={() => openHelpLink(url, t("settings.helpOpenFailedCopied"))}
-            style={CLEAN_TAP_STYLE}
-            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
-          >
-            <div className="flex items-center gap-3 flex-1 min-w-0">
-              <RowIcon>
-                <Icon size={14} className="text-accent" />
-              </RowIcon>
-              <div className="min-w-0">
-                <div className="text-sm truncate">{t(labelKey)}</div>
-                <div className="text-[11px] text-gray-500 truncate">{t(descKey)}</div>
-              </div>
-            </div>
-            <ChevronRight size={14} className="shrink-0 text-gray-600" />
-          </button>
-        ))}
-
-        {/* ---- 分组 3：官方社区与合规 ---- */}
-        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
-          {t("settings.aboutGroupCommunity")}
-        </div>
-
-        {/* 官方频道 & X 官方账号并排双卡（对齐官网页脚视觉语言） */}
+        {/* 官方社区双卡：Telegram 频道 + X 官方账号 */}
         <div className="grid grid-cols-2 gap-2.5 border-b border-border p-3">
           <button
             type="button"
@@ -1119,40 +1198,37 @@ export default function Settings() {
           </button>
         </div>
 
-        {/* 法律条款 & 隐私政策 */}
-        {LEGAL_LINKS.map(({ labelKey, descKey, url, Icon }) => (
-          <button
-            key={labelKey}
-            type="button"
-            onClick={() => openHelpLink(url, t("settings.helpOpenFailedCopied"))}
-            style={CLEAN_TAP_STYLE}
-            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
-          >
-            <div className="flex items-center gap-3 flex-1 min-w-0">
-              <RowIcon>
-                <Icon size={14} className="text-accent" />
-              </RowIcon>
-              <div className="min-w-0">
-                <div className="text-sm truncate">{t(labelKey)}</div>
-                <div className="text-[11px] text-gray-500 truncate">{t(descKey)}</div>
-              </div>
-            </div>
-            <ChevronRight size={14} className="shrink-0 text-gray-600" />
-          </button>
-        ))}
-
-        {/* 底部品牌官网栏 */}
-        <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-[11px] text-text-muted">
-          <span className="truncate font-mono">Prism · prism.sarl</span>
-          <button
-            type="button"
-            onClick={() => openHelpLink(OFFICIAL_WEBSITE_URL, t("settings.helpOpenFailedCopied"))}
-            style={CLEAN_TAP_STYLE}
-            className="inline-flex shrink-0 select-none items-center gap-1 text-accent hover:opacity-80 transition-opacity"
-          >
-            <span>{t("settings.helpWebsite")}</span>
-            <ExternalLink size={11} />
-          </button>
+        {/* 极简品牌与合规底栏（替代原 3 行冗余条款/隐私/官网条目） */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-[11px] text-text-muted">
+          <span className="font-mono">Prism · prism.sarl</span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => openHelpLink(OFFICIAL_WEBSITE_URL, t("settings.helpOpenFailedCopied"))}
+              style={CLEAN_TAP_STYLE}
+              className="select-none text-text-muted hover:text-accent transition-colors"
+            >
+              {t("settings.helpWebsite")}
+            </button>
+            <span className="opacity-35">·</span>
+            <button
+              type="button"
+              onClick={() => openHelpLink(OFFICIAL_TERMS_URL, t("settings.helpOpenFailedCopied"))}
+              style={CLEAN_TAP_STYLE}
+              className="select-none text-text-muted hover:text-accent transition-colors"
+            >
+              {t("settings.helpTerms")}
+            </button>
+            <span className="opacity-35">·</span>
+            <button
+              type="button"
+              onClick={() => openHelpLink(OFFICIAL_PRIVACY_URL, t("settings.helpOpenFailedCopied"))}
+              style={CLEAN_TAP_STYLE}
+              className="select-none text-text-muted hover:text-accent transition-colors"
+            >
+              {t("settings.helpPrivacy")}
+            </button>
+          </div>
         </div>
       </SettingsGroup>
 
@@ -1273,6 +1349,14 @@ export default function Settings() {
       <ProManageModal
         open={proManageOpen}
         onClose={() => setProManageOpen(false)}
+      />
+      <NetworkDiagnosticsModal
+        open={diagOpen}
+        onClose={() => setDiagOpen(false)}
+      />
+      <BackupMigrateModal
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
       />
     </>
   );

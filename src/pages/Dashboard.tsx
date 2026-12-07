@@ -240,6 +240,8 @@ export default function Dashboard() {
   // 消除「先关后开」闪烁
   const aim = useCoreStore((s) => s.goAimStatus);
   const lan = useCoreStore((s) => s.goLanSettings);
+  const lanTransportMap = useCoreStore((s) => s.goLanTransportMap);
+  const lanRelayQuota = useCoreStore((s) => s.goLanRelayQuota);
   const cus = useCoreStore((s) => s.goCusSettings);
   // 【APP54 任务5】Go AIM 实时进度（全局 store，事件驱动）
   const aimProgress = useCoreStore((s) => s.aimProgress);
@@ -273,6 +275,11 @@ export default function Dashboard() {
   const loadCurrentNode = async () => {
     try {
       const st = await getCoreStatus();
+      const store = useCoreStore.getState();
+      if (st.goLanProfileTransportMap) {
+        store.setGoLanTransportMap(st.goLanProfileTransportMap);
+      }
+      store.setGoLanRelayQuota(st.goLanRelayQuota ?? null);
       setPersistedNode(st.selectedNode ?? "");
       const group = st.mainSelector ?? "";
       setMainSelector(group);
@@ -387,6 +394,10 @@ export default function Dashboard() {
               startedAtMs: data.startedAtMs,
             });
             if (data.outboundMode) store.setOutboundMode(data.outboundMode);
+            if (data.goLanProfileTransportMap) {
+              store.setGoLanTransportMap(data.goLanProfileTransportMap);
+            }
+            store.setGoLanRelayQuota(data.goLanRelayQuota ?? null);
           })
           .catch(() => undefined);
       }
@@ -662,6 +673,30 @@ export default function Dashboard() {
   const lanPill = lan?.enabled
     ? t("engine.status.active")
     : t("engine.status.standby");
+
+  const resolveLanBadge = (p: { id: string; name: string; bypassOnLocalLan: boolean }) => {
+    const direct =
+      p.bypassOnLocalLan &&
+      (lan?.goLanProfileDirectMap?.[p.id] || lan?.goLanProfileDirectMap?.[p.name]);
+    if (direct) return t("goLan.path.direct_lan");
+    const mode = lanTransportMap[p.id] ?? lanTransportMap[p.name];
+    if (mode && mode !== "idle") return t(`goLan.path.${mode}`);
+    return t("goLan.statusTunnel");
+  };
+
+  const mobileLanSubtitle = (() => {
+    if (!proUnlocked || !lan?.enabled) return t("engine.goLan.desc");
+    const active = (lan.profiles ?? []).filter((p) => p.enabled);
+    if (active.length === 0) return t("engine.goLan.desc");
+    const paths = active.map((p) => `${p.name} · ${resolveLanBadge(p)}`).join(" | ");
+    if (lanRelayQuota && lanRelayQuota.quotaBytes > 0) {
+      return `${paths} · ${t("goLan.quotaShort", {
+        used: formatBytes(lanRelayQuota.usedBytes),
+        total: formatBytes(lanRelayQuota.quotaBytes),
+      })}`;
+    }
+    return paths;
+  })();
   const cusPill = cus?.enabled
     ? t("engine.status.active")
     : t("engine.status.standby");
@@ -1127,17 +1162,37 @@ export default function Dashboard() {
                 onChange={toggleLan}
               />
             </div>
-            <div className="text-xs text-text-muted line-clamp-1">
-              {proUnlocked && lan?.enabled && enabledLanProfiles.length > 0
-                ? enabledLanProfiles
-                    .map((p) => {
-                      const direct =
-                        p.bypassOnLocalLan &&
-                        (lan.goLanProfileDirectMap?.[p.id] || lan.goLanProfileDirectMap?.[p.name]);
-                      return `${p.name} (${direct ? t("goLan.statusDirect") : t("goLan.statusTunnel")})`;
-                    })
-                    .join(" · ")
-                : t("engine.goLan.desc")}
+            <div className="space-y-1.5">
+              <div className="text-xs text-text-muted line-clamp-1">
+                {proUnlocked && lan?.enabled && enabledLanProfiles.length > 0
+                  ? enabledLanProfiles
+                      .map((p) => `${p.name} (${resolveLanBadge(p)})`)
+                      .join(" · ")
+                  : t("engine.goLan.desc")}
+              </div>
+              {proUnlocked && lan?.enabled && lanRelayQuota && lanRelayQuota.quotaBytes > 0 && (
+                <div className="space-y-0.5">
+                  <div className="flex items-center justify-between text-[10px] text-text-muted">
+                    <span>
+                      {t("goLan.quotaShort", {
+                        used: formatBytes(lanRelayQuota.usedBytes),
+                        total: formatBytes(lanRelayQuota.quotaBytes),
+                      })}
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      {Math.min(100, Math.round((lanRelayQuota.usedBytes / lanRelayQuota.quotaBytes) * 100))}%
+                    </span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-border/70">
+                    <div
+                      className="h-full rounded-full bg-surge-orange/80 transition-all"
+                      style={{
+                        width: `${Math.min(100, Math.max(3, (lanRelayQuota.usedBytes / lanRelayQuota.quotaBytes) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
             <div className="flex items-center justify-between pt-1 border-t border-border/60">
               {proUnlocked && lan?.enabled ? (
@@ -1455,7 +1510,7 @@ export default function Dashboard() {
           tone="text-surge-orange"
           name={t("engine.goLan")}
           status={lanPill}
-          subtitle={t("engine.goLan.desc")}
+          subtitle={mobileLanSubtitle}
           enabled={proUnlocked && (lan?.enabled ?? false)}
           locked={!proUnlocked}
           onToggle={toggleLan}
