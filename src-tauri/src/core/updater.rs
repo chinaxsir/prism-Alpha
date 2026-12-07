@@ -10,20 +10,28 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(desktop)]
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(desktop)]
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
+#[cfg(desktop)]
+use tauri::Emitter;
+#[cfg(desktop)]
 use tokio::io::AsyncWriteExt;
 
+#[cfg(desktop)]
 use super::logger;
 
 /// 全局下载取消标记（由 `cancel_desktop_update` 置位）
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 /// 单飞保护，防重复并发下载同一安装包
+#[cfg(desktop)]
 static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 const MIN_INSTALLER_BYTES: u64 = 512 * 1024;
@@ -138,6 +146,7 @@ pub fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> bool {
     diff == 0
 }
 
+#[cfg(desktop)]
 fn sanitize_filename(raw: &str, version: &str) -> String {
     let safe_ver: String = version
         .trim()
@@ -176,6 +185,7 @@ fn sanitize_filename(raw: &str, version: &str) -> String {
     }
 }
 
+#[cfg(desktop)]
 fn extract_filename_from_disposition(header_val: &str) -> Option<String> {
     for part in header_val.split(';') {
         let p = part.trim();
@@ -193,6 +203,7 @@ fn extract_filename_from_disposition(header_val: &str) -> Option<String> {
     None
 }
 
+#[cfg(desktop)]
 fn normalize_sha256_opt(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))

@@ -66,38 +66,58 @@ end
 # 系统级快捷入口：注入 prism:// URL Scheme（兼容 Apple 快捷指令 / 锁屏与桌面快捷小组件 / Action Button）
 # 与主屏长按快捷动作 UIApplicationShortcutItems（一键启停 / 规则 / 全局 / 直连）。
 # 不增加第二份 .appex，100% 保持 TrollStore 单扩展签名与 pkd 注册零回归。
+# 统一使用 `plutil -insert ... -json` 写入，避免 PlistBuddy 在中文/空格参数上的分词风险。
 def ensure_quick_entries(plist)
   pb = '/usr/libexec/PlistBuddy'
+  plutil = '/usr/bin/plutil'
 
   # 1. prism:// URL Scheme
   has_url_types = system(pb, '-c', 'Print :CFBundleURLTypes', plist, out: File::NULL, err: File::NULL)
   unless has_url_types
-    system(pb, '-c', 'Add :CFBundleURLTypes array', plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', 'Add :CFBundleURLTypes:0 dict', plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLName string com.prism.proxy.scheme', plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLSchemes array', plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', 'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string prism', plist, out: File::NULL, err: File::NULL)
-    puts '  [quick-entry] CFBundleURLTypes prism:// added'
+    url_types_json = JSON.generate([
+      {
+        'CFBundleURLName' => 'com.prism.proxy.scheme',
+        'CFBundleURLSchemes' => ['prism'],
+      },
+    ])
+    ok = system(plutil, '-insert', 'CFBundleURLTypes', '-json', url_types_json, plist,
+                out: File::NULL, err: File::NULL)
+    puts "  [quick-entry] CFBundleURLTypes prism:// added (#{ok ? 'ok' : 'FAILED'})"
   end
 
   # 2. 主屏长按快捷菜单 UIApplicationShortcutItems
-  system(pb, '-c', 'Delete :UIApplicationShortcutItems', plist, out: File::NULL, err: File::NULL)
-  system(pb, '-c', 'Add :UIApplicationShortcutItems array', plist, out: File::NULL, err: File::NULL)
-  shortcuts = [
-    ['com.prism.proxy.quick.toggle', '切换连接', '一键启动或断开 Prism', 'power'],
-    ['com.prism.proxy.quick.rule', '规则模式', '国内外智能分流', 'arrow.triangle.branch'],
-    ['com.prism.proxy.quick.global', '全局模式', '全部流量经代理转发', 'globe'],
-    ['com.prism.proxy.quick.direct', '直连模式', '全部流量直连网络', 'bolt'],
+  system(plutil, '-remove', 'UIApplicationShortcutItems', plist, out: File::NULL, err: File::NULL)
+  shortcut_items = [
+    {
+      'UIApplicationShortcutItemType' => 'com.prism.proxy.quick.toggle',
+      'UIApplicationShortcutItemTitle' => '切换连接',
+      'UIApplicationShortcutItemSubtitle' => '一键启动或断开 Prism',
+      'UIApplicationShortcutItemIconSymbolName' => 'power',
+    },
+    {
+      'UIApplicationShortcutItemType' => 'com.prism.proxy.quick.rule',
+      'UIApplicationShortcutItemTitle' => '规则模式',
+      'UIApplicationShortcutItemSubtitle' => '国内外智能分流',
+      'UIApplicationShortcutItemIconSymbolName' => 'arrow.triangle.branch',
+    },
+    {
+      'UIApplicationShortcutItemType' => 'com.prism.proxy.quick.global',
+      'UIApplicationShortcutItemTitle' => '全局模式',
+      'UIApplicationShortcutItemSubtitle' => '全部流量经代理转发',
+      'UIApplicationShortcutItemIconSymbolName' => 'globe',
+    },
+    {
+      'UIApplicationShortcutItemType' => 'com.prism.proxy.quick.direct',
+      'UIApplicationShortcutItemTitle' => '直连模式',
+      'UIApplicationShortcutItemSubtitle' => '全部流量直连网络',
+      'UIApplicationShortcutItemIconSymbolName' => 'bolt',
+    },
   ]
-  shortcuts.each_with_index do |(type, title, subtitle, symbol), idx|
-    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx} dict", plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemType string #{type}", plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemTitle string #{title}", plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemSubtitle string #{subtitle}", plist, out: File::NULL, err: File::NULL)
-    system(pb, '-c', "Add :UIApplicationShortcutItems:#{idx}:UIApplicationShortcutItemIconSymbolName string #{symbol}", plist, out: File::NULL, err: File::NULL)
-  end
-  puts '  [quick-entry] UIApplicationShortcutItems configured (4 items)'
-  system('/usr/bin/plutil', '-lint', plist, out: File::NULL, err: File::NULL)
+  ok = system(plutil, '-insert', 'UIApplicationShortcutItems', '-json', JSON.generate(shortcut_items),
+              plist, out: File::NULL, err: File::NULL)
+  puts "  [quick-entry] UIApplicationShortcutItems configured (#{ok ? '4 items ok' : 'FAILED'})"
+  lint_ok = system(plutil, '-lint', plist, out: File::NULL, err: File::NULL)
+  abort "[inject-ios-vpn] plutil -lint failed after ensure_quick_entries: #{plist}" unless lint_ok
 end
 
 def inject
