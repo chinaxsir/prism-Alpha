@@ -904,10 +904,15 @@ async fn resolve_udp_target(
     fallback_ip: &str,
     default_port: u16,
 ) -> Option<SocketAddr> {
-    if !primary.trim().is_empty()
-        && let Ok(mut addrs) = tokio::net::lookup_host(primary.trim()).await
-    {
-        if let Some(v4) = addrs.find(|a| a.is_ipv4()) {
+    let trimmed = primary.trim();
+    if !trimmed.is_empty() {
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        if let Ok(Ok(mut addrs)) =
+            tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host(trimmed)).await
+            && let Some(v4) = addrs.find(|a| a.is_ipv4())
+        {
             return Some(v4);
         }
     }
@@ -932,7 +937,11 @@ async fn resolve_any_udp(raw: &str) -> Option<SocketAddr> {
     if let Ok(addr) = s.parse::<SocketAddr>() {
         return Some(addr);
     }
-    tokio::net::lookup_host(s).await.ok()?.next()
+    tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host(s))
+        .await
+        .ok()?
+        .ok()?
+        .next()
 }
 
 fn now_unix() -> i64 {

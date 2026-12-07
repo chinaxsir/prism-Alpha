@@ -22,7 +22,6 @@ import {
   BookOpen,
   Ticket,
   Layers,
-  Database,
   Cloud,
   Wrench,
 } from "lucide-react";
@@ -38,7 +37,6 @@ import {
   isGoLanConfigured,
   openExternalUrl,
   recheckAppControl,
-  updateGeoDatabases,
   getMacOsTunHelperStatus,
   installMacOsTunHelper,
   uninstallMacOsTunHelper,
@@ -62,7 +60,6 @@ import { isDesktop, isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
-import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import {
   clampScrollTop,
   shouldPreventTouchOverscroll,
@@ -196,8 +193,6 @@ export default function Settings() {
   // 工具弹窗：网络诊断与分流测试 / 配置备份与云端同步
   const [diagOpen, setDiagOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
-  // 路由规则库按需更新状态（详细版本归入「软件版本」弹窗）
-  const [geoUpdating, setGeoUpdating] = useState(false);
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
   const [appVersion, setAppVersion] = useState("");
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
@@ -245,22 +240,6 @@ export default function Settings() {
       .catch(() => undefined);
   }, []);
 
-  const handleUpdateGeoDb = async () => {
-    if (geoUpdating) return;
-    setGeoUpdating(true);
-    try {
-      const res = await updateGeoDatabases();
-      toast.success(
-        res.updated
-          ? t("settings.toolGeoDbUpdatedToast")
-          : t("settings.toolGeoDbUpToDateToast"),
-      );
-    } catch (e) {
-      toast.error(sanitizeUiErrorText(e, lang));
-    } finally {
-      setGeoUpdating(false);
-    }
-  };
   const proUnlocked = useProStore((s) => s.unlocked);
   const entitlement = useProStore((s) => s.entitlement);
   // 【APP-13 任务4】到期胶囊：永久/买断版直接显示「永久有效」，
@@ -921,7 +900,7 @@ export default function Settings() {
         />
       </SettingsGroup>
 
-      {/* 工具与数据：商业化清爽排版（诊断测试 / 路由规则库 / 云端备份同步 / 移动端运行日志） */}
+      {/* 工具与数据：商业化清爽排版（诊断测试 / 云端备份同步 / 移动端运行日志；分流规则库统一收口至「软件版本」中心，零重复） */}
       <SettingsGroup
         title={t("settings.toolsGroup")}
         desc={t("settings.toolsGroupDesc")}
@@ -948,34 +927,6 @@ export default function Settings() {
           </div>
           <ChevronRight size={14} className="shrink-0 text-gray-600" />
         </button>
-
-        {/* 路由规则库：清爽展示标题与检查更新按钮，详细版本信息统一归入「软件版本」中心 */}
-        <div className="flex items-center justify-between gap-3 border-b border-border px-3 py-3">
-          <div className="flex items-center gap-3 flex-1 min-w-0">
-            <RowIcon>
-              <Database size={14} className="text-surge-teal" />
-            </RowIcon>
-            <div className="min-w-0">
-              <div className="text-sm truncate">{t("settings.toolGeoDb")}</div>
-              <div className="text-[11px] text-gray-500 truncate">
-                {t("settings.toolGeoDbDesc")}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={geoUpdating}
-            onClick={() => void handleUpdateGeoDb()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-glass px-3 py-1.5 text-xs font-medium text-text hover:text-accent disabled:opacity-50 transition-colors"
-          >
-            <RefreshCw size={12} className={geoUpdating ? "animate-spin text-accent" : ""} />
-            <span>
-              {geoUpdating
-                ? t("settings.toolGeoDbUpdating")
-                : t("settings.toolGeoDbUpdateBtn")}
-            </span>
-          </button>
-        </div>
 
         {/* 配置备份与同步（Pro / 买断云端自动备份同步 + 全端本地文件迁移） */}
         <button

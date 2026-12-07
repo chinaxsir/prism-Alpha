@@ -129,11 +129,18 @@ pub fn run() {
                 core::license::clear_cache(&data_dir);
             }
 
-            // 【APP81 任务1.1】启动即后台预热节点域名 DoH 缓存，
-            // 让首次「启动内核」的同步 DoH 直接命中 3600s 缓存。
-            core::config_builder::warm_node_host_cache(&data_dir);
-            // 【APC4 任务1.5】载入持久化节点域名解析缓存（跨重启 0ms 命中）
+            // 【APC4 任务1.5】先载入持久化节点域名解析缓存（跨重启 0ms 命中），
+            // 再对缓存未命中的域名发起低功耗后台预热，确保首次点击「启动」即刻命中缓存。
             core::go_lan::init_node_dns_cache(&data_dir);
+            core::config_builder::warm_node_host_cache(&data_dir);
+            // 后台预热路由规则库落盘，避免首次点击启动时同步拷贝大文件阻塞数秒
+            {
+                let prewarm_handle = app.handle().clone();
+                let prewarm_work_dir = data_dir.join("kernel");
+                tauri::async_runtime::spawn_blocking(move || {
+                    core::kernel::prewarm_geo_databases(&prewarm_work_dir, &prewarm_handle);
+                });
+            }
 
             // 【APP52 任务2】常驻后台遥测：600ms 采样 + telemetry://tick，
             // 切换页面/系统后台/停启 VPN 都不中断（仅运行中真实探测）。

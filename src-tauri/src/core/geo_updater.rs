@@ -30,6 +30,218 @@ const MAX_GEO_DB_BYTES: usize = 48 * 1024 * 1024;
 pub const AUTO_UPDATE_INTERVAL_DAYS: u32 = 7;
 
 const META_FILE_NAME: &str = "geo-meta.json";
+const OVERRIDES_FILE_NAME: &str = "geo-overrides.json";
+const MAX_REMOTE_OVERRIDES: usize = 2000;
+
+/// 运营手动录入热补丁分流规则（经服务端严格签名校验后落盘于工作目录）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteRoutingOverride {
+    /// "domain_suffix" | "domain" | "domain_keyword" | "ip_cidr"
+    pub t: String,
+    /// 匹配值（小写域名 / 关键词 / 合法公网 CIDR）
+    pub v: String,
+    /// "direct" | "proxy" | "reject"
+    pub a: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RemoteOverridesCache {
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    rules: Vec<RemoteRoutingOverride>,
+}
+
+/// 二次客户端防御性过滤：确保即使本地缓存损坏也绝不注入私网/FakeIP/核心 DNS/超宽网段
+fn is_safe_remote_override(r: &RemoteRoutingOverride) -> bool {
+    let t = r.t.as_str();
+    let a = r.a.as_str();
+    let v = r.v.trim();
+    if !matches!(a, "direct" | "proxy" | "reject") {
+        return false;
+    }
+    if v.is_empty() || v.len() > 253 || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    match t {
+        "domain" | "domain_suffix" => {
+            let low = v.to_ascii_lowercase();
+            if !low.contains('.')
+                || low == "localhost"
+                || low == "prism.sarl"
+                || low.ends_with(".prism.sarl")
+            {
+                return false;
+            }
+            low.split('.')
+                .all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        }
+        "domain_keyword" => {
+            v.len() >= 2
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }
+        "ip_cidr" => {
+            let Some((ip_s, pfx_s)) = v.split_once('/') else {
+                return false;
+            };
+            let Ok(pfx) = pfx_s.parse::<u8>() else {
+                return false;
+            };
+            if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
+                if pfx < 10 || pfx > 32 {
+                    return false;
+                }
+                let o = ip.octets();
+                if o[0] == 0
+                    || o[0] == 10
+                    || o[0] == 127
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+                    || (o[0] == 169 && o[1] == 254)
+                    || (o[0] == 172 && (16..=31).contains(&o[1]))
+                    || (o[0] == 192 && o[1] == 168)
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    || o[0] >= 224
+                {
+                    return false;
+                }
+                !matches!(
+                    ip_s,
+                    "223.5.5.5" | "223.6.6.6" | "119.29.29.29" | "8.8.8.8" | "8.8.4.4" | "1.1.1.1"
+                )
+            } else if let Ok(ip6) = ip_s.parse::<std::net::Ipv6Addr>() {
+                (16..=128).contains(&pfx) && !ip6.is_loopback() && !ip6.is_unspecified()
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 零开销加载本地已签名的运营热补丁规则（文件不存在时立即返回空 Vec）
+pub fn load_remote_overrides(work_dir: &Path) -> Vec<RemoteRoutingOverride> {
+    let path = work_dir.join(OVERRIDES_FILE_NAME);
+    let Ok(raw) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(cache) = serde_json::from_slice::<RemoteOverridesCache>(&raw) else {
+        return Vec::new();
+    };
+    cache
+        .rules
+        .into_iter()
+        .filter(is_safe_remote_override)
+        .take(MAX_REMOTE_OVERRIDES)
+        .collect()
+}
+
+fn build_http_client(proxy_port: Option<u16>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("Prism/{}", env!("CARGO_PKG_VERSION")));
+    builder = if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .map_err(|_| anyhow!("代理配置无效"))?;
+        builder.proxy(proxy)
+    } else {
+        builder.no_proxy()
+    };
+    builder
+        .build()
+        .map_err(|_| anyhow!("初始化网络客户端失败"))
+}
+
+/// 同步拉取并严格验签官网手动录入分流热补丁规则；失败不影响主规则库更新
+async fn sync_remote_overrides(work_dir: &Path, proxy_port: Option<u16>) -> bool {
+    let url = crate::obf!("https://prism.sarl/api/geo/rules");
+    let mut use_proxies: Vec<Option<u16>> = vec![None];
+    if let Some(p) = proxy_port {
+        use_proxies.push(Some(p));
+    }
+
+    for p in use_proxies {
+        let Ok(client) = build_http_client(p) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&url)
+            .header("X-Request-Source", crate::obf!("prism-app"))
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(signed_val) = body.get("signed_envelope") else {
+            continue;
+        };
+        if signed_val.is_null() {
+            continue;
+        }
+        let Ok(env) =
+            serde_json::from_value::<super::ed25519_verify::SignedEnvelope>(signed_val.clone())
+        else {
+            continue;
+        };
+        let now = super::ed25519_verify::unix_now();
+        let Ok(claims) =
+            super::ed25519_verify::verify(&env, "", "", None, Some("geo_rules"), now)
+        else {
+            tracing::warn!("remote routing overrides signature rejected");
+            return false;
+        };
+
+        let revision = claims
+            .extra
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let raw_rules: Vec<RemoteRoutingOverride> = claims
+            .extra
+            .get("rules")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let safe_rules: Vec<RemoteRoutingOverride> = raw_rules
+            .into_iter()
+            .filter(is_safe_remote_override)
+            .take(MAX_REMOTE_OVERRIDES)
+            .collect();
+
+        let prev = std::fs::read(work_dir.join(OVERRIDES_FILE_NAME))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<RemoteOverridesCache>(&b).ok());
+        let changed = prev
+            .as_ref()
+            .map(|p| p.revision != revision || p.rules != safe_rules)
+            .unwrap_or(!safe_rules.is_empty());
+
+        if changed || prev.is_none() {
+            let cache = RemoteOverridesCache {
+                revision,
+                updated_at: now_unix(),
+                rules: safe_rules,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cache) {
+                let _ = store::atomic_write(&work_dir.join(OVERRIDES_FILE_NAME), &bytes);
+            }
+        }
+        return changed;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -416,9 +628,10 @@ pub async fn update_online(
 
     logger::info(logger::MOD_RULE, "开始检查并同步最新路由规则库");
 
-    let (geoip_res, geosite_res) = tokio::join!(
+    let (geoip_res, geosite_res, overrides_changed) = tokio::join!(
         fetch_validated_db(&edge_geoip, &up_geoip, proxy_port, validate_geoip_bytes),
         fetch_validated_db(&edge_geosite, &up_geosite, proxy_port, validate_geosite_bytes),
+        sync_remote_overrides(&work_dir, proxy_port),
     );
     let (geoip_bytes, geoip_ver) = geoip_res?;
     let (geosite_bytes, geosite_ver) = geosite_res?;
@@ -434,7 +647,7 @@ pub async fn update_online(
         .unwrap_or_default();
 
     let geoip_changed = old_geoip_hash != new_geoip_hash;
-    let geosite_changed = old_geosite_hash != new_geosite_hash;
+    let geosite_changed = old_geosite_hash != new_geosite_hash || overrides_changed;
 
     if geoip_changed {
         store::atomic_write(&work_dir.join("geoip.db"), &geoip_bytes)
@@ -518,6 +731,62 @@ mod tests {
         assert!(validate_geosite_bytes(&json_err).is_err());
         let valid = vec![0x0a; MIN_GEOSITE_BYTES + 8];
         assert!(validate_geosite_bytes(&valid).is_ok());
+    }
+
+    #[test]
+    fn remote_override_filter_blocks_redline_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism_geo_ov_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = RemoteOverridesCache {
+            revision: 3,
+            updated_at: 1_700_000_000,
+            rules: vec![
+                RemoteRoutingOverride {
+                    t: "domain_suffix".into(),
+                    v: "deepseek.com".into(),
+                    a: "direct".into(),
+                },
+                RemoteRoutingOverride {
+                    t: "domain_suffix".into(),
+                    v: "prism.sarl".into(),
+                    a: "reject".into(),
+                },
+                RemoteRoutingOverride {
+                    t: "ip_cidr".into(),
+                    v: "192.168.1.0/24".into(),
+                    a: "proxy".into(),
+                },
+                RemoteRoutingOverride {
+                    t: "ip_cidr".into(),
+                    v: "223.5.5.5/32".into(),
+                    a: "proxy".into(),
+                },
+                RemoteRoutingOverride {
+                    t: "ip_cidr".into(),
+                    v: "110.0.0.0/7".into(),
+                    a: "direct".into(),
+                },
+                RemoteRoutingOverride {
+                    t: "ip_cidr".into(),
+                    v: "203.0.113.0/24".into(),
+                    a: "direct".into(),
+                },
+            ],
+        };
+        std::fs::write(
+            dir.join(OVERRIDES_FILE_NAME),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_remote_overrides(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].v, "deepseek.com");
+        assert_eq!(loaded[1].v, "203.0.113.0/24");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1795,129 +1795,110 @@ final class PrismTunnelController {
         startAttempt(configPath: configPath, attemptsRemaining: 0, completion: completion)
     }
 
+    /// 合并单次 loadAllFromPreferences 的返回容器（严格具名 struct，严禁命名元组）
+    private struct PreparedManager {
+        let manager: NETunnelProviderManager
+        let isExisting: Bool
+        let needsVersionSync: Bool
+    }
+
     private func startAttempt(
         configPath: String,
         attemptsRemaining: Int,
         completion: @escaping (Error?) -> Void
     ) {
-        // 【APP-2】启动前清场：非已连接状态下先 killext 清理残留/僵死的旧
-        // PrismVPN 扩展进程（可能仍绑定旧基站 Socket 或旧版本二进制）。
-        // 若确实杀掉了残留进程，留 150ms 让 nesessionmanagerd 完成回收，避免
-        // 紧随其后的 startVPNTunnel 与旧会话清理竞态。
+        // 【APP-2 / 启动加速】仅当检测到残留僵尸扩展心跳时才执行 killext 清理；
+        // 正常已停止状态零子进程拉起、免去 150ms 休眠。覆盖升级与 Code=12 自愈路径仍强制清理。
         if activeManager?.connection.status != .connected {
-            let killed = PrismTunnelController.killStaleExtensionProcess()
-            if killed > 0 {
-                usleep(150_000)
+            let staleHb = PrismTunnelController.readExtensionHeartbeat()
+            if staleHb.alive {
+                let killed = PrismTunnelController.killStaleExtensionProcess()
+                if killed > 0 {
+                    usleep(120_000)
+                }
             }
         }
 
-        // 【build 150】clearSharedErrorFile 已上移到 start() 入口只清一次；
-        // 重试/自愈路径保留上一轮心跳与错误现场，诊断串才能看到真实卡点
-
-        // 【build 144 方案·关键】启动路径对注册零干预：
-        // TrollStore 安装 IPA 时已经由官方 trollstorehelper 完成了最标准的
-        // 插件容器分配与 _LSBundlePlugins 注册（appex entitlements 纯净后
-        // 连 container-required 都会被 TrollStore 自动补齐）。此前在这里
-        // 无条件跑 selfHelper（PrismHelper register），用从零新建的字典
-        // 覆盖了官方注册——缺 NSExtension/CFBundleExecutable/TeamIdentifier，
-        // LaunchServices 里扩展点标识被抹掉 → nesessionmanager 立刻报
-        // Code=14 "VPN 插件未安装"（build 143 实证）。
-        // 现在失败出口（recoverOrFinish）对 Code=14 仅记录诊断交回上层：
-        // App 运行期严禁 uicache/rootHelper（会注销运行中的 App 造成
-        // Code=12 且 hb=无，build 153/169 实证），注册问题交由用户
-        // 重装/TrollStore 处理。
-
-        // 主动 pre-clean + 版本同步（同时解决三个问题）：
-        //
-        // 1) 解决"Prism - 需要更新"红色提示：iOS 在 VPN 配置里记录了
-        //    App 安装时的版本号/签名时间戳；每次 TrollStore 重装会更新
-        //    签名但 VPN 配置里的版本号不自动同步，iOS 因此认为配置
-        //    指向"过时"的 App。loadOrCreateManager 找到已存配置后，
-        //    主动 saveToPreferences 一次即可让 iOS 把当前 App 的真实
-        //    版本号/时间戳写进 VPN 配置，消除系统设置里的红色提示
-        //
-        // 2) 清理旧 TrollStore 重装留下的残留条目：providerBundleIdentifier
-        //    是老签名/老版本的 .PrismVPN，新 App loadAllFromPreferences
-        //    返回空数组（配置指向的扩展 App ID 与签名不匹配），但系统
-        //    设置里残留为只读条目，用户看起来就是"需要 2 次添加"
-        //
-        // 3) 确保第一次 saveToPreferences 时 providerBundleIdentifier
-        //    与当前真实 appex 完全一致——万一 discoverExtensionBundleID
-        //    失败回落硬编码 fallback，这里也能二次校验
-        preCleanAndSyncVersion {
-            self.loadOrCreateManager { result in
-                switch result {
-                case .failure(let error):
-                    self.recoverOrFinish(
-                        error, configPath: configPath,
-                        attemptsRemaining: attemptsRemaining, completion: completion
-                    )
-                case .success(let manager):
-                    self.configureSaveAndStart(
-                        manager: manager, configPath: configPath,
-                        attemptsRemaining: attemptsRemaining, completion: completion
-                    )
-                }
+        // 单次 loadAllFromPreferences 完成旧签名残留清理、版本同步检测与合法配置复用，
+        // 省去一次完整 nesessionmanagerd IPC 往返。
+        prepareOrCreateManager { result in
+            switch result {
+            case .failure(let error):
+                self.recoverOrFinish(
+                    error, configPath: configPath,
+                    attemptsRemaining: attemptsRemaining, completion: completion
+                )
+            case .success(let prepared):
+                self.configureSaveAndStart(
+                    prepared: prepared, configPath: configPath,
+                    attemptsRemaining: attemptsRemaining, completion: completion
+                )
             }
         }
     }
 
-    /// 启动前一次性预处理：遍历全部 VPN 配置，
-    /// - 找到与当前 extensionBundleIdentifier 匹配的条目 → 直接结束清理，
-    ///   仅主动 saveToPreferences 让 iOS 把当前 App 版本号/签名时间戳
-    ///   同步进 VPN 配置（消除"需要更新"提示）——绝不删除任何配置
-    ///   （build 143 方案第 2 步：误删合法配置 → managers=0 → 反复授权弹窗）
-    /// - 仅在无任何匹配条目时，才清理旧签名/旧 bundle 的 Prism 残留
-    private func preCleanAndSyncVersion(completion: @escaping () -> Void) {
+    /// 合并预处理与 Manager 获取：仅调用一次 loadAllFromPreferences
+    private func prepareOrCreateManager(
+        completion: @escaping (Result<PreparedManager, Error>) -> Void
+    ) {
         NETunnelProviderManager.loadAllFromPreferences { managers, error in
-            guard let managers = managers else {
-                if let error = error {
-                    NSLog("[PrismVPN] preClean loadAllFromPreferences 失败: \(error.localizedDescription)")
-                }
-                completion()
+            if let error = error {
+                NSLog("[PrismVPN] loadAllFromPreferences 失败: \(PrismTunnelController.describe(error: error))")
+                completion(.failure(error))
                 return
             }
-            let group = DispatchGroup()
+            let all = managers ?? []
+            PrismTunnelController.lastManagerCount = all.count
+            NSLog("[PrismVPN] loadAllFromPreferences 成功, 找到 \(all.count) 个 manager")
+
+            let expectedExtID = "com.prism.proxy.PrismVPN"
             var matched: NETunnelProviderManager?
             var stale = [NETunnelProviderManager]()
-            // 匹配判断用硬编码期望值而非运行时发现的 extensionBundleID：
-            // discoverExtensionBundleID 失败回落时会误把本来匹配的配置
-            // 当"旧残留"删掉 → 用户被迫二次授权弹窗（managers=0 的来源）
-            let expectedExtID = "com.prism.proxy.PrismVPN"
-            for manager in managers {
+            for manager in all {
                 guard let proto = manager.protocolConfiguration
                     as? NETunnelProviderProtocol else { continue }
                 let isOurs = proto.providerBundleIdentifier?.hasSuffix(".PrismVPN") == true
                 guard isOurs else { continue }
                 if proto.providerBundleIdentifier == expectedExtID {
-                    // 匹配即结束清理（build 143 方案）：找到合法配置后
-                    // 不得再删除任何条目（包括其他 .PrismVPN 残留——
-                    // 宁可留旧条目也不能动合法配置）
                     matched = manager
                     break
                 }
                 stale.append(manager)
             }
-            if matched != nil {
-                let current = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-                let last = UserDefaults.standard.string(forKey: "prism_last_build_version")
-                if last != current {
-                    UserDefaults.standard.set(current, forKey: "prism_last_build_version")
-                    NSLog("[PrismVPN] 检测到覆盖安装 \(last ?? "无") -> \(current)：killext 清理驻留旧版扩展进程")
+
+            let currentBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+            let lastBuild = UserDefaults.standard.string(forKey: "prism_last_build_version")
+            let buildChanged = (lastBuild != currentBuild)
+
+            if let matched = matched {
+                if buildChanged {
+                    UserDefaults.standard.set(currentBuild, forKey: "prism_last_build_version")
+                    NSLog("[PrismVPN] 检测到覆盖安装 \(lastBuild ?? "无") -> \(currentBuild)：killext 清理驻留旧版扩展进程")
                     _ = PrismTunnelController.killStaleExtensionProcess()
                 }
-                // 不再在此处额外调用 matched.saveToPreferences：紧随其后的
-                // configureSaveAndStart 会做唯一一次权威 save + load，避免毫秒内
-                // 双重 save 导致 nesessionmanagerd 会话竞争引发 Code=12
-                NSLog("[PrismVPN] 匹配配置已存在，交由 configureSaveAndStart 单次保存同步")
-            } else {
-                for manager in stale {
-                    NSLog("[PrismVPN] 无匹配配置，仅清理旧签名残留: \(String(describing: (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier))")
-                    group.enter()
-                    manager.removeFromPreferences { _ in group.leave() }
-                }
+                NSLog("[PrismVPN] 复用既有 VPN 配置 (provider=\(expectedExtID), buildChanged=\(buildChanged))")
+                completion(.success(PreparedManager(
+                    manager: matched,
+                    isExisting: true,
+                    needsVersionSync: buildChanged
+                )))
+                return
             }
-            group.notify(queue: .main) { completion() }
+
+            let group = DispatchGroup()
+            for manager in stale {
+                NSLog("[PrismVPN] 无匹配配置，仅清理旧签名残留: \(String(describing: (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier))")
+                group.enter()
+                manager.removeFromPreferences { _ in group.leave() }
+            }
+            group.notify(queue: .main) {
+                UserDefaults.standard.set(currentBuild, forKey: "prism_last_build_version")
+                completion(.success(PreparedManager(
+                    manager: NETunnelProviderManager(),
+                    isExisting: false,
+                    needsVersionSync: true
+                )))
+            }
         }
     }
 
@@ -1962,11 +1943,34 @@ final class PrismTunnelController {
     }
 
     private func configureSaveAndStart(
-        manager: NETunnelProviderManager,
+        prepared: PreparedManager,
         configPath: String,
         attemptsRemaining: Int,
         completion: @escaping (Error?) -> Void
     ) {
+        let manager = prepared.manager
+
+        // 快路径：复用既有合法配置且配置路径/版本均未变化时，免去冗余 saveToPreferences +
+        // loadFromPreferences + 等待延迟，直接拉起隧道（节省约 1.2s–1.8s）。
+        if prepared.isExisting,
+           !prepared.needsVersionSync,
+           manager.isEnabled,
+           let existingProto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+           existingProto.providerBundleIdentifier == extensionBundleIdentifier,
+           existingProto.serverAddress == managerServerTag,
+           existingProto.disconnectOnSleep == false,
+           (existingProto.providerConfiguration?["config_path"] as? String) == configPath
+        {
+            NSLog("[PrismVPN] 既有 VPN 配置参数与版本完全一致，直通拉起隧道")
+            self.activeManager = manager
+            self.launchTunnelSession(
+                manager: manager,
+                attemptsRemaining: attemptsRemaining,
+                completion: completion
+            )
+            return
+        }
+
         // 【build 169 方案·关键】单次权威 saveToPreferences + loadFromPreferences：
         // 严禁在覆盖升级或自愈后做 stopVPNTunnel → isEnabled=false → save → load
         // → isEnabled=true → save 连续双写（build 168 实证：双写会导致
@@ -2001,7 +2005,7 @@ final class PrismTunnelController {
                     return
                 }
                 self.activeManager = manager
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.launchTunnelSession(
                         manager: manager,
                         attemptsRemaining: attemptsRemaining,
@@ -2042,6 +2046,49 @@ final class PrismTunnelController {
         }
     }
 
+    /// 渐进式心跳确认：connected 后先做 150ms 微观察，扩展已进入 running 心跳即立刻放行；
+    /// 若心跳尚未出现（竞态或 TrollStore 假连接）按 200ms 步进复检，兼顾秒级启动与假连接拦截。
+    private func verifyConnectedHeartbeat(
+        connection: NEVPNConnection,
+        remainingChecks: Int,
+        delaySecs: TimeInterval,
+        finish: @escaping (Error?) -> Void
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySecs) { [weak self] in
+            guard let self = self else { return }
+            if connection.status != .connected {
+                return
+            }
+            let hb = PrismTunnelController.readExtensionHeartbeat()
+            if hb.alive && (hb.stage.hasPrefix("running") || remainingChecks <= 1) {
+                NSLog("[PrismVPN] 心跳验证通过 (stage=\(hb.stage), age=\(hb.age)s)")
+                UserDefaults.standard.set(
+                    true, forKey: PrismTunnelController.kWasConnectedKey)
+                finish(nil)
+                self.startVpnWatchdog()
+                self.installDisconnectWatcher(connection: connection)
+                return
+            }
+            if remainingChecks > 1 {
+                self.verifyConnectedHeartbeat(
+                    connection: connection,
+                    remainingChecks: remainingChecks - 1,
+                    delaySecs: 0.2,
+                    finish: finish
+                )
+                return
+            }
+            NSLog("[PrismVPN] 假连接: 状态 connected 但扩展无心跳 (stage=\(hb.stage), age=\(hb.age)s)")
+            finish(NSError(
+                domain: "PrismVPN", code: -6,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "系统状态 connected 但扩展进程无心跳（stage=\(hb.stage), age=\(hb.age)s）" +
+                    "——扩展从未被系统拉起（TrollStore 假签名配置的状态显示不可信），" +
+                    "注册层仍需修复；这不是内核或配置问题"]
+            ))
+        }
+    }
+
     /// 监听 NEVPNStatusDidChange，直到 connected / disconnected / 超时
     private func waitForConnected(
         connection: NEVPNConnection,
@@ -2078,45 +2125,19 @@ final class PrismTunnelController {
             NSLog("[PrismVPN] NEVPNStatusDidChange: \(status.rawValue)")
             switch status {
             case .connected:
-                // 闪连即崩检测：startTunnel 成功 → connected → 扩展进程
-                // 随后崩溃/被杀 → 系统静默断开。若立即 finish(nil)，
-                // observer 移除后的断开无人感知，UI 报成功而隧道已死
-                //（真机观测：App 显示成功但状态栏无 VPN 图标）。
-                // 因此 connected 后再观察 3s：期间断开 → 走 describeDisconnect
-                // 报真实原因；稳定 3s 后还要读扩展心跳——TrollStore 假
-                // 团队配置可能上报【假 connected】（扩展从未被拉起），
-                // 心跳是进程存活的唯一可靠证据（真机观测：状态 connected
-                // 但状态栏无图标、扩展 API 无监听 → 节点栏"暂无节点"）。
-                NSLog("[PrismVPN] connected, 稳定观察 3s + 心跳验证")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    // completed=true 说明期间已因断开/超时 finish，跳过
-                    let hb = PrismTunnelController.readExtensionHeartbeat()
-                    if hb.alive {
-                        NSLog("[PrismVPN] 心跳验证通过 (stage=\(hb.stage), age=\(hb.age)s)")
-                        // APP-5 任务2：记录「隧道曾成功连接」，供覆盖升级后
-                        // 判断是否需要自动重建隧道
-                        UserDefaults.standard.set(
-                            true, forKey: PrismTunnelController.kWasConnectedKey)
-                        finish(nil)
-                        // 连接成功后启动巨魔看门狗：扩展被 Jetsam 静默强杀
-                        // 且系统丢弃断开通知时，靠心跳时间戳兜底判死
-                        self.startVpnWatchdog()
-                        // 连接成功后启动长期断开监听：扩展崩溃/系统断开会
-                        // 触发 NEVPNStatusDidChange(disconnected)，若无人
-                        // 感知，App 将永远显示"已连接"而隧道实际已死
-                        //（build 132 真机观测）
-                        self.installDisconnectWatcher(connection: connection)
-                        return
-                    }
-                    NSLog("[PrismVPN] 假连接: 状态 connected 但扩展无心跳 (stage=\(hb.stage), age=\(hb.age)s)")
-                    finish(NSError(
-                        domain: "PrismVPN", code: -6,
-                        userInfo: [NSLocalizedDescriptionKey:
-                            "系统状态 connected 但扩展进程无心跳（stage=\(hb.stage), age=\(hb.age)s）" +
-                            "——扩展从未被系统拉起（TrollStore 假签名配置的状态显示不可信），" +
-                            "注册层仍需修复；这不是内核或配置问题"]
-                    ))
-                }
+                // 闪连即崩与 TrollStore 假连接检测（启动加速版）：
+                // PacketTunnelProvider 在回调 completionHandler(nil) 之前已落盘
+                // `running(...)` 心跳；connected 后先微等 150ms 确认未瞬断并读取心跳，
+                // 若心跳已为 running 则立即放行（省去原先硬等 3.0s），紧随其后的
+                // startVpnWatchdog + installDisconnectWatcher + Rust 本地 API 探活持续兜底；
+                // 仅当心跳尚未就绪（竞态或假连接）才按 200ms 步进复检至多 2.4s。
+                NSLog("[PrismVPN] connected, 执行快速心跳确认")
+                self.verifyConnectedHeartbeat(
+                    connection: connection,
+                    remainingChecks: 12,
+                    delaySecs: 0.15,
+                    finish: finish
+                )
             case .disconnected:
                 // 解析真实断开原因（共享错误文件 → iOS16 系统 API → 通用描述）
                 self.describeDisconnect(connection: connection) { desc, underlying in

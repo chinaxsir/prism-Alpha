@@ -108,7 +108,12 @@ async fn start_core_inner(app: &AppHandle, state: &AppState) -> Result<(), Strin
     }
     // 【APP43 任务2.2】重开 APP 场景：系统 VPN 隧道其实仍在运行（状态栏有
     // VPN 图标），用户再点「启动」时绝不重复冷启动报冲突——直接认领并返回成功。
-    if *state.status.read() == CoreStatus::Stopped
+    // 若本会话已由用户正常执行过 stop_core，说明无后台孤儿隧道，直接跳过免去冗余读盘与端口探活。
+    let skip_reattach = state
+        .clean_stop_in_session
+        .swap(false, std::sync::atomic::Ordering::Relaxed);
+    if !skip_reattach
+        && *state.status.read() == CoreStatus::Stopped
         && crate::core::kernel::sync_or_recover_running_vpn(app, state).await
     {
         // 【APP48 任务3】系统隧道其实仍在运行 → 登记本地代理供授权容灾使用
@@ -603,14 +608,17 @@ async fn fast_recover_if_current_node_dead(
     {
         true
     } else {
-        let alive_delay = api
+        // 惰性回落：主测速成功即立刻返回，避免 Option::or 急切求值多打一次备选探测
+        let mut alive_delay = api
             .test_delay(&current, PRIMARY_URL, CHECK_TIMEOUT_MS)
             .await
-            .filter(|d| *d >= 5)
-            .or(api
+            .filter(|d| *d >= 5);
+        if alive_delay.is_none() {
+            alive_delay = api
                 .test_delay(&current, FALLBACK_URL, CHECK_TIMEOUT_MS)
                 .await
-                .filter(|d| *d >= 5));
+                .filter(|d| *d >= 5);
+        }
         if let Some(d) = alive_delay {
             state.record_node_delays([(current.clone(), d as u32)]);
             false
@@ -665,11 +673,15 @@ async fn run_post_ready_node_optimization(app_handle: AppHandle, reason: &'stati
     }
 }
 
-/// 【APP82 任务3.2.1】内核就绪 1000ms 后在后台执行启动/重启择优：给 iOS utun
-/// 路由与物理网卡绑定留出稳定时间，避免抢跑导致全员 0ms DEAD。
+/// 【APP82 任务3.2.1 / 启动加速】内核就绪后在后台执行启动/重启择优：
+/// 桌面/Android 仅留 200ms 缓冲，iOS 留 400ms 待 utun 路由稳定，大幅缩短启动后首包择优等待。
 fn spawn_post_start_node_optimization(app_handle: AppHandle, _state: &AppState) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        #[cfg(target_os = "ios")]
+        let settle_ms = 400u64;
+        #[cfg(not(target_os = "ios"))]
+        let settle_ms = 200u64;
+        tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
         run_post_ready_node_optimization(app_handle, "内核启动/重启").await;
     });
 }
@@ -772,14 +784,33 @@ async fn apply_prepared(
         let state: &AppState = st.inner();
         let handshake_started = std::time::Instant::now();
 
-        // 探测并缓存版本号供设置页展示（失败不影响启动）
-        if let Some(version) = probe_version(&binary_path).await {
-            tracing::info!("kernel version: {version}");
-            *state.kernel_version.write() = Some(version);
+        // 1. 优先立即接管桌面系统代理与出站模式（不等子进程版本探测，首包零额外延迟）
+        if *state.mode.read() == RunMode::SystemProxy && state.settings.read().system_proxy {
+            if let Ok(backup) = crate::platform::get_system_proxy() {
+                *state.proxy_backup.write() = Some(backup);
+            }
+            let port = state.settings.read().mixed_port;
+            if let Err(e) = crate::platform::set_system_proxy("127.0.0.1", port) {
+                tracing::warn!("写入系统代理失败: {}", sanitize_err(&e.to_string()));
+            }
         }
 
-        // 解析主选择组：route.final 沿 selector 链走到最深的选择组。
-        // 节点页默认落在该组——GLOBAL 等虚拟组不在路由链路中，在其中选节点不会生效。
+        // 出站模式同步（build 157）：内核启动后 Clash API 默认为 rule，用户
+        // 保存的全局/直连必须立即 PATCH 生效，否则显示与实际路由脱节
+        {
+            let mode_str = match state.settings.read().outbound_mode {
+                OutboundMode::Rule => "rule",
+                OutboundMode::Global => "global",
+                OutboundMode::Direct => "direct",
+            };
+            if mode_str != "rule" {
+                if let Err(e) = state.kernel_api().patch_mode(mode_str).await {
+                    tracing::warn!("启动后同步出站模式失败: {e}");
+                }
+            }
+        }
+
+        // 2. 解析主选择组：route.final 沿 selector 链走到最深的选择组。
         let api = state.kernel_api();
         let main = resolve_main_selector(&api, &final_group).await;
         if let Some(group) = &main {
@@ -799,30 +830,11 @@ async fn apply_prepared(
             ),
         );
 
-        // 出站模式同步（build 157）：内核启动后 Clash API 默认为 rule，用户
-        // 保存的全局/直连必须立即 PATCH 生效，否则显示与实际路由脱节
-        {
-            let mode_str = match state.settings.read().outbound_mode {
-                OutboundMode::Rule => "rule",
-                OutboundMode::Global => "global",
-                OutboundMode::Direct => "direct",
-            };
-            if mode_str != "rule" {
-                if let Err(e) = state.kernel_api().patch_mode(mode_str).await {
-                    tracing::warn!("启动后同步出站模式失败: {e}");
-                }
-            }
-        }
-
-        // TUN 模式下路由由内核 auto_route 接管；系统代理模式按用户设置写入系统代理
-        if *state.mode.read() == RunMode::SystemProxy && state.settings.read().system_proxy {
-            // 备份当前系统代理，确保停止时可恢复（代理独占：只有当前 APP 的设置生效）
-            if let Ok(backup) = crate::platform::get_system_proxy() {
-                *state.proxy_backup.write() = Some(backup);
-            }
-            let port = state.settings.read().mixed_port;
-            if let Err(e) = crate::platform::set_system_proxy("127.0.0.1", port) {
-                tracing::warn!("写入系统代理失败: {}", sanitize_err(&e.to_string()));
+        // 3. 仅首次缓存内核版本号（避免每次启动重复拉起子进程）
+        if state.kernel_version.read().is_none() {
+            if let Some(version) = probe_version(&binary_path).await {
+                tracing::info!("kernel version: {version}");
+                *state.kernel_version.write() = Some(version);
             }
         }
 
@@ -847,6 +859,27 @@ pub(crate) async fn do_start(app: &AppHandle, state: &AppState) -> Result<(), St
     apply_prepared(prepared, app, state).await
 }
 
+/// 轻量缓存快检（<0.1ms）：避免 load_enabled_profiles 与 config_builder::build 重复执行两遍完整 YAML 反序列化。
+/// 订阅保存/刷新时已通过 validate_subscription_text 完整校验，config_builder::build 仍会执行完整解析与真实节点兜底。
+fn looks_like_cached_profile(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 16 {
+        return false;
+    }
+    let head = trimmed
+        .chars()
+        .take(96)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("<!doctype") || head.starts_with("<html") {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        return trimmed.contains("\"outbounds\"");
+    }
+    trimmed.contains("proxies:") || trimmed.contains("proxy-providers:")
+}
+
 /// 收集启用订阅的 profile 内容；无记录时回退旧版 work_dir/profile.yaml（升级兼容）。
 /// 元素：(订阅URL, 展示名, profile内容)
 fn load_enabled_profiles(state: &AppState) -> Vec<(String, String, String)> {
@@ -865,16 +898,10 @@ fn load_enabled_profiles(state: &AppState) -> Vec<(String, String, String)> {
 
     for (i, record) in enabled.iter().enumerate() {
         let path = crate::core::store::profile_path(&state.data_dir, &record.url);
-        // 已缓存内容必须是含节点的有效 Clash YAML；空壳（如机场返回的
-        // JSON 错误页）视为缺失，走旧版迁移兜底恢复
-        let cached_valid = std::fs::read_to_string(&path).ok().filter(|text| {
-            crate::core::config_builder::validate_subscription_text(text)
-                .map(|_| true)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("cached profile invalid for {}: {e}", record.url);
-                    false
-                })
-        });
+        // 快速结构预检（不重复做完整 YAML 反序列化）；损坏空壳则回退旧版迁移兜底
+        let cached_valid = std::fs::read_to_string(&path)
+            .ok()
+            .filter(|text| looks_like_cached_profile(text));
         let text = match cached_valid {
             Some(text) => text,
             None => {
@@ -1339,6 +1366,9 @@ pub async fn stop_core(app: AppHandle, state: State<'_, AppState>) -> Result<(),
     state
         .transition(CoreStatus::Stopped)
         .map_err(|e| sanitize_err(&e.to_string()))?;
+    state
+        .clean_stop_in_session
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     // 【版本管控优雅退场】若运行期间命中了 graceful 强制更新，在用户主动断开后立即升格为完整升级引导
     crate::core::app_control::promote_pending_block_on_stop(&app, &state);
     // 【APP57 任务2】停止会话：分析统计已随 do_stop 清零，通知前端刷新

@@ -160,10 +160,10 @@ pub struct KernelHandle {
 impl KernelHandle {
     /// 启动内核 sidecar 进程
     pub async fn spawn(config: KernelConfig, app_handle: AppHandle) -> Result<Self> {
-        // 1. 写入运行时配置（sing-box 只解析 JSON）
+        // 1. 写入紧凑运行时配置（体积缩减 ~45%，大幅加速落盘、iOS 共享写入及内核反序列化）
         std::fs::create_dir_all(&config.work_dir).context("failed to create kernel work dir")?;
         let config_path = config.work_dir.join("config.json");
-        let config_bytes = serde_json::to_vec_pretty(&config.runtime_config)
+        let config_bytes = serde_json::to_vec(&config.runtime_config)
             .context("failed to serialize kernel config")?;
         std::fs::write(&config_path, &config_bytes)
             .context("failed to write kernel config.json")?;
@@ -306,9 +306,9 @@ impl KernelHandle {
         let api = KernelApi::new(&config.api_addr, &config.api_secret);
         let mut ready = false;
 
-        // 【APP81 任务1.2】先探测再等待，本地控制端口就绪即继续；
-        // 60ms 细粒度轮询取代 500ms 粗等待，总上限仍为 15 秒。
-        for attempt in 0..250u32 {
+        // 【APP81 任务1.2 / 启动加速】先探测再等待，本地控制端口就绪即继续；
+        // 25ms 细粒度轮询（600 次 = 15s 总上限），内核就绪瞬间即放行。
+        for attempt in 0..600u32 {
             if let Ok(value) = api.get_version().await {
                 tracing::info!("sing-box ready: {}", value);
                 ready = true;
@@ -322,7 +322,7 @@ impl KernelHandle {
                 break;
             }
             #[cfg(target_os = "macos")]
-            if managed_by_macos_helper && attempt >= 15 && attempt % 10 == 0 {
+            if managed_by_macos_helper && attempt >= 30 && attempt % 20 == 0 {
                 let alive = tokio::task::spawn_blocking(|| {
                     crate::platform::macos_tun_helper::probe_helper_status()
                         .map(|s| s.running_pid != 0)
@@ -336,7 +336,7 @@ impl KernelHandle {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = attempt;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
         if !ready {
@@ -820,6 +820,24 @@ fn read_log_tail(path: &std::path::Path) -> String {
 /// 运行时写入工作目录。
 ///
 /// 硬性原则：任一数据库最终仍不可用即返回错误，**绝不放内核去联网下载**。
+/// 启动期后台静默预热路由规则库到 work_dir：把大文件首次拷贝/升级刷新移出用户点击「启动」的同步路径
+pub fn prewarm_geo_databases(work_dir: &std::path::Path, app_handle: &AppHandle) {
+    if std::fs::create_dir_all(work_dir).is_err() {
+        return;
+    }
+    let dummy = KernelConfig {
+        binary_path: PathBuf::new(),
+        work_dir: work_dir.to_path_buf(),
+        api_addr: String::new(),
+        api_secret: String::new(),
+        runtime_config: serde_json::Value::Null,
+        use_macos_tun_helper: false,
+    };
+    if let Err(e) = ensure_geo_databases(&dummy, app_handle) {
+        tracing::debug!("prewarm geo databases skipped: {e}");
+    }
+}
+
 fn ensure_geo_databases(config: &KernelConfig, app_handle: &AppHandle) -> Result<()> {
     const DBS: [&str; 2] = ["geoip.db", "geosite.db"];
 
@@ -1037,11 +1055,11 @@ impl KernelApi {
         }
     }
 
-    /// 获取版本信息（【APP83 任务3.2】本地 9090 探活，200ms 内必须返回）
+    /// 获取版本信息（本地控制端口探活，150ms 内必须返回）
     pub async fn get_version(&self) -> Result<serde_json::Value> {
         Ok(self
             .authed(shared_client().get(format!("{}/version", self.base)))
-            .timeout(Duration::from_millis(200))
+            .timeout(Duration::from_millis(150))
             .send()
             .await?
             .json::<serde_json::Value>()

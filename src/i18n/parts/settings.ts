@@ -54,7 +54,7 @@ const zh: Record<string, string> = {
 
   // ---- 工具与数据（商业化精简重构） ----
   "settings.toolsGroup": "工具与数据",
-  "settings.toolsGroupDesc": "网络体检、规则维护与多设备配置同步",
+  "settings.toolsGroupDesc": "网络连通性体检与多设备配置同步",
   "settings.toolDiag": "网络诊断与分流测试",
   "settings.toolDiagDesc": "检测国内外连通性、解析防护与域名分流命中",
   "settings.toolGeoDb": "路由规则库",
@@ -183,7 +183,7 @@ const en: Record<string, string> = {
 
   // ---- Tools & Data ----
   "settings.toolsGroup": "Tools & Data",
-  "settings.toolsGroupDesc": "Diagnostics, routing rules & multi-device config sync",
+  "settings.toolsGroupDesc": "Connectivity checkup & multi-device config sync",
   "settings.toolDiag": "Network Diagnostics & Routing Test",
   "settings.toolDiagDesc": "Test direct/proxy latency, DNS protection & live rule hits",
   "settings.toolGeoDb": "Routing Rules",

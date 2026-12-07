@@ -328,7 +328,30 @@ SOCK={q_sock}
 
 /// 计算磁盘文件 SHA-256 十六进制指纹（供校验已安装 root `sing-box` 是否与当前 App 版本一致）
 pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::collections::HashMap;
     use std::io::Read as _;
+    use std::path::PathBuf as LocalPathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::UNIX_EPOCH;
+
+    static HASH_CACHE: OnceLock<Mutex<HashMap<LocalPathBuf, (u64, u128, String)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache = HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((c_len, c_mtime, c_hex)) = guard.get(path)
+        && *c_len == len
+        && *c_mtime == mtime_ns
+    {
+        return Ok(c_hex.clone());
+    }
+
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -343,6 +366,9 @@ pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     let mut out = String::with_capacity(64);
     for b in digest {
         let _ = write!(out, "{b:02x}");
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), (len, mtime_ns, out.clone()));
     }
     Ok(out)
 }

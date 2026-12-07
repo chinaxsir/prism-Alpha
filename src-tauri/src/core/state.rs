@@ -669,6 +669,9 @@ pub struct AppState {
     /// 强退重开认领流程是否已尝试过（进程内只尝试一次，避免每次状态
     /// 查询都重复读配置 + 探测内核 API）
     pub reattach_attempted: std::sync::atomic::AtomicBool,
+    /// 本会话是否刚由用户正常执行过 stop_core：为 true 时下次点启动跳过无意义的
+    /// 后台残留隧道认领（消除重复读大 JSON + 探测未监听端口延迟）
+    pub clean_stop_in_session: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -750,6 +753,7 @@ impl AppState {
             control_block: RwLock::new(None),
             version_policy: RwLock::new(None),
             reattach_attempted: std::sync::atomic::AtomicBool::new(false),
+            clean_stop_in_session: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

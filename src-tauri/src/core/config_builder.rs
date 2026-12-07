@@ -2582,6 +2582,46 @@ pub fn build(
     if !custom_dns_rules.is_empty() {
         dns_rules.extend(compact_adjacent_dns_rules(custom_dns_rules));
     }
+    // 运营手动录入热补丁规则（经 Ed25519 验签落盘于 work_dir/geo-overrides.json）：
+    // 严格位于用户自定义规则之后、内置大表之前，确保不覆盖用户规则又能即时纠偏误判域名。
+    let remote_overrides = crate::core::geo_updater::load_remote_overrides(work_dir);
+    if !remote_overrides.is_empty() {
+        let mut ov_dns_direct_d: Vec<String> = Vec::new();
+        let mut ov_dns_direct_s: Vec<String> = Vec::new();
+        let mut ov_dns_direct_k: Vec<String> = Vec::new();
+        let mut ov_dns_proxy_d: Vec<String> = Vec::new();
+        let mut ov_dns_proxy_s: Vec<String> = Vec::new();
+        let mut ov_dns_proxy_k: Vec<String> = Vec::new();
+        for ov in &remote_overrides {
+            match (ov.a.as_str(), ov.t.as_str()) {
+                ("direct", "domain") => ov_dns_direct_d.push(ov.v.clone()),
+                ("direct", "domain_suffix") => ov_dns_direct_s.push(ov.v.clone()),
+                ("direct", "domain_keyword") => ov_dns_direct_k.push(ov.v.clone()),
+                ("proxy", "domain") => ov_dns_proxy_d.push(ov.v.clone()),
+                ("proxy", "domain_suffix") => ov_dns_proxy_s.push(ov.v.clone()),
+                ("proxy", "domain_keyword") => ov_dns_proxy_k.push(ov.v.clone()),
+                _ => {}
+            }
+        }
+        if !ov_dns_proxy_d.is_empty() {
+            dns_rules.push(json!({ "domain": ov_dns_proxy_d, "server": "dns-remote" }));
+        }
+        if !ov_dns_proxy_s.is_empty() {
+            dns_rules.push(json!({ "domain_suffix": ov_dns_proxy_s, "server": "dns-remote" }));
+        }
+        if !ov_dns_proxy_k.is_empty() {
+            dns_rules.push(json!({ "domain_keyword": ov_dns_proxy_k, "server": "dns-remote" }));
+        }
+        if !ov_dns_direct_d.is_empty() {
+            dns_rules.push(json!({ "domain": ov_dns_direct_d, "server": "dns-direct" }));
+        }
+        if !ov_dns_direct_s.is_empty() {
+            dns_rules.push(json!({ "domain_suffix": ov_dns_direct_s, "server": "dns-direct" }));
+        }
+        if !ov_dns_direct_k.is_empty() {
+            dns_rules.push(json!({ "domain_keyword": ov_dns_direct_k, "server": "dns-direct" }));
+        }
+    }
     dns_rules.push(json!({
         "domain_suffix": CN_DIRECT_DOMAIN_SUFFIXES,
         "server": "dns-direct"
@@ -2887,6 +2927,41 @@ pub fn build(
     let main_proxy_target = prism_proxy_tag
         .clone()
         .unwrap_or_else(|| rule_final.clone());
+    // 运营手动录入热补丁路由规则（经 Ed25519 验签，位于用户自定义规则与 global 之后、内置大表之前）：
+    if !remote_overrides.is_empty() {
+        let mut by_key: Vec<(&str, &str, Vec<String>)> = Vec::new();
+        for ov in &remote_overrides {
+            let outbound = match ov.a.as_str() {
+                "direct" => "direct",
+                "reject" => "block",
+                "proxy" => main_proxy_target.as_str(),
+                _ => continue,
+            };
+            let field = match ov.t.as_str() {
+                "domain" => "domain",
+                "domain_suffix" => "domain_suffix",
+                "domain_keyword" => "domain_keyword",
+                "ip_cidr" => "ip_cidr",
+                _ => continue,
+            };
+            if let Some(slot) = by_key.iter_mut().find(|(f, o, _)| *f == field && *o == outbound) {
+                slot.2.push(ov.v.clone());
+            } else {
+                by_key.push((field, outbound, vec![ov.v.clone()]));
+            }
+        }
+        // 域名类先于 IP 类，防止污染 IP 抢先命中
+        for (field, outbound, values) in by_key.iter().filter(|(f, _, _)| *f != "ip_cidr") {
+            if settings.block_quic && *outbound == main_proxy_target.as_str() && *outbound != "direct" {
+                final_rules.push(json!({ *field: values, "network": "tcp", "outbound": outbound }));
+            } else {
+                final_rules.push(json!({ *field: values, "outbound": outbound }));
+            }
+        }
+        for (field, outbound, values) in by_key.iter().filter(|(f, _, _)| *f == "ip_cidr") {
+            final_rules.push(json!({ *field: values, "outbound": outbound }));
+        }
+    }
     final_rules.push(json!({ "geosite": "category-ads-all", "outbound": "block" }));
     final_rules.push(json!({ "geosite": "private", "outbound": "direct" }));
     // ③ 【APP76 任务1.2】海外核心代理域名强制优先走 Proxy——放在大陆直连规则

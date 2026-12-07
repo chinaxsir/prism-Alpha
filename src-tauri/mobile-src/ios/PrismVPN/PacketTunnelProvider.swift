@@ -984,7 +984,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     FileManager.default.createFile(atPath: u.path, contents: nil)
                 }
 
-                let currentPhy = findActivePhysicalInterface()
+                let currentPhy = phy
                 self.activeBoundInterface = currentPhy.name
                 self.activeBoundIPv4 = currentPhy.ipv4
                 let sanitizedConfig = self.sanitizeConfigForExtension(
@@ -995,11 +995,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
                 // 预解析与网卡取值都在 PrismVPNStart（内部才 setTunnelNetworkSettings）
                 // 之前完成，保证 WireGuard 服务器 IP 落地时 UDP 会话仍绑定物理网卡
-
-                // 【APP10 任务2.2】GoLan-Ext 实况日志：把扩展进程内真实生效的
-                // go-lan-home 参数（server/local/路由网段）写入 App Group
-                // vpn_trace.log，用户可在运行日志界面直接确认扩展侧配置。
-                self.writeGoLanExtLog(sanitizedConfig)
 
                 let callbacks = prism_vpn_cbs(
                     open_tun: prismOpenTun,
@@ -1034,13 +1029,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.stateLock.unlock()
 
                 self.writeHeartbeat("running(\(currentPhy.name))")
-                // 【APP-4 任务5】隧道启动 1 秒后向内网网关发轻量探测，
-                // 触发 WireGuard 首次握手（wg-easy 面板即时在线/流量）
-                self.scheduleGoLanWarmup(sanitizedConfig: sanitizedConfig)
+                // 关键路径完成：立即回调系统通知已连接，日志摘要与 Go Lan 首次握手异步后置执行，
+                // 消除启动主链路中对完整 JSON 的两次冗余反序列化。
                 DispatchQueue.main.async {
                     self.startHeartbeatTimer()
                     self.startConfigWatchTimer()
                     completionHandler(nil)
+                }
+                self.vpnQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.writeGoLanExtLog(sanitizedConfig)
+                    self.scheduleGoLanWarmup(sanitizedConfig: sanitizedConfig)
                 }
             } catch {
                 self.failStart(code: 2, message: error.localizedDescription, completionHandler: completionHandler)
@@ -2120,8 +2119,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func resolveHostToIP(_ host: String, workDir: URL? = nil) -> String? {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
-        if let directIP = queryDirectUdpDnsA(trimmed, server: "223.5.5.5", timeoutMs: 400)
-            ?? queryDirectUdpDnsA(trimmed, server: "119.29.29.29", timeoutMs: 400) {
+        if let directIP = queryDirectUdpDnsA(trimmed, server: "223.5.5.5", timeoutMs: 250)
+            ?? queryDirectUdpDnsA(trimmed, server: "119.29.29.29", timeoutMs: 250) {
             if let dir = workDir {
                 saveCachedDdnsIP(trimmed, ip: directIP, workDir: dir)
             }
@@ -2133,7 +2132,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             box.value = self.resolveHostToIPInner(trimmed)
             sem.signal()
         }
-        let waitRet = sem.wait(timeout: .now() + 0.5)
+        let waitRet = sem.wait(timeout: .now() + 0.35)
         if waitRet != .timedOut, let resolved = box.value, !resolved.isEmpty {
             if let dir = workDir, isRoutableIPv4String(resolved) {
                 saveCachedDdnsIP(trimmed, ip: resolved, workDir: dir)
