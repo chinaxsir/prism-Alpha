@@ -972,29 +972,30 @@ async fn udp_dns_a_probe(server: SocketAddr, domain: &str) -> Result<(Ipv4Addr, 
     let started = Instant::now();
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
-        .map_err(|e| format!("UDP 绑定失败: {e}"))?;
+        .map_err(|_| "本地网络暂不可用".to_string())?;
     let txid = (now_unix() & 0xffff) as u16 ^ 0x5a3c;
     let pkt = build_dns_a_packet(domain, txid);
     sock.send_to(&pkt, server)
         .await
-        .map_err(|e| format!("发送 DNS 查询失败: {e}"))?;
+        .map_err(|_| "解析请求发送失败".to_string())?;
     let mut buf = [0u8; 512];
     let recv = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
         .await
-        .map_err(|_| "DNS 响应超时".to_string())?
-        .map_err(|e| format!("接收 DNS 应答失败: {e}"))?;
+        .map_err(|_| "解析响应超时".to_string())?
+        .map_err(|_| "解析响应接收失败".to_string())?;
     let ip = parse_first_dns_a(&buf[..recv.0], txid)
-        .ok_or_else(|| "未返回有效 IPv4 记录".to_string())?;
+        .ok_or_else(|| "未返回有效地址记录".to_string())?;
     Ok((ip, started.elapsed().as_millis() as u64))
 }
 
 async fn probe_cn_direct() -> DiagProbeItem {
+    // 商业中立多源国内直连探针：
+    // 1) Apple 中国大陆边缘（全国三网低延迟、中立无厂商违和感、仅 70 字节）；
+    // 2) 百度 / 腾讯国内多线 BGP 轻量兜底，避免单源波动造成误报。
     let targets = [
-        ("connect.rom.miui.com", "https://connect.rom.miui.com/generate_204"),
-        (
-            "connectivitycheck.platform.hicloud.com",
-            "http://connectivitycheck.platform.hicloud.com/generate_204",
-        ),
+        ("captive.apple.com", "http://captive.apple.com/hotspot-detect.html"),
+        ("www.baidu.com", "https://www.baidu.com/favicon.ico"),
+        ("www.qq.com", "https://www.qq.com/favicon.ico"),
     ];
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -1006,15 +1007,15 @@ async fn probe_cn_direct() -> DiagProbeItem {
             ok: false,
             status: "failed".into(),
             latency_ms: None,
-            target: targets[0].0.into(),
-            detail: "无法初始化直连探测客户端".into(),
+            target: "CN Direct".into(),
+            detail: "直连检测暂不可用".into(),
         };
     };
 
     let mut last_err = String::new();
     for (label, url) in targets {
         let started = Instant::now();
-        match client.get(url).send().await {
+        match client.head(url).send().await {
             Ok(resp) if resp.status().as_u16() < 400 => {
                 let ms = started.elapsed().as_millis() as u64;
                 return DiagProbeItem {
@@ -1022,7 +1023,7 @@ async fn probe_cn_direct() -> DiagProbeItem {
                     status: if ms > 600 { "slow" } else { "ok" }.into(),
                     latency_ms: Some(ms),
                     target: label.into(),
-                    detail: format!("HTTP {} · 直连畅通", resp.status().as_u16()),
+                    detail: format!("HTTP {} · 国内直连畅通", resp.status().as_u16()),
                 };
             }
             Ok(resp) => {
@@ -1138,7 +1139,7 @@ async fn probe_doh_google(running: bool, mixed_port: u16) -> (DiagProbeItem, Opt
                 status: "failed".into(),
                 latency_ms: None,
                 target: "DoH 8.8.8.8".into(),
-                detail: "加密 DNS 客户端初始化失败".into(),
+                detail: "安全 DNS 客户端初始化失败".into(),
             },
             None,
         );
@@ -1169,7 +1170,7 @@ async fn probe_doh_google(running: bool, mixed_port: u16) -> (DiagProbeItem, Opt
                 });
             let detail = match &ip {
                 Some(addr) => format!("解析正常 ({addr})"),
-                None => "加密 DNS 连通正常".to_string(),
+                None => "海外 DoH 连通正常".to_string(),
             };
             (
                 DiagProbeItem {
@@ -1199,11 +1200,11 @@ async fn probe_doh_google(running: bool, mixed_port: u16) -> (DiagProbeItem, Opt
                 latency_ms: None,
                 target: "DoH 8.8.8.8".into(),
                 detail: if !running {
-                    "未连接代理，海外加密 DNS 暂不可直连".to_string()
+                    "未连接代理，海外 DoH 暂不可直连".to_string()
                 } else if e.is_timeout() {
-                    "加密 DNS 响应超时".to_string()
+                    "海外 DoH 响应超时".to_string()
                 } else {
-                    "加密 DNS 请求失败".to_string()
+                    "海外 DoH 请求失败".to_string()
                 },
             },
             None,
@@ -1259,9 +1260,9 @@ pub async fn run_network_diagnostics(
             direct_sample_ip: direct_google_ip,
             doh_sample_ip: doh_google_ip,
             detail: if isp_polluted {
-                "本地运营商 DNS 存在海外解析偏差，已由 Prism 远程加密 DoH 隔离防护".into()
+                "本地运营商 DNS 存在海外解析偏差，已由 Prism 远程安全 DoH 隔离防护".into()
             } else {
-                "国内外 DNS 分流隔离正常，海外域名全程走加密 DoH 无泄漏".into()
+                "国内外 DNS 分流隔离正常，海外域名全程走安全 DoH 无泄漏".into()
             },
         }
     } else if !running {
@@ -1270,7 +1271,7 @@ pub async fn run_network_diagnostics(
             status: "unverified".into(),
             direct_sample_ip: direct_google_ip,
             doh_sample_ip: doh_google_ip,
-            detail: "代理内核未启动，启动连接后将自动启用国内直连 + 海外加密 DoH 分离防护".into(),
+            detail: "代理内核未启动，启动连接后将自动启用国内直连 + 海外 DoH 分离防护".into(),
         }
     } else {
         DnsLeakReport {
@@ -1278,7 +1279,7 @@ pub async fn run_network_diagnostics(
             status: "warning".into(),
             direct_sample_ip: direct_google_ip,
             doh_sample_ip: doh_google_ip,
-            detail: "远程加密 DoH 探测未通过，请检查当前代理节点连通性".into(),
+            detail: "远程 DoH 探测未通过，请检查当前代理节点连通性".into(),
         }
     };
 

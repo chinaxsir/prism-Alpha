@@ -204,6 +204,13 @@ pub fn run() {
                 }
             });
 
+            // Pro / 买断云端配置单次低功耗启动对账（延迟 25 秒待授权校验就绪，无定时轮询）
+            let cloud_sync_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                core::backup::startup_auto_sync(cloud_sync_handle).await;
+            });
+
             // 授权到期实时巡检（每 10 秒一次纯内存整数比较）+ 运行期反调试完整性复核（前台每 30 秒）：
             // 无论是否联网，跨过 expires_at、时钟回拨或运行时被附加调试/注入，立即终止全部 Pro 功能并通知前端。
             let expiry_handle = app.handle().clone();
@@ -436,6 +443,11 @@ pub fn run() {
             ipc::commands::export_encrypted_backup,
             ipc::commands::inspect_encrypted_backup,
             ipc::commands::import_encrypted_backup,
+            ipc::commands::get_cloud_backup_status,
+            ipc::commands::set_cloud_backup_auto_sync,
+            ipc::commands::push_cloud_backup_now,
+            ipc::commands::restore_cloud_backup,
+            ipc::commands::delete_cloud_backup,
             ipc::commands::take_pending_quick_action,
         ])
         .build(tauri::generate_context!())

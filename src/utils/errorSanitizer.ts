@@ -90,8 +90,12 @@ const TECH_SIGNATURES = [
   ".swift:",
   ".go:",
   ".ts:",
+  ".tsx:",
+  ".kt:",
   "panicked",
   "backtrace",
+  "stacktrace",
+  "unwrap()",
   "nserror",
   "nevn",
   "domain=",
@@ -109,9 +113,27 @@ const TECH_SIGNATURES = [
   "/users/",
   "c:\\",
   "d:\\",
+  "aes-256",
+  "aes_gcm",
+  "aes256",
+  "sha-256",
+  "sha256",
+  "ed25519",
+  "pbkdf2",
+  "kdf",
+  "ciphertext",
+  "sqlite",
+  "sql error",
+  "serde_json",
+  "reqwest::",
+  "tokio::",
+  "work_dir",
+  "geo-meta",
+  "license.dat",
+  "keychain",
 ];
 
-const TECH_ZH = ["源码", "堆栈"];
+const TECH_ZH = ["源码", "堆栈", "盐值", "密文", "随机向量", "密钥派生", "数据表", "落盘路径"];
 
 const GENERIC = {
   zh: {

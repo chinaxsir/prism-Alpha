@@ -253,8 +253,9 @@ fn log_sync_err(context: &str, e: SyncError) {
     }
 }
 
-/// 本地添加订阅后上报云端（静默；成功后把镜像更新为服务端返回的 link）
+/// 本地添加订阅后上报云端（静默；成功后把镜像更新为服务端返回的 link，并触发低功耗云端配置自动备份）
 pub async fn push_link(app: &AppHandle, url: &str, name: Option<String>) {
+    super::backup::schedule_auto_backup(app.clone());
     let state = app.state::<AppState>();
     let Some((key, email)) = sync_eligible(&state) else {
         return;
@@ -279,8 +280,9 @@ pub async fn push_link(app: &AppHandle, url: &str, name: Option<String>) {
     });
 }
 
-/// 本地删除订阅后上报云端（静默；成功后从镜像移除）
+/// 本地删除订阅后上报云端（静默；成功后从镜像移除，并触发低功耗云端配置自动备份）
 pub async fn push_delete(app: &AppHandle, url: &str) {
+    super::backup::schedule_auto_backup(app.clone());
     let state = app.state::<AppState>();
     let Some((key, email)) = sync_eligible(&state) else {
         return;

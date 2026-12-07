@@ -4786,7 +4786,8 @@ pub async fn save_custom_rules(
         );
     }
     crate::core::store::save_custom_rules(&state.data_dir, &filtered)
-        .map_err(|e| format!("保存自定义规则失败: {e}"))?;
+        .map_err(|_| "保存自定义规则失败，请稍后重试".to_string())?;
+    crate::core::backup::schedule_auto_backup(app.clone());
     if *state.status.read() == CoreStatus::Running {
         reload_running_core(&app, &state).await?;
         // 【APP55 任务5】规则变更属于 Rule 类别，不能混入内核日志
@@ -6876,6 +6877,7 @@ pub async fn save_go_lan_settings(
             }
         });
     }
+    crate::core::backup::schedule_auto_backup(app.clone());
     Ok(warnings)
 }
 
@@ -7306,6 +7308,7 @@ pub async fn save_go_cus_settings(
             }
         });
     }
+    crate::core::backup::schedule_auto_backup(app.clone());
     Ok(())
 }
 
@@ -7645,16 +7648,17 @@ pub async fn set_subscription_group(
         &url,
         group.as_deref(),
     )
-    .map_err(|e| format!("保存订阅分组失败: {e}"))?;
+    .map_err(|_| "保存订阅分组失败，请稍后重试".to_string())?;
     if !found {
         return Err("订阅记录不存在".into());
     }
     use tauri::Emitter;
     let _ = app.emit("subscriptions://changed", ());
+    crate::core::backup::schedule_auto_backup(app);
     Ok(())
 }
 
-/// 查询当前本地路由规则库（GeoIP / GeoSite）状态
+/// 查询当前本地路由规则库状态
 #[tauri::command]
 pub async fn get_geo_db_status(
     state: State<'_, AppState>,
@@ -7662,7 +7666,7 @@ pub async fn get_geo_db_status(
     let dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || crate::core::geo_updater::get_status(&dir))
         .await
-        .map_err(|e| format!("读取路由规则库状态失败: {e}"))
+        .map_err(|_| "读取路由规则库状态失败，请稍后重试".to_string())
 }
 
 /// 在线拉取并校验最新路由规则库（GeoIP / GeoSite），变更且内核运行中时自动热重载
@@ -7777,7 +7781,7 @@ pub fn cancel_desktop_update() {
     crate::core::updater::request_cancel();
 }
 
-/// 导出加密配置备份（AES-256-GCM，`.prismbak`）
+/// 导出本地配置备份文件
 #[tauri::command]
 pub async fn export_encrypted_backup(
     passphrase: String,
@@ -7799,11 +7803,11 @@ pub async fn export_encrypted_backup(
         )
     })
     .await
-    .map_err(|e| format!("备份线程异常: {e}"))?
+    .map_err(|_| "生成备份失败，请稍后重试".to_string())?
     .map_err(|e| e.to_string())
 }
 
-/// 校验并预览加密备份文件包含的条目数量（只读，不修改本地配置）
+/// 校验并预览本地备份文件包含的条目数量（只读，不修改本地配置）
 #[tauri::command]
 pub async fn inspect_encrypted_backup(
     content: String,
@@ -7811,11 +7815,11 @@ pub async fn inspect_encrypted_backup(
 ) -> Result<crate::core::backup::BackupInspectResult, String> {
     tokio::task::spawn_blocking(move || crate::core::backup::inspect_backup(&content, &passphrase))
         .await
-        .map_err(|e| format!("解析备份线程异常: {e}"))?
+        .map_err(|_| "校验备份失败，请稍后重试".to_string())?
         .map_err(|e| e.to_string())
 }
 
-/// 导入恢复加密配置备份（mode: "merge" | "replace"）
+/// 导入恢复本地配置备份（mode: "merge" | "replace"）
 #[tauri::command]
 pub async fn import_encrypted_backup(
     content: String,
@@ -7846,7 +7850,7 @@ pub async fn import_encrypted_backup(
         Ok::<_, anyhow::Error>((res, settings, go_lan, go_cus))
     })
     .await
-    .map_err(|e| format!("恢复备份线程异常: {e}"))?
+    .map_err(|_| "恢复配置失败，请稍后重试".to_string())?
     .map_err(|e| e.to_string())?;
 
     *state.settings.write() = next_settings.clone();
@@ -7863,10 +7867,12 @@ pub async fn import_encrypted_backup(
         let _ = restart_core(&app, state.inner()).await;
     }
 
+    crate::core::backup::schedule_auto_backup(app);
+
     crate::core::logger::info(
         crate::core::logger::MOD_RULE,
         format!(
-            "已从加密备份恢复配置：订阅 {} 条，自定义规则 {} 条，Go Lan {} 组，Go Cus {} 个模块",
+            "已从备份恢复配置：订阅 {} 条，自定义规则 {} 条，Go Lan {} 组，Go Cus {} 个模块",
             result.subscriptions_imported,
             result.custom_rules_imported,
             result.go_lan_profiles_imported,
@@ -7874,6 +7880,77 @@ pub async fn import_encrypted_backup(
         ),
     );
     Ok(result)
+}
+
+/// 查询当前账号的云端配置自动备份与同步状态（仅 Pro / 买断会员具备同步权益）
+#[tauri::command]
+pub async fn get_cloud_backup_status(
+    state: State<'_, AppState>,
+) -> Result<crate::core::backup::CloudBackupStatus, String> {
+    crate::core::backup::get_cloud_status(&state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 切换云端自动备份开关（开启时若具备 Pro/买断权益则触发一次低功耗防抖同步）
+#[tauri::command]
+pub async fn set_cloud_backup_auto_sync(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    if enabled && crate::core::backup::cloud_sync_credentials(&state).is_none() {
+        return Err("云端自动备份与同步为 Pro 及买断会员专属权益".into());
+    }
+    let next = {
+        let mut s = state.settings.write();
+        s.cloud_backup_auto_sync = enabled;
+        s.clone()
+    };
+    crate::core::store::save_settings(&state.data_dir, &next)
+        .map_err(|_| "保存设置失败，请稍后重试".to_string())?;
+    use tauri::Emitter;
+    let _ = app.emit("settings://updated", next);
+    if enabled {
+        crate::core::backup::schedule_auto_backup(app);
+    }
+    Ok(enabled)
+}
+
+/// 立即将当前配置备份至云端（Pro / 买断专属）
+#[tauri::command]
+pub async fn push_cloud_backup_now(
+    sections: crate::core::backup::BackupSections,
+    state: State<'_, AppState>,
+) -> Result<crate::core::backup::CloudPushResult, String> {
+    crate::core::backup::push_cloud_backup(&state, "manual", &sections)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 从云端拉取并同步配置至本机（Pro / 买断专属，支持 merge / replace）
+#[tauri::command]
+pub async fn restore_cloud_backup(
+    mode: String,
+    sections: crate::core::backup::BackupSections,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::core::backup::BackupImportResult, String> {
+    let result = crate::core::backup::restore_cloud_backup(&app, &state, &mode, &sections)
+        .await
+        .map_err(|e| e.to_string())?;
+    if result.needs_core_restart && *state.status.read() == CoreStatus::Running {
+        let _ = restart_core(&app, state.inner()).await;
+    }
+    Ok(result)
+}
+
+/// 清除当前账号在云端的配置快照
+#[tauri::command]
+pub async fn delete_cloud_backup(state: State<'_, AppState>) -> Result<(), String> {
+    crate::core::backup::delete_cloud_backup(&state)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 移动端系统快捷入口（Android 通知栏磁贴 / App Shortcuts / iOS 主屏长按 / `prism://` URL）待执行动作槽

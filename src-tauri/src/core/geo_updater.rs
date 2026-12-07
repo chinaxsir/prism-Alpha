@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -45,6 +45,9 @@ pub struct GeoDbMeta {
     /// 写入该元数据时的应用版本号
     #[serde(default)]
     pub app_version: String,
+    /// 规则库版本标签（如 2026.12.07 或内置版本号）
+    #[serde(default)]
+    pub version: String,
     /// 最后更新 Unix 秒时间戳
     #[serde(default)]
     pub updated_at: i64,
@@ -81,6 +84,7 @@ pub struct GeoDbStatus {
     pub format: String,
     pub source: String,
     pub app_version: String,
+    pub version: String,
     pub updated_at: i64,
     pub geoip: GeoDbFileInfo,
     pub geosite: GeoDbFileInfo,
@@ -187,6 +191,7 @@ pub fn record_bundled_provision(work_dir: &Path, current_app_version: &str) {
         format: "db".to_string(),
         source: "bundled".to_string(),
         app_version: current_app_version.to_string(),
+        version: format!("v{current_app_version}"),
         updated_at,
         geoip_sha256: geoip_hash,
         geosite_sha256: geosite_hash,
@@ -196,40 +201,34 @@ pub fn record_bundled_provision(work_dir: &Path, current_app_version: &str) {
 
 /// 校验下载的 `geoip.db` 完整性（拒绝空包、超大包、HTML 网页错误、缺 MMDB 标记的损坏包）
 pub fn validate_geoip_bytes(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < MIN_GEOIP_BYTES {
-        return Err(anyhow!("规则数据库（GeoIP）体积异常，已取消替换"));
-    }
-    if bytes.len() > MAX_GEO_DB_BYTES {
-        return Err(anyhow!("规则数据库（GeoIP）超出大小上限，已取消替换"));
+    if bytes.len() < MIN_GEOIP_BYTES || bytes.len() > MAX_GEO_DB_BYTES {
+        return Err(anyhow!("规则库校验未通过，已保持当前版本"));
     }
     let head = std::str::from_utf8(&bytes[..bytes.len().min(32)])
         .unwrap_or("")
         .trim_start();
     if head.starts_with('<') || head.starts_with('{') {
-        return Err(anyhow!("规则数据库（GeoIP）返回非二进制内容，已取消替换"));
+        return Err(anyhow!("规则库更新源返回异常，请稍后重试"));
     }
     let has_marker = bytes
         .windows(MMDB_METADATA_MARKER.len())
         .any(|w| w == MMDB_METADATA_MARKER);
     if !has_marker {
-        return Err(anyhow!("规则数据库（GeoIP）格式签名校验未通过，已取消替换"));
+        return Err(anyhow!("规则库完整性校验未通过，已保持当前版本"));
     }
     Ok(())
 }
 
 /// 校验下载的 `geosite.db` 完整性（拒绝空包、超大包、HTML/JSON 错误页）
 pub fn validate_geosite_bytes(bytes: &[u8]) -> Result<()> {
-    if bytes.len() < MIN_GEOSITE_BYTES {
-        return Err(anyhow!("规则数据库（GeoSite）体积异常，已取消替换"));
-    }
-    if bytes.len() > MAX_GEO_DB_BYTES {
-        return Err(anyhow!("规则数据库（GeoSite）超出大小上限，已取消替换"));
+    if bytes.len() < MIN_GEOSITE_BYTES || bytes.len() > MAX_GEO_DB_BYTES {
+        return Err(anyhow!("规则库校验未通过，已保持当前版本"));
     }
     let head = std::str::from_utf8(&bytes[..bytes.len().min(32)])
         .unwrap_or("")
         .trim_start();
     if head.starts_with('<') || head.starts_with('{') {
-        return Err(anyhow!("规则数据库（GeoSite）返回非二进制内容，已取消替换"));
+        return Err(anyhow!("规则库更新源返回异常，请稍后重试"));
     }
     Ok(())
 }
@@ -268,6 +267,7 @@ pub fn get_status(data_dir: &Path) -> GeoDbStatus {
         format: "db".to_string(),
         source: "bundled".to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        version: format!("v{}", env!("CARGO_PKG_VERSION")),
         updated_at: 0,
         geoip_sha256: String::new(),
         geosite_sha256: String::new(),
@@ -279,14 +279,21 @@ pub fn get_status(data_dir: &Path) -> GeoDbStatus {
     } else {
         geoip.updated_at.max(geosite.updated_at)
     };
+    let app_ver = if meta.app_version.is_empty() {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        meta.app_version
+    };
+    let version = if !meta.version.is_empty() {
+        meta.version
+    } else {
+        format!("v{app_ver}")
+    };
     GeoDbStatus {
         format: meta.format,
         source: meta.source,
-        app_version: if meta.app_version.is_empty() {
-            env!("CARGO_PKG_VERSION").to_string()
-        } else {
-            meta.app_version
-        },
+        app_version: app_ver,
+        version,
         updated_at,
         geoip,
         geosite,
@@ -308,22 +315,34 @@ pub fn is_auto_update_due(data_dir: &Path) -> bool {
     age_secs >= i64::from(AUTO_UPDATE_INTERVAL_DAYS) * 86_400
 }
 
-fn candidate_geo_urls(official: &str) -> Vec<String> {
+fn candidate_geo_urls(primary_edge: &str, upstream: &str) -> Vec<String> {
     vec![
-        official.to_string(),
-        format!("https://ghfast.top/{official}"),
-        format!("https://gh-proxy.com/{official}"),
+        primary_edge.to_string(),
+        upstream.to_string(),
+        format!("https://ghfast.top/{upstream}"),
+        format!("https://gh-proxy.com/{upstream}"),
     ]
 }
 
 async fn fetch_validated_db(
-    official_url: &str,
+    primary_edge_url: &str,
+    upstream_url: &str,
     proxy_port: Option<u16>,
     validator: fn(&[u8]) -> Result<()>,
-) -> Result<Vec<u8>> {
-    let urls = candidate_geo_urls(official_url);
-    let mut clients: Vec<reqwest::Client> = Vec::new();
+) -> Result<(Vec<u8>, Option<String>)> {
+    let urls = candidate_geo_urls(primary_edge_url, upstream_url);
+    let mut clients: Vec<(bool, reqwest::Client)> = Vec::new();
 
+    // 优先直连 Prism 官网边缘（国内三网免代理秒下），代理运行时补充代理通道兜底
+    if let Ok(c) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(35))
+        .user_agent(format!("Prism/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        clients.push((false, c));
+    }
     if let Some(port) = proxy_port {
         if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
             if let Ok(c) = reqwest::Client::builder()
@@ -333,45 +352,44 @@ async fn fetch_validated_db(
                 .user_agent(format!("Prism/{}", env!("CARGO_PKG_VERSION")))
                 .build()
             {
-                clients.push(c);
+                clients.push((true, c));
             }
         }
     }
-    if let Ok(c) = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(35))
-        .user_agent(format!("Prism/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        clients.push(c);
-    }
 
     let mut last_err: Option<anyhow::Error> = None;
-    for (ci, client) in clients.iter().enumerate() {
-        // 经本地代理时仅试官方主源即可；直连时尝试官方源与加速镜像
-        let iter_urls: &[String] = if proxy_port.is_some() && ci == 0 {
-            &urls[..1]
+    for (via_proxy, client) in &clients {
+        // 直连优先试官网自建边缘 + 镜像；代理优先试官网边缘 + 官方上游
+        let iter_urls: Vec<&String> = if *via_proxy {
+            urls.iter().take(2).collect()
         } else {
-            &urls[..]
+            urls.iter().collect()
         };
         for url in iter_urls {
-            match client.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => {
-                        if let Err(e) = validator(&bytes) {
-                            last_err = Some(e);
-                            continue;
+            match client.get(url.as_str()).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let remote_ver = resp
+                        .headers()
+                        .get("x-prism-geo-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    match resp.bytes().await {
+                        Ok(bytes) => {
+                            if let Err(e) = validator(&bytes) {
+                                last_err = Some(e);
+                                continue;
+                            }
+                            return Ok((bytes.to_vec(), remote_ver));
                         }
-                        return Ok(bytes.to_vec());
+                        Err(_) => last_err = Some(anyhow!("规则库下载中断，请稍后重试")),
                     }
-                    Err(e) => last_err = Some(anyhow!("下载读取中断: {e}")),
-                },
-                Ok(resp) => {
-                    last_err = Some(anyhow!("远端返回 HTTP {}", resp.status().as_u16()));
                 }
-                Err(e) => {
-                    last_err = Some(anyhow!("网络连接失败: {e}"));
+                Ok(_) => {
+                    last_err = Some(anyhow!("规则库更新服务暂时不可用，请稍后重试"));
+                }
+                Err(_) => {
+                    last_err = Some(anyhow!("无法连接规则库更新服务，请检查网络后重试"));
                 }
             }
         }
@@ -379,29 +397,31 @@ async fn fetch_validated_db(
     Err(last_err.unwrap_or_else(|| anyhow!("路由规则库更新源暂不可达，请稍后重试")))
 }
 
-/// 在线拉取最新 GeoIP / GeoSite 规则数据库并原子替换
+/// 在线拉取最新路由规则数据库并原子替换（优先 Prism 官网边缘分发，上游自动兜底）
 pub async fn update_online(
     data_dir: &Path,
     proxy_port: Option<u16>,
 ) -> Result<(bool, bool, GeoDbStatus)> {
     let work_dir = kernel_work_dir(data_dir);
-    std::fs::create_dir_all(&work_dir).context("创建规则库目录失败")?;
+    std::fs::create_dir_all(&work_dir).map_err(|_| anyhow!("规则库目录不可写，请检查权限"))?;
 
-    let geoip_url = crate::obf!(
+    let edge_geoip = crate::obf!("https://prism.sarl/api/geo/geoip.db");
+    let edge_geosite = crate::obf!("https://prism.sarl/api/geo/geosite.db");
+    let up_geoip = crate::obf!(
         "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db"
     );
-    let geosite_url = crate::obf!(
+    let up_geosite = crate::obf!(
         "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db"
     );
 
-    logger::info(logger::MOD_RULE, "开始检查并拉取最新路由规则数据库（GeoIP / GeoSite）");
+    logger::info(logger::MOD_RULE, "开始检查并同步最新路由规则库");
 
     let (geoip_res, geosite_res) = tokio::join!(
-        fetch_validated_db(&geoip_url, proxy_port, validate_geoip_bytes),
-        fetch_validated_db(&geosite_url, proxy_port, validate_geosite_bytes),
+        fetch_validated_db(&edge_geoip, &up_geoip, proxy_port, validate_geoip_bytes),
+        fetch_validated_db(&edge_geosite, &up_geosite, proxy_port, validate_geosite_bytes),
     );
-    let geoip_bytes = geoip_res?;
-    let geosite_bytes = geosite_res?;
+    let (geoip_bytes, geoip_ver) = geoip_res?;
+    let (geosite_bytes, geosite_ver) = geosite_res?;
 
     let new_geoip_hash = sha256_hex(&geoip_bytes);
     let new_geosite_hash = sha256_hex(&geosite_bytes);
@@ -418,37 +438,59 @@ pub async fn update_online(
 
     if geoip_changed {
         store::atomic_write(&work_dir.join("geoip.db"), &geoip_bytes)
-            .context("原子写入 GeoIP 规则库失败")?;
+            .map_err(|_| anyhow!("更新规则库失败，请稍后重试"))?;
     }
     if geosite_changed {
         store::atomic_write(&work_dir.join("geosite.db"), &geosite_bytes)
-            .context("原子写入 GeoSite 规则库失败")?;
+            .map_err(|_| anyhow!("更新规则库失败，请稍后重试"))?;
     }
 
+    let now = now_unix();
+    let version_tag = geoip_ver
+        .or(geosite_ver)
+        .unwrap_or_else(|| format_utc_date_dot(now));
     let meta = GeoDbMeta {
         schema_version: 1,
         format: "db".to_string(),
         source: "online".to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        updated_at: now_unix(),
+        version: version_tag,
+        updated_at: now,
         geoip_sha256: new_geoip_hash,
         geosite_sha256: new_geosite_hash,
     };
-    write_meta(&work_dir, &meta).context("写入规则库版本元数据失败")?;
+    write_meta(&work_dir, &meta).map_err(|_| anyhow!("保存规则库状态失败"))?;
 
     let status = get_status(data_dir);
     logger::info(
         logger::MOD_RULE,
         format!(
-            "路由规则数据库校验完成：GeoIP={}（{} KB），GeoSite={}（{} KB）",
-            if geoip_changed { "已更新" } else { "已是最新" },
-            status.geoip.bytes / 1024,
-            if geosite_changed { "已更新" } else { "已是最新" },
-            status.geosite.bytes / 1024,
+            "路由规则库校验完成：{}（版本 {}）",
+            if geoip_changed || geosite_changed {
+                "已更新至最新"
+            } else {
+                "已是最新"
+            },
+            status.version,
         ),
     );
 
     Ok((geoip_changed, geosite_changed, status))
+}
+
+fn format_utc_date_dot(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}.{m:02}.{d:02}")
 }
 
 #[cfg(test)]
@@ -502,6 +544,7 @@ mod tests {
             format: "db".into(),
             source: "online".into(),
             app_version: "0.4.42".into(),
+            version: "2026.12.07".into(),
             updated_at: now_unix(),
             geoip_sha256: "abc".into(),
             geosite_sha256: "def".into(),

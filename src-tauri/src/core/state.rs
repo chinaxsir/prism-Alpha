@@ -130,6 +130,9 @@ pub struct UserSettings {
     /// 最近一次自动更新成功执行的日期（YYYY-MM-DD），用于「每天仅一次」。
     #[serde(default)]
     pub last_auto_update_subs_date: String,
+    /// Pro / 买断会员云端配置自动备份与跨设备同步开关（默认开启，仅具备云同步权益时生效）
+    #[serde(default = "default_true")]
+    pub cloud_backup_auto_sync: bool,
 }
 
 /// language / theme 等枚举字符串字段缺失时的兜底默认值
@@ -167,6 +170,7 @@ impl Default for UserSettings {
             theme: "system".to_string(),
             auto_update_subs_daily: true,
             last_auto_update_subs_date: String::new(),
+            cloud_backup_auto_sync: true,
         }
     }
 }

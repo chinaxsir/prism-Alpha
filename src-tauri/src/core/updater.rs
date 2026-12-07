@@ -259,7 +259,7 @@ pub async fn download_and_verify(
             .get(url)
             .send()
             .await
-            .map_err(|e| anyhow!("连接更新服务器失败: {e}"))?;
+            .map_err(|_| anyhow!("连接更新服务器失败，请检查网络后重试"))?;
 
         if !resp.status().is_success() {
             return Err(anyhow!(
@@ -330,10 +330,10 @@ pub async fn download_and_verify(
             }
             let chunk = match chunk_res {
                 Ok(c) => c,
-                Err(e) => {
+                Err(_) => {
                     drop(file);
                     let _ = std::fs::remove_file(&part_path);
-                    return Err(anyhow!("下载过程网络中断: {e}"));
+                    return Err(anyhow!("下载过程网络中断，请稍后重试"));
                 }
             };
             if head_buf.len() < 64 {
@@ -403,9 +403,9 @@ pub async fn download_and_verify(
                 let _ = std::fs::remove_file(&part_path);
                 logger::error(
                     logger::MOD_KERNEL,
-                    "桌面更新包 SHA-256 完整性校验不匹配，已自动删除",
+                    "桌面更新包完整性校验未通过，已自动清理",
                 );
-                return Err(anyhow!("安装包 SHA-256 完整性校验不通过，已中止安装并清理缓存"));
+                return Err(anyhow!("安装包完整性校验未通过，已中止安装并清理缓存"));
             }
             true
         } else {
@@ -428,10 +428,9 @@ pub async fn download_and_verify(
         logger::info(
             logger::MOD_KERNEL,
             format!(
-                "桌面更新包就绪：{}（{} MB，SHA-256={}…）",
+                "桌面更新包就绪：{}（{} MB）",
                 file_name,
                 downloaded / (1024 * 1024),
-                &actual_sha[..12]
             ),
         );
 

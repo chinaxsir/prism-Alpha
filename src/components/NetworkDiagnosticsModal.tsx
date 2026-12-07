@@ -26,6 +26,7 @@ import {
 } from "@/api/ipc";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 
 interface Props {
   open: boolean;
@@ -61,7 +62,7 @@ export default function NetworkDiagnosticsModal({
   onClose,
   initialTab = "health",
 }: Props) {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const [tab, setTab] = useState<"health" | "route">(initialTab);
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<NetworkDiagnosticsReport | null>(null);
@@ -80,11 +81,11 @@ export default function NetworkDiagnosticsModal({
       const res = await runNetworkDiagnostics();
       setReport(res);
     } catch (e) {
-      setDiagErr(String(e));
+      setDiagErr(sanitizeUiErrorText(e, lang));
     } finally {
       setRunning(false);
     }
-  }, []);
+  }, [lang]);
 
   useEffect(() => {
     if (!open) return;
@@ -104,12 +105,12 @@ export default function NetworkDiagnosticsModal({
       const res = await testRouteMatch(input);
       setMatchResult(res);
     } catch (e) {
-      setMatchErr(String(e));
+      setMatchErr(sanitizeUiErrorText(e, lang));
       setMatchResult(null);
     } finally {
       setMatching(false);
     }
-  }, [query]);
+  }, [query, lang]);
 
   const handleCopySummary = async () => {
     if (!report?.sanitizedSummary) return;

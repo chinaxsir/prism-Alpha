@@ -990,6 +990,7 @@ export interface GeoDbStatus {
   format: string;
   source: "bundled" | "online" | string;
   appVersion: string;
+  version: string;
   updatedAt: number;
   geoip: GeoDbFileInfo;
   geosite: GeoDbFileInfo;
@@ -1156,6 +1157,62 @@ export const importEncryptedBackup = (
     mode,
     sections,
   });
+
+// ==================== Pro / 买断云端自动备份与跨设备同步 ====================
+
+export interface CloudBackupMeta {
+  revision: number;
+  sizeBytes: number;
+  appVersion: string;
+  deviceName: string;
+  platform: string;
+  subsCount: number;
+  rulesCount: number;
+  golanCount: number;
+  gocusCount: number;
+  updatedAt: string;
+}
+
+export interface CloudBackupStatus {
+  eligible: boolean;
+  plan?: string | null;
+  alpha: boolean;
+  syncAvailable: boolean;
+  policyEnabled: boolean;
+  autoSync: boolean;
+  lastLocalSyncAt: number;
+  exists: boolean;
+  cloud?: CloudBackupMeta | null;
+}
+
+export interface CloudPushResult {
+  unchanged: boolean;
+  revision: number;
+  sizeBytes: number;
+  updatedAt: string;
+  subsCount: number;
+  rulesCount: number;
+  golanCount: number;
+  gocusCount: number;
+}
+
+export const getCloudBackupStatus = () =>
+  invoke<CloudBackupStatus>("get_cloud_backup_status");
+
+export const setCloudBackupAutoSync = (enabled: boolean) =>
+  invoke<boolean>("set_cloud_backup_auto_sync", { enabled });
+
+export const pushCloudBackupNow = (sections: BackupSections) =>
+  invoke<CloudPushResult>("push_cloud_backup_now", { sections });
+
+export const restoreCloudBackup = (
+  mode: "merge" | "replace",
+  sections: BackupSections,
+) =>
+  invoke<BackupImportResult>("restore_cloud_backup", { mode, sections });
+
+export const deleteCloudBackup = () =>
+  invoke<void>("delete_cloud_backup");
 
 // ==================== 移动端系统级快捷入口 ====================
 

@@ -133,6 +133,8 @@ export interface UserSettings {
   selectedNode?: string | null;
   /** v0.4.25：当前节点是否为用户手动指定（置顶后不再自动切换） */
   userManuallySelectedNode?: boolean;
+  /** Pro / 买断会员云端配置自动同步开关 */
+  cloudBackupAutoSync?: boolean;
 }
 
 export interface TrafficPoint {

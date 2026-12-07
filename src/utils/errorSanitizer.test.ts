@@ -43,4 +43,21 @@ describe("errorSanitizer", () => {
     expect(res.isPermissionGuide).toBe(true);
     expect(res.title).toContain("VPN");
   });
+
+  it("redacts storage, encryption, and source-code leaks strictly (Iron Rule 4)", () => {
+    for (const leak of [
+      "AES-256-GCM decrypt failed at src-tauri/src/core/backup.rs:244",
+      "SQLite constraint error on license.dat",
+      "备份盐值已损坏，无法读取密文",
+      "Ed25519 verify failed: reqwest::Error",
+    ]) {
+      expect(hasTechnicalLeak(leak)).toBe(true);
+      const out = sanitizeUiError(leak, "zh");
+      expect(out.message).not.toContain("AES");
+      expect(out.message).not.toContain("SQLite");
+      expect(out.message).not.toContain("盐值");
+      expect(out.message).not.toContain("Ed25519");
+      expect(out.message).not.toContain(".rs:");
+    }
+  });
 });

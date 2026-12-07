@@ -23,14 +23,18 @@ import {
 import {
   cancelDesktopUpdate,
   downloadDesktopUpdate,
+  getGeoDbStatus,
   getKernelInfo,
   openDownloadedUpdate,
   openExternalUrl,
   recheckAppControl,
+  updateGeoDatabases,
   type DownloadedUpdateInfo,
+  type GeoDbStatus,
   type UpdateProgressEvent,
   type VersionPolicy,
 } from "@/api/ipc";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatBytes } from "@/utils/format";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
@@ -50,6 +54,9 @@ import {
 } from "@/utils/versionPolicy";
 
 const SUPPORT_TICKET_URL = "https://prism.sarl/tickets";
+const OFFICIAL_WEBSITE_URL = "https://prism.sarl";
+const OFFICIAL_TERMS_URL = "https://prism.sarl/terms";
+const OFFICIAL_PRIVACY_URL = "https://prism.sarl/privacy";
 
 function openExternally(url: string) {
   openExternalUrl(url).catch(() => {
@@ -262,8 +269,8 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
       setDlReady(info);
       toast.success(t("appControl.downloadVerifiedToast"));
     } catch (e) {
-      const msg = String(e);
-      if (!msg.includes("已取消")) {
+      const msg = sanitizeUiErrorText(e, lang);
+      if (!String(e).includes("已取消")) {
         setDlError(msg);
       }
       setDlProgress(null);
@@ -481,7 +488,7 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
                 </span>
               </div>
               <div className="font-mono text-[10px] text-text-muted break-all">
-                {dlReady.fileName} ({formatBytes(dlReady.bytes)}) · SHA-256: {dlReady.sha256.slice(0, 16)}…
+                {dlReady.fileName} ({formatBytes(dlReady.bytes)})
               </div>
             </div>
           )}
@@ -598,7 +605,7 @@ function VersionCenterCard({
   policy: VersionPolicy | null;
   onClose: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const rechecking = useAppControlStore((s) => s.rechecking);
   const recheckError = useAppControlStore((s) => s.recheckError);
   const lastCheckedAt = useAppControlStore((s) => s.lastCheckedAt);
@@ -612,6 +619,8 @@ function VersionCenterCard({
 
   const [localVersion, setLocalVersion] = useState("");
   const [kernelVersion, setKernelVersion] = useState("");
+  const [geoStatus, setGeoStatus] = useState<GeoDbStatus | null>(null);
+  const [geoUpdating, setGeoUpdating] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -626,10 +635,33 @@ function VersionCenterCard({
         if (mounted && info?.version) setKernelVersion(info.version);
       })
       .catch(() => undefined);
+    getGeoDbStatus()
+      .then((st) => {
+        if (mounted) setGeoStatus(st);
+      })
+      .catch(() => undefined);
     return () => {
       mounted = false;
     };
   }, []);
+
+  const handleUpdateGeo = async () => {
+    if (geoUpdating) return;
+    setGeoUpdating(true);
+    try {
+      const res = await updateGeoDatabases();
+      setGeoStatus(res.status);
+      toast.success(
+        res.updated
+          ? t("settings.toolGeoDbUpdatedToast")
+          : t("settings.toolGeoDbUpToDateToast"),
+      );
+    } catch (e) {
+      toast.error(sanitizeUiErrorText(e, lang));
+    } finally {
+      setGeoUpdating(false);
+    }
+  };
 
   const { primaryUrl, notesUrl, isAlpha } = resolvePolicyDownloadTarget(policy, entitlementAlpha);
   const currentTag = formatVersionTag(localVersion || policy?.currentVersion);
@@ -735,6 +767,35 @@ function VersionCenterCard({
           </div>
         )}
 
+        {/* 路由规则库版本信息归入软件版本中心，支持原地刷新 */}
+        {geoStatus && (
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+            <span className="text-text-muted">{t("appControl.geoDbLabel")}</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-mono text-text truncate">
+                {geoStatus.source === "online"
+                  ? t("appControl.geoDbOnline", {
+                      ver:
+                        geoStatus.version ||
+                        (geoStatus.updatedAt > 0
+                          ? new Date(geoStatus.updatedAt * 1000).toLocaleDateString()
+                          : geoStatus.appVersion),
+                    })
+                  : t("appControl.geoDbBundled", { ver: geoStatus.appVersion })}
+              </span>
+              <button
+                type="button"
+                disabled={geoUpdating}
+                onClick={() => void handleUpdateGeo()}
+                title={t("settings.toolGeoDbUpdateBtn")}
+                className="rounded-md p-1 text-text-muted hover:bg-surface-hover hover:text-accent disabled:opacity-50 transition-colors"
+              >
+                <RefreshCw size={11} className={geoUpdating ? "animate-spin text-accent" : ""} />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-between px-3.5 py-2.5">
           <span className="text-text-muted">{t("appControl.checkedAtLabel")}</span>
           <span className="font-mono text-text-muted">
@@ -774,6 +835,33 @@ function VersionCenterCard({
           <span className="truncate">
             {isFailed ? t("appControl.openWebsite") : t("appControl.viewChangelog")}
           </span>
+        </button>
+      </div>
+
+      {/* 极简合规与官网入口收纳于软件版本详情底部，不占用设置主列表空间 */}
+      <div className="mt-4 flex items-center justify-center gap-2.5 text-[11px] text-text-muted">
+        <button
+          type="button"
+          onClick={() => openExternally(OFFICIAL_WEBSITE_URL)}
+          className="hover:text-accent transition-colors"
+        >
+          {t("settings.helpWebsite")}
+        </button>
+        <span className="opacity-35">·</span>
+        <button
+          type="button"
+          onClick={() => openExternally(OFFICIAL_TERMS_URL)}
+          className="hover:text-accent transition-colors"
+        >
+          {t("settings.helpTerms")}
+        </button>
+        <span className="opacity-35">·</span>
+        <button
+          type="button"
+          onClick={() => openExternally(OFFICIAL_PRIVACY_URL)}
+          className="hover:text-accent transition-colors"
+        >
+          {t("settings.helpPrivacy")}
         </button>
       </div>
     </div>

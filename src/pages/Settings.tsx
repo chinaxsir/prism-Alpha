@@ -23,13 +23,12 @@ import {
   Ticket,
   Layers,
   Database,
-  FileKey2,
+  Cloud,
   Wrench,
 } from "lucide-react";
 
 import {
   getCoreStatus,
-  getGeoDbStatus,
   getLanIp,
   getSettings,
   saveSettings,
@@ -37,14 +36,12 @@ import {
   getGoLanSettings,
   saveGoLanSettings,
   isGoLanConfigured,
-  clearAppLogs,
   openExternalUrl,
   recheckAppControl,
   updateGeoDatabases,
   getMacOsTunHelperStatus,
   installMacOsTunHelper,
   uninstallMacOsTunHelper,
-  type GeoDbStatus,
   type GoLanSettings,
   type MacOsTunHelperStatus,
 } from "@/api/ipc";
@@ -65,7 +62,7 @@ import { isDesktop, isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
-import { formatBytes } from "@/utils/format";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import {
   clampScrollTop,
   shouldPreventTouchOverscroll,
@@ -75,9 +72,6 @@ import clsx from "clsx";
 
 const OFFICIAL_GUIDE_URL = "https://prism.sarl/guide";
 const OFFICIAL_TICKETS_URL = "https://prism.sarl/tickets";
-const OFFICIAL_TERMS_URL = "https://prism.sarl/terms";
-const OFFICIAL_PRIVACY_URL = "https://prism.sarl/privacy";
-const OFFICIAL_WEBSITE_URL = "https://prism.sarl";
 const OFFICIAL_TG_URL = "https://t.me/prism_proxy";
 const OFFICIAL_X_URL = "https://x.com/prism_sarl";
 
@@ -199,11 +193,10 @@ export default function Settings() {
   const [proManageOpen, setProManageOpen] = useState(false);
   // 【APP6 任务1.2】运行日志弹窗（仅移动端展示入口，桌面端走左侧栏 /logs 避免重复）
   const [logViewerOpen, setLogViewerOpen] = useState(false);
-  // P0/P2 工具弹窗：一键网络诊断与分流命中测试 / 加密配置备份迁移
+  // 工具弹窗：网络诊断与分流测试 / 配置备份与云端同步
   const [diagOpen, setDiagOpen] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
-  // P0 路由规则库（GeoIP / GeoSite）本地状态与按需热更新
-  const [geoStatus, setGeoStatus] = useState<GeoDbStatus | null>(null);
+  // 路由规则库按需更新状态（详细版本归入「软件版本」弹窗）
   const [geoUpdating, setGeoUpdating] = useState(false);
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
   const [appVersion, setAppVersion] = useState("");
@@ -250,9 +243,6 @@ export default function Settings() {
       .then((m) => m.getVersion())
       .then((v) => setAppVersion(v))
       .catch(() => undefined);
-    getGeoDbStatus()
-      .then(setGeoStatus)
-      .catch(() => undefined);
   }, []);
 
   const handleUpdateGeoDb = async () => {
@@ -260,14 +250,13 @@ export default function Settings() {
     setGeoUpdating(true);
     try {
       const res = await updateGeoDatabases();
-      setGeoStatus(res.status);
       toast.success(
         res.updated
           ? t("settings.toolGeoDbUpdatedToast")
           : t("settings.toolGeoDbUpToDateToast"),
       );
     } catch (e) {
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     } finally {
       setGeoUpdating(false);
     }
@@ -570,17 +559,14 @@ export default function Settings() {
     }
   };
 
-  // 【APP6 任务1.2】清空全部运行日志
-  const handleClearLogs = async () => {
-    try {
-      await clearAppLogs();
-      toast.success(t("logs.cleared"));
-    } catch (e) {
-      toast.error(String(e));
-    }
-  };
-
   const runModes = MODES.filter((m) => (mobile ? m.key === "tun" : true));
+  const cloudSyncActive = Boolean(
+    proUnlocked &&
+      entitlement.syncAvailable &&
+      !entitlement.alpha &&
+      (entitlement.plan === "pro" || entitlement.plan === "team") &&
+      form.cloudBackupAutoSync !== false,
+  );
 
   return (
     <>
@@ -935,7 +921,7 @@ export default function Settings() {
         />
       </SettingsGroup>
 
-      {/* 工具与数据：网络诊断与分流测试 / 路由规则库热更新 / 加密配置备份迁移 / 移动端运行日志 */}
+      {/* 工具与数据：商业化清爽排版（诊断测试 / 路由规则库 / 云端备份同步 / 移动端运行日志） */}
       <SettingsGroup
         title={t("settings.toolsGroup")}
         desc={t("settings.toolsGroupDesc")}
@@ -963,29 +949,16 @@ export default function Settings() {
           <ChevronRight size={14} className="shrink-0 text-gray-600" />
         </button>
 
-        {/* 路由规则数据库（GeoIP / GeoSite）：展示版本/体积 + 一键在线热更新 */}
+        {/* 路由规则库：清爽展示标题与检查更新按钮，详细版本信息统一归入「软件版本」中心 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-3 py-3">
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
               <Database size={14} className="text-surge-teal" />
             </RowIcon>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-sm truncate">{t("settings.toolGeoDb")}</span>
-                {geoStatus && (
-                  <span className="shrink-0 rounded-md bg-surface-hover px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
-                    {geoStatus.source === "online" && geoStatus.updatedAt > 0
-                      ? t("settings.toolGeoDbOnline", {
-                          date: new Date(geoStatus.updatedAt * 1000).toLocaleDateString(),
-                        })
-                      : t("settings.toolGeoDbBundled", { ver: geoStatus.appVersion })}
-                  </span>
-                )}
-              </div>
+              <div className="text-sm truncate">{t("settings.toolGeoDb")}</div>
               <div className="text-[11px] text-gray-500 truncate">
-                {geoStatus && (geoStatus.geoip.bytes > 0 || geoStatus.geosite.bytes > 0)
-                  ? `GeoIP ${formatBytes(geoStatus.geoip.bytes)} · GeoSite ${formatBytes(geoStatus.geosite.bytes)}`
-                  : t("settings.toolGeoDbDesc")}
+                {t("settings.toolGeoDbDesc")}
               </div>
             </div>
           </div>
@@ -1004,7 +977,7 @@ export default function Settings() {
           </button>
         </div>
 
-        {/* 配置备份与迁移（AES-256-GCM 加密 .prismbak） */}
+        {/* 配置备份与同步（Pro / 买断云端自动备份同步 + 全端本地文件迁移） */}
         <button
           type="button"
           onClick={() => setBackupOpen(true)}
@@ -1016,21 +989,34 @@ export default function Settings() {
         >
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
-              <FileKey2 size={14} className="text-accent" />
+              <Cloud size={14} className="text-accent" />
             </RowIcon>
             <div className="min-w-0">
               <div className="text-sm truncate">{t("settings.toolBackup")}</div>
               <div className="text-[11px] text-gray-500 truncate">
-                {t("settings.toolBackupDesc")}
+                {cloudSyncActive ? t("settings.toolBackupSyncOn") : t("settings.toolBackupDesc")}
               </div>
             </div>
           </div>
-          <ChevronRight size={14} className="shrink-0 text-gray-600" />
+          <div className="flex items-center gap-2 shrink-0">
+            {cloudSyncActive && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-500">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                {t("settings.toolBackupBadgeOn")}
+              </span>
+            )}
+            <ChevronRight size={14} className="text-gray-600" />
+          </div>
         </button>
 
-        {/* 运行日志：仅移动端展示入口（桌面端左侧栏已有独立 /logs 工作区，绝不重复） */}
+        {/* 运行日志：仅移动端展示入口（整行点击进入查看器，内置导出与清空，彻底消除手机端按钮挤压文字截断） */}
         {!desktop && (
-          <div className="flex items-center justify-between gap-3 px-3 py-3">
+          <button
+            type="button"
+            onClick={() => setLogViewerOpen(true)}
+            style={CLEAN_TAP_STYLE}
+            className="flex w-full select-none items-center justify-between gap-3 px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+          >
             <div className="flex items-center gap-3 flex-1 min-w-0">
               <RowIcon>
                 <FileTerminal size={14} className="text-surge-purple" />
@@ -1042,33 +1028,18 @@ export default function Settings() {
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setLogViewerOpen(true)}
-                className="px-3 py-1.5 rounded-lg bg-glass text-xs text-gray-300 hover:text-white transition-colors"
-              >
-                {t("logs.view")}
-              </button>
-              <button
-                type="button"
-                onClick={handleClearLogs}
-                className="px-3 py-1.5 rounded-lg bg-red-500/90 text-xs text-white hover:opacity-90 transition-colors"
-              >
-                {t("logs.clear")}
-              </button>
-            </div>
-          </div>
+            <ChevronRight size={14} className="shrink-0 text-gray-600" />
+          </button>
         )}
       </SettingsGroup>
 
-      {/* 关于与支持：极简商业化结构（版本中心内含更新日志；授权查询归入下方 Prism Pro 弹窗；合规与官网合并为极简底栏，彻底消除重复项） */}
+      {/* 关于与支持：极简原生商业排版（软件版本内含核心/规则库版本、更新日志与底栏合规链接；设置主列表无冗余页脚条） */}
       <SettingsGroup
         title={t("settings.aboutHelp")}
         desc={t("settings.aboutHelpDesc")}
         icon={<BookOpen size={17} />}
       >
-        {/* 软件版本（点击打开商业化版本与更新中心：含核心版本、更新日志、桌面应用内下载校验） */}
+        {/* 软件版本（点击打开版本与更新中心：含核心版本、规则库版本、更新日志及合规入口） */}
         <button
           type="button"
           onClick={handleVersionClick}
@@ -1113,7 +1084,7 @@ export default function Settings() {
           </div>
         </button>
 
-        {/* 帮助中心（快速上手、分流教程与常见错误排查统一入口） */}
+        {/* 帮助中心 */}
         <button
           type="button"
           onClick={() => openHelpLink(OFFICIAL_GUIDE_URL, t("settings.helpOpenFailedCopied"))}
@@ -1156,7 +1127,7 @@ export default function Settings() {
         </button>
 
         {/* 官方社区双卡：Telegram 频道 + X 官方账号 */}
-        <div className="grid grid-cols-2 gap-2.5 border-b border-border p-3">
+        <div className="grid grid-cols-2 gap-2.5 p-3">
           <button
             type="button"
             onClick={() => openHelpLink(OFFICIAL_TG_URL, t("settings.helpOpenFailedCopied"))}
@@ -1196,39 +1167,6 @@ export default function Settings() {
               </div>
             </div>
           </button>
-        </div>
-
-        {/* 极简品牌与合规底栏（替代原 3 行冗余条款/隐私/官网条目） */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-[11px] text-text-muted">
-          <span className="font-mono">Prism · prism.sarl</span>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => openHelpLink(OFFICIAL_WEBSITE_URL, t("settings.helpOpenFailedCopied"))}
-              style={CLEAN_TAP_STYLE}
-              className="select-none text-text-muted hover:text-accent transition-colors"
-            >
-              {t("settings.helpWebsite")}
-            </button>
-            <span className="opacity-35">·</span>
-            <button
-              type="button"
-              onClick={() => openHelpLink(OFFICIAL_TERMS_URL, t("settings.helpOpenFailedCopied"))}
-              style={CLEAN_TAP_STYLE}
-              className="select-none text-text-muted hover:text-accent transition-colors"
-            >
-              {t("settings.helpTerms")}
-            </button>
-            <span className="opacity-35">·</span>
-            <button
-              type="button"
-              onClick={() => openHelpLink(OFFICIAL_PRIVACY_URL, t("settings.helpOpenFailedCopied"))}
-              style={CLEAN_TAP_STYLE}
-              className="select-none text-text-muted hover:text-accent transition-colors"
-            >
-              {t("settings.helpPrivacy")}
-            </button>
-          </div>
         </div>
       </SettingsGroup>
 
@@ -1357,6 +1295,7 @@ export default function Settings() {
       <BackupMigrateModal
         open={backupOpen}
         onClose={() => setBackupOpen(false)}
+        onOpenActivate={() => setShowActivate(true)}
       />
     </>
   );
