@@ -759,12 +759,22 @@ fn strip_log_prefix(line: &str) -> String {
             break;
         }
     }
-    // `[123 456ms]` / `[12ms]` 耗时括号
+    // `[123 456ms]` / `[1298436189 5.0s]` / `[2345169532 1m4s]` / `[0000]` 连接 ID 与耗时括号
     if let Some(rest) = s.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
-        let inside = &rest[..end];
-        if inside.contains("ms") && inside.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        let inside = rest[..end].trim();
+        let starts_digit = inside.chars().next().is_some_and(|c| c.is_ascii_digit());
+        let is_pure_digits = !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit());
+        let is_conn_duration = starts_digit
+            && (inside.ends_with("ms")
+                || inside.ends_with("us")
+                || inside.ends_with("µs")
+                || inside.ends_with("ns")
+                || inside.ends_with('s')
+                || inside.ends_with('m')
+                || inside.ends_with('h'));
+        if is_pure_digits || is_conn_duration {
             s = rest[end + 1..].trim_start();
         }
     }
@@ -800,6 +810,8 @@ fn should_suppress_repeated(level: &str, module: &str, message: &str) -> bool {
         &message[..pos]
     } else if let Some(pos) = message.find("i/o timeout") {
         &message[..(pos + "i/o timeout".len()).min(message.len())]
+    } else if let Some(pos) = message.find("network is unreachable") {
+        &message[..(pos + "network is unreachable".len()).min(message.len())]
     } else {
         message
     };
@@ -1087,6 +1099,96 @@ fn is_benign_close_line(line: &str) -> bool {
     BENIGN.iter().any(|p| l.contains(p))
 }
 
+/// 过滤底层内核升级兼容提示/废弃告警，禁止将第三方内核商标与迁移链接暴露到商业客户端日志中。
+fn is_kernel_deprecation_noise(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("is deprecated in sing-box")
+        || l.contains("checkout documentation for migration:")
+        || l.contains("sagernet.org/migration")
+}
+
+/// 折叠内核 Happy-Eyeballs 多 IP 并发拨号失败长链路（如 8 个 IP 拼接被截断为 `| dial tcp`），
+/// 转为完整、可读的单行诊断信息。
+fn condense_multi_dial_error(msg: &str) -> String {
+    if !msg.contains(" | dial ") {
+        return msg.to_string();
+    }
+    let count = msg.matches("dial ").count();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("network is unreachable") {
+        return format!(
+            "出站连接暂不可达（{count} 个目标地址返回 network is unreachable，网络切换或休眠恢复期间属正常瞬态）"
+        );
+    }
+    if lower.contains("i/o timeout") {
+        return format!("出站连接超时（{count} 个目标地址均未响应 i/o timeout）");
+    }
+    if lower.contains("connection refused") {
+        return format!("出站连接被对端拒绝（{count} 个目标地址返回 connection refused）");
+    }
+    // 其他多路拨号错误：只保留首个完整分支 + 总数，绝不半截截断
+    if let Some((first, _)) = msg.split_once(" | ") {
+        let clean_first = first.trim_end_matches('(').trim();
+        return format!("{clean_first}（共 {count} 路地址失败）");
+    }
+    msg.to_string()
+}
+
+/// 订阅链接日志脱敏：隐藏完整机场域名中段与路径/令牌，仅保留协议、首 3 字符与顶级后缀，
+/// 防止用户导出诊断日志提交工单时泄露私人订阅地址。
+pub fn mask_url_for_log(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-url>".to_string();
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    let masked_host = if host.is_empty() {
+        "***".to_string()
+    } else if let Some((left, tld)) = host.rsplit_once('.') {
+        let head: String = left.chars().take(3).collect();
+        format!("{head}***.{tld}")
+    } else {
+        "***".to_string()
+    };
+    format!("{scheme}://{masked_host}/***")
+}
+
+/// 商业化日志统一清洗（外部内核入库与诊断导出共用）：
+/// 1) 脱敏 WireGuard 密钥、License Key、Bearer/token/邮箱与订阅链接；
+/// 2) 剥离第三方开源内核商标（sing-box / libbox / sagernet.org）与内部协议术语（Clash API）；
+/// 3) 折叠冗长的多 IP 拨号失败串，杜绝截断残句。
+pub fn sanitize_commercial_log_line(text: &str) -> String {
+    let mut out = condense_multi_dial_error(&sanitize_error_detail(text));
+    // 剥离第三方内核文档链接
+    if let Ok(re) = regex::Regex::new(r"(?i)https?://[^\s]*sagernet\.org[^\s]*") {
+        out = re.replace_all(&out, "[internal]").into_owned();
+    }
+    // 脱敏日志中可能残留的订阅地址（含 /subscribe /client/sub /token= 等特征或长路径 URL）
+    if let Ok(re) = regex::Regex::new(
+        r"(?i)https?://[^\s]*(?:sub|subscribe|client/sub|token=|clash|v2ray|link)[^\s]*",
+    ) {
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| mask_url_for_log(&caps[0]))
+            .into_owned();
+    }
+    // 屏蔽第三方内核商标与内部控制器术语
+    for (pat, rep) in [
+        ("sing-box", "Prism Core"),
+        ("Sing-Box", "Prism Core"),
+        ("SING-BOX", "Prism Core"),
+        ("singbox", "Prism Core"),
+        ("SingBox", "Prism Core"),
+        ("libbox", "Prism Core"),
+        ("Clash API", "本地控制接口"),
+    ] {
+        if out.contains(pat) {
+            out = out.replace(pat, rep);
+        }
+    }
+    out
+}
+
 fn merge_external_text(
     lines_text: &str,
     out: &mut Vec<LogEntry>,
@@ -1108,8 +1210,13 @@ fn merge_external_text(
         if is_benign_close_line(line) {
             continue;
         }
+        // 商业日志安全铁律：过滤底层内核废弃告警与第三方迁移链接
+        if is_kernel_deprecation_noise(line) {
+            continue;
+        }
         // 【APP55 任务5】外部日志行精确归类（GoLan/GoAIM/GoCus/Rule/Node/Sub/Kernel）
-        let (raw_module, classified) = classify_external_log_line(line);
+        let (raw_module, raw_classified) = classify_external_log_line(line);
+        let classified = sanitize_commercial_log_line(&raw_classified);
         // 【APP56 任务4】再经强制分类器兜底，保证唯一分类
         let module = enforce_strict_log_category(raw_module, &classified);
         let lower = line.to_lowercase();
@@ -1144,7 +1251,7 @@ fn merge_external_text(
             timestamp,
             &level,
             module,
-            classified.chars().take(500).collect(),
+            safe_truncate_str(&classified, 500),
         ));
     }
 }
@@ -1599,7 +1706,7 @@ pub fn export_logs(data_dir: &std::path::Path, module_filter: Option<&str>) -> S
         payload.entries.len(),
         payload.total_bytes as f64 / 1024.0
     ));
-    out.push_str("说明: WireGuard 密钥与 License Key 已自动脱敏\n");
+    out.push_str("说明: WireGuard 密钥、License Key、订阅地址与敏感凭据已自动脱敏\n");
     out.push_str("===============================================\n\n");
     // 【APP56 任务4】导出严格按 7 个分类分章节，彻底杜绝不同模块日志混杂
     const SECTIONS: &[(&str, &str)] = &[
@@ -1628,7 +1735,7 @@ pub fn export_logs(data_dir: &std::path::Path, module_filter: Option<&str>) -> S
                 e.timestamp,
                 e.level,
                 e.module,
-                sanitize_sensitive(&e.message)
+                sanitize_commercial_log_line(&e.message)
             ));
         }
         out.push('\n');
@@ -1661,7 +1768,7 @@ pub fn export_diagnostic_text_filtered(
     ));
     out.push_str(&format!("导出时间: {}\n", beijing_now_string()));
     out.push_str(&format!("日志条数: {}\n", payload.logs.len()));
-    out.push_str("说明: WireGuard 密钥与 License Key 已自动脱敏\n");
+    out.push_str("说明: WireGuard 密钥、License Key、订阅地址与敏感凭据已自动脱敏\n");
     out.push_str("===============================================\n\n");
     const SECTIONS: &[(&str, &str)] = &[
         (MOD_KERNEL, "=== [内核 Kernel] ==="),
@@ -1681,7 +1788,7 @@ pub fn export_diagnostic_text_filtered(
         out.push_str(title);
         out.push('\n');
         for e in payload.logs.iter().filter(|e| e.module == *module) {
-            let msg = safe_truncate_str(&sanitize_sensitive(&e.message), 4000);
+            let msg = safe_truncate_str(&sanitize_commercial_log_line(&e.message), 4000);
             if e.run_id.is_some() || e.node_name.is_some() || e.service.is_some() {
                 out.push_str(&format!(
                     "[{}][{}][{}][run={}][node={}][slot={}][service={}][{}ms] {}\n",
@@ -2250,5 +2357,39 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_commercial_log_sanitization_and_deprecation_filter() {
+        // 1. 第三方内核废弃告警与迁移文档链接必须被静默过滤
+        let dep1 = "+0800 2026-12-07 08:02:26 WARN [0000] legacy special outbounds is deprecated in sing-box 1.11.0 and will be removed in sing-box 1.13.0, checkout documentation for migration: https://sing-box.sagernet.org/migration/#migrate-legacy-special-outbounds-to-rule-actions";
+        let dep2 = "+0800 2026-12-07 08:02:26 WARN [0000] geoip database is deprecated in sing-box 1.8.0 and will be removed in sing-box 1.12.0";
+        assert!(super::is_kernel_deprecation_noise(dep1));
+        assert!(super::is_kernel_deprecation_noise(dep2));
+
+        // 2. [conn_id 5.0s] / [conn_id 1m4s] / [0000] 前缀必须被彻底剥离
+        assert_eq!(
+            strip_log_prefix("+0800 2026-12-04 09:12:54 ERROR [1298436189 5.0s] connection: open outbound connection: i/o timeout"),
+            "connection: open outbound connection: i/o timeout"
+        );
+        assert_eq!(
+            strip_log_prefix("WARN [0000] inbound started"),
+            "inbound started"
+        );
+
+        // 3. 多 IP 不可达长串必须折叠为完整单行，不得半截截断
+        let storm = "connection: open outbound connection: (dial tcp 116.207.163.63:443: connect: network is unreachable | dial tcp 222.210.39.59:443: connect: network is unreachable | dial tcp 119.84.174.97:443: connect: network is unreachable)";
+        let condensed = super::sanitize_commercial_log_line(storm);
+        assert!(condensed.contains("3 个目标地址"), "应统计全部失败地址数: {condensed}");
+        assert!(!condensed.contains("116.207.163.63"), "不应堆砌原始长串 IP: {condensed}");
+
+        // 4. 第三方内核商标、内部术语与订阅链接必须脱敏
+        let leaked = "sing-box failed via Clash API; sub https://sub-1.smjcdh.top/smjc/api/v1/client/subscribe?token=xyz";
+        let clean = super::sanitize_commercial_log_line(leaked);
+        assert!(!clean.to_lowercase().contains("sing-box"), "不得暴露第三方内核名: {clean}");
+        assert!(!clean.contains("Clash API"), "不得暴露 Clash API: {clean}");
+        assert!(!clean.contains("smjcdh"), "订阅主机中段必须脱敏: {clean}");
+        assert!(!clean.contains("xyz"), "订阅 token 必须脱敏: {clean}");
+        assert!(clean.contains("Prism Core"), "内核名应替换为 Prism Core: {clean}");
     }
 }

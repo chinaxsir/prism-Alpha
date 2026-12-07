@@ -1,10 +1,12 @@
 package com.prism.proxy
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Looper
@@ -280,6 +282,47 @@ object PrismVpnBridge {
         } catch (t: Throwable) {
             Log.w(TAG, "getStableDeviceSeed failed", t)
             ""
+        }
+    }
+
+    // 原生打开外部网页/频道链接（设置页「关于与支持」、下载更新、提交工单等）：
+    // 普通 Android 应用受 SELinux 策略限制严禁执行 `am start`，必须通过
+    // Activity/Context 发起标准 ACTION_VIEW Intent 交由系统浏览器或对应 App 打开。
+    @JvmStatic
+    fun openExternalUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return false
+        }
+        val uri = try {
+            Uri.parse(trimmed)
+        } catch (t: Throwable) {
+            Log.w(TAG, "openExternalUrl invalid uri: $trimmed", t)
+            return false
+        }
+        val ctx: Context = this.activity ?: this.service?.applicationContext ?: return false
+        val browsable = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            ctx.startActivity(browsable)
+            return true
+        } catch (_: ActivityNotFoundException) {
+            // 部分定制 ROM 浏览器或深度链接处理组件未声明 CATEGORY_BROWSABLE，去掉分类再试一次
+            val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return try {
+                ctx.startActivity(fallback)
+                true
+            } catch (t: Throwable) {
+                Log.e(TAG, "openExternalUrl fallback failed: $trimmed", t)
+                false
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "openExternalUrl failed: $trimmed", t)
+            return false
         }
     }
 }

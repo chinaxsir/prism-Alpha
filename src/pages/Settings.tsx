@@ -21,7 +21,10 @@ import {
   BookOpen,
   Ticket,
   Layers,
-  Cpu,
+  History,
+  KeyRound,
+  AlertCircle,
+  ExternalLink,
 } from "lucide-react";
 
 import {
@@ -35,7 +38,6 @@ import {
   isGoLanConfigured,
   clearAppLogs,
   openExternalUrl,
-  getKernelInfo,
   recheckAppControl,
   getMacOsTunHelperStatus,
   installMacOsTunHelper,
@@ -65,15 +67,36 @@ import {
 } from "@/utils/settingsScrollBounds";
 import clsx from "clsx";
 
-/// 【APP58 任务2.2 / APP59 任务2.1】关于帮助：官方入口（全部走原生打开，
-/// iOS 100% 生效），每行带副标题，与「高级」设置行格式完全一致
-const HELP_LINKS = [
+/// 【APP58 / v0.4.42】关于与支持：按商业 APP 惯例分层组织（帮助自助支持 / 法律合规），
+/// 所有地址严格与官网 prism.sarl 路由对齐，走全平台原生浏览器打开（Android Intent / iOS UIApplication / 桌面系统浏览器）。
+const SUPPORT_LINKS = [
   {
     labelKey: "settings.helpGuide",
     descKey: "settings.helpGuideDesc",
     url: "https://prism.sarl/guide",
     Icon: BookOpen,
   },
+  {
+    labelKey: "settings.helpErrors",
+    descKey: "settings.helpErrorsDesc",
+    url: "https://prism.sarl/errors",
+    Icon: AlertCircle,
+  },
+  {
+    labelKey: "settings.helpLicenseLookup",
+    descKey: "settings.helpLicenseLookupDesc",
+    url: "https://prism.sarl/license",
+    Icon: KeyRound,
+  },
+  {
+    labelKey: "settings.helpTickets",
+    descKey: "settings.helpTicketsDesc",
+    url: "https://prism.sarl/tickets",
+    Icon: Ticket,
+  },
+] as const;
+
+const LEGAL_LINKS = [
   {
     labelKey: "settings.helpTerms",
     descKey: "settings.helpTermsDesc",
@@ -86,26 +109,38 @@ const HELP_LINKS = [
     url: "https://prism.sarl/privacy",
     Icon: Lock,
   },
-  {
-    labelKey: "settings.helpTickets",
-    descKey: "settings.helpTicketsDesc",
-    url: "https://prism.sarl/ticket",
-    Icon: Ticket,
-  },
-  {
-    labelKey: "settings.helpChannel",
-    descKey: "settings.helpChannelDesc",
-    url: "https://t.me/prism_proxy",
-    Icon: Send,
-  },
 ] as const;
 
-/// 原生级打开外链：iOS 由 UIApplication 在系统浏览器打开；其余平台由
-/// Rust 调系统默认浏览器。任何失败回落 window.location.assign（同窗口导航
-/// 在 WKWebView / 桌面 WebView 中都可用，不会被 system 静默丢弃）。
-function openHelpLink(url: string) {
+const OFFICIAL_CHANGELOG_URL = "https://prism.sarl/changelog";
+const OFFICIAL_WEBSITE_URL = "https://prism.sarl";
+const OFFICIAL_TG_URL = "https://t.me/prism_proxy";
+const OFFICIAL_X_URL = "https://x.com/prism_sarl";
+
+/// iOS 深色模式外链行防点击黑块统一样式
+const CLEAN_TAP_STYLE: React.CSSProperties = {
+  WebkitTapHighlightColor: "transparent",
+  backgroundColor: "transparent",
+  boxShadow: "none",
+  outline: "none",
+};
+
+/// 原生级打开外链：Android 走 Kotlin Intent.ACTION_VIEW、iOS 走 UIApplication.shared.open、
+/// 桌面端走系统默认浏览器。仅在设备无可用浏览器时复制链接并友好提示，绝不劫持当前 App 窗口。
+function openHelpLink(url: string, copiedFallbackMsg: string) {
   openExternalUrl(url).catch(() => {
-    window.location.assign(url);
+    const copy = async () => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+          toast.info(copiedFallbackMsg);
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
+    };
+    void copy();
   });
 }
 
@@ -200,7 +235,6 @@ export default function Settings() {
   const [logViewerOpen, setLogViewerOpen] = useState(false);
   // 【APP58 任务2.2】软件版本：运行时从 Tauri 读取当前真实版本，杜绝写死漂移
   const [appVersion, setAppVersion] = useState("");
-  const [kernelVersion, setKernelVersion] = useState("1.11.15");
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
   const versionChecking = useAppControlStore((s) => s.rechecking);
   const setVersionChecking = useAppControlStore((s) => s.setRechecking);
@@ -243,15 +277,6 @@ export default function Settings() {
     import("@tauri-apps/api/app")
       .then((m) => m.getVersion())
       .then((v) => setAppVersion(v))
-      .catch(() => undefined);
-  }, []);
-  // 【APP63 内核勾稽】内核版本：运行时从后端 EMBEDDED_VERSION / 探测结果读取，
-  // 杜绝写死漂移（与 src-tauri/src/core/kernel.rs:EMBEDDED_VERSION 保持一致）
-  useEffect(() => {
-    getKernelInfo()
-      .then((info) => {
-        if (info.version) setKernelVersion(info.version);
-      })
       .catch(() => undefined);
   }, []);
   const proUnlocked = useProStore((s) => s.unlocked);
@@ -912,14 +937,84 @@ export default function Settings() {
         />
       </SettingsGroup>
 
-      {/* 【APP59 任务2.1】关于帮助：与「高级」完全一致的 SettingsGroup 结构，
-          运行日志并入本卡片（查看 / 清空），下方为版本信息与官方入口 */}
+      {/* 【APP59 / v0.4.42】关于与支持：商业化三段式结构（版本与诊断 / 帮助与自助支持 / 官方社区与合规） */}
       <SettingsGroup
         title={t("settings.aboutHelp")}
         desc={t("settings.aboutHelpDesc")}
         icon={<BookOpen size={17} />}
       >
-        {/* 日志记录：查看 + 清空 */}
+        {/* ---- 分组 1：版本与诊断 ---- */}
+        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
+          {t("settings.aboutGroupVersion")}
+        </div>
+
+        {/* 软件版本（点击打开商业化版本与更新中心，内含核心引擎版本、发布通道与在线校验） */}
+        <button
+          type="button"
+          onClick={handleVersionClick}
+          disabled={versionChecking}
+          style={CLEAN_TAP_STYLE}
+          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none disabled:opacity-70"
+        >
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <RowIcon>
+              <Layers size={14} className="text-accent" />
+            </RowIcon>
+            <div className="min-w-0">
+              <div className="text-sm truncate">{t("settings.appVersion")}</div>
+              <div className="text-[11px] text-gray-500 truncate">
+                {t("settings.appVersionDesc")}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {showUpdateBadge && versionPolicy?.latestVersion && (
+              <span
+                className={clsx(
+                  "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                  versionPolicy.status === "warn" || versionPolicy.status === "force"
+                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                    : "bg-accent/15 text-accent",
+                )}
+              >
+                {t("appControl.newVersionBadge", {
+                  version: formatVersionTag(versionPolicy.latestVersion),
+                })}
+              </span>
+            )}
+            <span className="text-xs font-mono text-gray-300">
+              {appVersion ? `v${appVersion}` : "—"}
+            </span>
+            {versionChecking ? (
+              <RefreshCw size={13} className="animate-spin text-accent shrink-0" />
+            ) : (
+              <ChevronRight size={14} className="text-gray-600 shrink-0" />
+            )}
+          </div>
+        </button>
+
+        {/* 更新日志 */}
+        <button
+          type="button"
+          onClick={() => openHelpLink(OFFICIAL_CHANGELOG_URL, t("settings.helpOpenFailedCopied"))}
+          style={CLEAN_TAP_STYLE}
+          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+        >
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <RowIcon>
+              <History size={14} className="text-accent" />
+            </RowIcon>
+            <div className="min-w-0">
+              <div className="text-sm truncate">{t("settings.helpChangelog")}</div>
+              <div className="text-[11px] text-gray-500 truncate">
+                {t("settings.helpChangelogDesc")}
+              </div>
+            </div>
+          </div>
+          <ChevronRight size={14} className="shrink-0 text-gray-600" />
+        </button>
+
+        {/* 运行日志：查看 + 清空 */}
         <div className="flex items-center justify-between gap-3 px-3 py-3 border-b border-border">
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
@@ -950,73 +1045,18 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* 软件版本（带非打扰新版徽章，点击打开更新详情或即时查新）/ 内核版本 */}
-        <button
-          type="button"
-          onClick={handleVersionClick}
-          disabled={versionChecking}
-          style={{
-            WebkitTapHighlightColor: "transparent",
-            backgroundColor: "transparent",
-            boxShadow: "none",
-            outline: "none",
-          }}
-          className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none disabled:opacity-70"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <RowIcon>
-              <Layers size={14} className="text-accent" />
-            </RowIcon>
-            <div className="text-sm truncate">{t("settings.appVersion")}</div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {showUpdateBadge && versionPolicy?.latestVersion && (
-              <span
-                className={clsx(
-                  "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                  versionPolicy.status === "warn" || versionPolicy.status === "force"
-                    ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
-                    : "bg-accent/15 text-accent",
-                )}
-              >
-                {t("appControl.newVersionBadge", {
-                  version: formatVersionTag(versionPolicy.latestVersion),
-                })}
-              </span>
-            )}
-            <span className="text-xs font-mono text-gray-300">
-              {appVersion ? `v${appVersion}` : "—"}
-            </span>
-            {versionChecking ? (
-              <RefreshCw size={13} className="animate-spin text-accent shrink-0" />
-            ) : (
-              <ChevronRight size={14} className="text-gray-600 shrink-0" />
-            )}
-          </div>
-        </button>
-        <Row
-          icon={<Cpu size={14} className="text-accent" />}
-          title={t("settings.kernelVersion")}
-          value={`v${kernelVersion}`}
-          valueClass="font-mono text-gray-300"
-        />
+        {/* ---- 分组 2：帮助与自助支持 ---- */}
+        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
+          {t("settings.aboutGroupSupport")}
+        </div>
 
-        {/* 官方入口：逐行竖版，标题 + 副标题 + 右侧箭头 */}
-        {HELP_LINKS.map(({ labelKey, descKey, url, Icon }) => (
+        {SUPPORT_LINKS.map(({ labelKey, descKey, url, Icon }) => (
           <button
             key={labelKey}
             type="button"
-            onClick={() => openHelpLink(url)}
-            /* 【APP62 任务2】关于帮助 5 个外链行：按下/点击/聚焦必须 100% 保持
-               卡片原本底色，严禁 hover/active/focus 变色、阴影或缩放，
-               否则 iOS 深色模式下会出现一团黑色阴影块 */
-            style={{
-              WebkitTapHighlightColor: "transparent",
-              backgroundColor: "transparent",
-              boxShadow: "none",
-              outline: "none",
-            }}
-            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left last:border-0 hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+            onClick={() => openHelpLink(url, t("settings.helpOpenFailedCopied"))}
+            style={CLEAN_TAP_STYLE}
+            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
           >
             <div className="flex items-center gap-3 flex-1 min-w-0">
               <RowIcon>
@@ -1030,6 +1070,90 @@ export default function Settings() {
             <ChevronRight size={14} className="shrink-0 text-gray-600" />
           </button>
         ))}
+
+        {/* ---- 分组 3：官方社区与合规 ---- */}
+        <div className="border-b border-border bg-surface/40 px-3 py-1.5 text-[11px] font-medium tracking-wide text-text-muted">
+          {t("settings.aboutGroupCommunity")}
+        </div>
+
+        {/* 官方频道 & X 官方账号并排双卡（对齐官网页脚视觉语言） */}
+        <div className="grid grid-cols-2 gap-2.5 border-b border-border p-3">
+          <button
+            type="button"
+            onClick={() => openHelpLink(OFFICIAL_TG_URL, t("settings.helpOpenFailedCopied"))}
+            style={CLEAN_TAP_STYLE}
+            className="flex select-none items-center gap-2.5 rounded-xl border border-border px-3 py-2.5 text-left hover:border-sky-500/40 transition-colors"
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
+              <Send size={14} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-text truncate">
+                {t("settings.helpChannel")}
+              </div>
+              <div className="text-[10px] text-text-muted truncate">
+                {t("settings.helpChannelDesc")}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openHelpLink(OFFICIAL_X_URL, t("settings.helpOpenFailedCopied"))}
+            style={CLEAN_TAP_STYLE}
+            className="flex select-none items-center gap-2.5 rounded-xl border border-border px-3 py-2.5 text-left hover:border-text-muted/40 transition-colors"
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-glass text-text">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
+              </svg>
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-text truncate">
+                {t("settings.helpX")}
+              </div>
+              <div className="text-[10px] text-text-muted truncate">
+                {t("settings.helpXDesc")}
+              </div>
+            </div>
+          </button>
+        </div>
+
+        {/* 法律条款 & 隐私政策 */}
+        {LEGAL_LINKS.map(({ labelKey, descKey, url, Icon }) => (
+          <button
+            key={labelKey}
+            type="button"
+            onClick={() => openHelpLink(url, t("settings.helpOpenFailedCopied"))}
+            style={CLEAN_TAP_STYLE}
+            className="flex w-full select-none items-center justify-between gap-3 border-b border-border px-3 py-3 text-left hover:bg-transparent active:bg-transparent focus:bg-transparent active:shadow-none focus:outline-none"
+          >
+            <div className="flex items-center gap-3 flex-1 min-w-0">
+              <RowIcon>
+                <Icon size={14} className="text-accent" />
+              </RowIcon>
+              <div className="min-w-0">
+                <div className="text-sm truncate">{t(labelKey)}</div>
+                <div className="text-[11px] text-gray-500 truncate">{t(descKey)}</div>
+              </div>
+            </div>
+            <ChevronRight size={14} className="shrink-0 text-gray-600" />
+          </button>
+        ))}
+
+        {/* 底部品牌官网栏 */}
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-[11px] text-text-muted">
+          <span className="truncate font-mono">Prism · prism.sarl</span>
+          <button
+            type="button"
+            onClick={() => openHelpLink(OFFICIAL_WEBSITE_URL, t("settings.helpOpenFailedCopied"))}
+            style={CLEAN_TAP_STYLE}
+            className="inline-flex shrink-0 select-none items-center gap-1 text-accent hover:opacity-80 transition-opacity"
+          >
+            <span>{t("settings.helpWebsite")}</span>
+            <ExternalLink size={11} />
+          </button>
+        </div>
       </SettingsGroup>
 
       {/* Prism Pro：【APP-5 任务4】未激活展示 5 大模块引导，已激活/离线待校验/买断超版本展示紧凑授权卡 */}

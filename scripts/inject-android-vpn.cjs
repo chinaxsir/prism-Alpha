@@ -144,12 +144,18 @@ function patchManifest() {
     console.log(`[inject-android-vpn] features added: ${missingFeatures.join(', ')}`)
   }
 
-  // Android 11+ (API 30+) 包可见性：允许查询 HTTPS 浏览器与系统相机 Intent
+  // Android 11+ (API 30+) 包可见性：允许查询 HTTPS/HTTP 浏览器与系统相机 Intent
   if (!text.includes('<queries>')) {
     const queries = `    <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
         </intent>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
@@ -158,6 +164,13 @@ function patchManifest() {
     text = text.replace('</manifest>', `${queries}\n</manifest>`)
     changed = true
     console.log('[inject-android-vpn] <queries> package visibility block added')
+  } else if (!text.includes('android:scheme="http"')) {
+    text = text.replace(
+      '</queries>',
+      `        <intent>\n            <action android:name="android.intent.action.VIEW" />\n            <category android:name="android.intent.category.BROWSABLE" />\n            <data android:scheme="http" />\n        </intent>\n    </queries>`,
+    )
+    changed = true
+    console.log('[inject-android-vpn] <queries> http browser intent added')
   }
 
   // 禁止 adb backup 导出应用私有目录（防止 license.dat / device.json 被离线提取）

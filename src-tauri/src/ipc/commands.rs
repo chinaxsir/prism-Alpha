@@ -712,11 +712,11 @@ async fn apply_prepared(
     // 【v0.4.16 任务2】内核启动/重启入口：清理例行运行日志（保留 ERROR/WARN），
     // 防止移动端长时间运行后内存日志累积导致 OOM。
     crate::core::logger::clear_routine_logs_on_kernel_restart();
-    // 【APP52 任务4】[握手阶段] 发起：记录内核进程启动与 Clash API 接管
+    // 【APP52 任务4】[握手阶段] 发起：记录内核进程启动与本地控制接口接管
     crate::core::logger::info(
         crate::core::logger::MOD_NODE,
         &format!(
-            "{} 发起内核握手：Clash API {api_addr}",
+            "{} 发起内核握手：本地控制接口 {api_addr}",
             crate::core::logger::PHASE_HANDSHAKE
         ),
     );
@@ -1527,16 +1527,10 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = std::process::Command::new("am")
-            .args([
-                "start",
-                "-a",
-                "android.intent.action.VIEW",
-                "-d",
-                target.as_str(),
-            ])
-            .spawn();
-        return Ok(());
+        if crate::platform::android::open_url(&target) {
+            return Ok(());
+        }
+        return Err("open url failed".into());
     }
     #[cfg(target_os = "linux")]
     {
@@ -4873,14 +4867,21 @@ pub async fn auto_sync_and_refresh_subscriptions(app: AppHandle) {
                 ok += 1;
                 crate::core::logger::info(
                     log,
-                    &format!("订阅节点更新成功: {}", truncate_for_msg(&url)),
+                    &format!(
+                        "订阅节点更新成功: {}",
+                        crate::core::logger::mask_url_for_log(&url)
+                    ),
                 );
             }
             Err(e) => {
                 fail += 1;
                 crate::core::logger::warn(
                     log,
-                    &format!("订阅节点更新失败（{}）: {}", truncate_for_msg(&url), e),
+                    &format!(
+                        "订阅节点更新失败（{}）: {}",
+                        crate::core::logger::mask_url_for_log(&url),
+                        crate::core::logger::sanitize_error_detail(&e)
+                    ),
                 );
             }
         }
@@ -6651,7 +6652,7 @@ fn spawn_go_lan_warmup(
             let _ = api.test_delay(&tag, &format!("http://{gw}"), 1500).await;
             crate::core::logger::info(
                 crate::core::logger::MOD_GO_LAN,
-                &format!("主动握手探测完成，已向 {tag} 网关 {gw} 发送 1 次 Clash API 请求"),
+                &format!("主动握手探测完成，已向 {tag} 网关 {gw} 发送 1 次本地探测请求"),
             );
         }
     });

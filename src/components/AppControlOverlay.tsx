@@ -43,7 +43,13 @@ const SUPPORT_TICKET_URL = "https://prism.sarl/tickets";
 
 function openExternally(url: string) {
   openExternalUrl(url).catch(() => {
-    window.location.assign(url);
+    void copyToClipboard(url).then((ok) => {
+      if (ok) {
+        toast.info(url);
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    });
   });
 }
 
@@ -566,7 +572,7 @@ function VersionCenterCard({
         {kernelVersion && (
           <div className="flex items-center justify-between px-3.5 py-2.5">
             <span className="text-text-muted">{t("appControl.kernelLabel")}</span>
-            <span className="font-mono text-text">sing-box v{kernelVersion}</span>
+            <span className="font-mono text-text">Prism Core v{kernelVersion}</span>
           </div>
         )}
 

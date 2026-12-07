@@ -226,6 +226,25 @@ pub fn get_stable_device_seed() -> Option<String> {
     .flatten()
 }
 
+/// 原生调用 Android Activity `Intent.ACTION_VIEW` 打开外部链接（替代被 SELinux 拦截的 `am start`）
+pub fn open_url(url: &str) -> bool {
+    with_env(|env| {
+        let arg = env.new_string(url).context("new url jstring")?;
+        let ok = env
+            .call_static_method(
+                bridge_class()?,
+                "openExternalUrl",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(arg.as_ref())],
+            )
+            .map_err(|e| anyhow!(jni_err(env, "call openExternalUrl", e)))?
+            .z()
+            .context("openExternalUrl return type")?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
 // ---------------- libbox C 回调（Go 线程触发） ----------------
 
 extern "C" fn cb_open_tun(json: *const c_char) -> c_int {

@@ -17,8 +17,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::core::logger::MOD_PRO;
-
 // ---------------------------------------------------------------- 内置公钥
 // 生产公钥 prism-1（固定向量，不得变更）
 //   base64url (无 padding): UzKKqVLOFJuozWM2UGbkKDezvzMpn7crq019eMs0F_k
@@ -439,6 +437,8 @@ fn verify_with_key(
     }
 
     let kind_str = claims.kind.as_deref().unwrap_or("-");
+    // 商业安全铁律：内部验签算法、keyId、令牌类型与到期时间戳仅限调试 tracing 输出，
+    // 绝不写入用户可见运行日志与导出诊断文本，防止逆向分析授权校验链路。
     tracing::debug!(
         "Ed25519 验签通过：keyId={} kind={} expiresAt={}",
         envelope.key_id,
@@ -446,12 +446,11 @@ fn verify_with_key(
         exp
     );
     if should_log_ed25519_pass(&envelope.key_id, kind_str, now) {
-        crate::core::logger::info(
-            MOD_PRO,
-            &format!(
-                "Ed25519 验签通过：keyId={} kind={} expiresAt={}",
-                envelope.key_id, kind_str, exp
-            ),
+        tracing::info!(
+            "token signature verified: keyId={} kind={} expiresAt={}",
+            envelope.key_id,
+            kind_str,
+            exp
         );
     }
     Ok(claims)
