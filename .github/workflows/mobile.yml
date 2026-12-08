@@ -7,6 +7,15 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner target (auto: self-hosted macOS X64 on prism-Alpha, GitHub-hosted on Prism)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - self-hosted
+          - github-hosted
 
 permissions:
   contents: write
@@ -18,19 +27,26 @@ env:
 jobs:
   android:
     name: Build Android APK
-    runs-on: ubuntu-24.04
-    env:
-      # init / build 两个步骤都要通过 NDK_HOME 找到 NDK；
-      # 路径为 GitHub Ubuntu runner 标准 SDK 位置（不用 env 上下文：
-      # 它不包含系统级环境变量）
-      NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+    # prism-Alpha 仓库默认路由至自建 macOS X64 Runner（xSirdeiMac），主仓 Prism 保持 ubuntu-24.04 避免挂起；
+    # 亦可在 workflow_dispatch 手动切换 self-hosted / github-hosted。
+    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'ubuntu-24.04' }}
     steps:
+      # 自建 macOS Runner 补齐 PATH，避免 launchd 默认极简环境找不到 cargo / brew / go
+      - name: Prepare runner PATH
+        shell: bash
+        run: |
+          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+            fi
+          done
+          echo "Runner: $(uname -a)"
+
       # ubuntu-24.04 runner 可用空间仅 ~14GB，而本 job 需要同时承载
-      # 4 个 Android target 的 Rust release 构建 + NDK + Go 内核 + Gradle，
-      # 峰值远超于此（此前连续多次因 "No space left on device" 失败，
-      # 且 runner 磁盘写满时连失败日志都无法落盘）。job 开始时定点
-      # 清除构建用不到的预装大型工具链，可释放 ~20GB。
+      # Android Rust release 构建 + NDK + Go 内核 + Gradle，
+      # 仅在 Linux 托管 Runner 上清理无用预装工具链释放空间（自建 macOS Runner 自动跳过）。
       - name: Free disk space
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set +e
@@ -182,11 +198,14 @@ jobs:
               }
           }
           EOF
-          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          mkdir -p "$HOME/.gradle"
+          if ! grep -q "org.gradle.internal.http.connectionTimeout" "$HOME/.gradle/gradle.properties" 2>/dev/null; then
+            cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
           systemProp.org.gradle.internal.http.connectionTimeout=60000
           systemProp.org.gradle.internal.http.socketTimeout=60000
           org.gradle.workers.max=4
           EOF
+          fi
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -199,6 +218,42 @@ jobs:
             build-tools;34.0.0
             build-tools;35.0.0
             ndk;27.2.12479018
+
+      # 动态解析跨平台 ANDROID_HOME / NDK_HOME / NDK_HOST_TAG（兼容 Linux 与自建 macOS X64 Runner）
+      - name: Resolve Android SDK & NDK paths
+        shell: bash
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            for cand in "/usr/local/lib/android/sdk" "$HOME/Library/Android/sdk" "$HOME/Android/Sdk"; do
+              if [ -d "$cand" ]; then
+                SDK_ROOT="$cand"
+                break
+              fi
+            done
+          fi
+          test -n "$SDK_ROOT" && test -d "$SDK_ROOT"
+          NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$SDK_ROOT"/ndk/* 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_DIR" && test -d "$NDK_DIR"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            HOST_TAG="darwin-x86_64"
+          else
+            HOST_TAG="linux-x86_64"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOST_TAG=$HOST_TAG" >> "$GITHUB_ENV"
+          for p in "$SDK_ROOT/cmdline-tools/latest/bin" "$SDK_ROOT/platform-tools"; do
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+            fi
+          done
+          echo "Resolved ANDROID_HOME=$SDK_ROOT NDK_HOME=$NDK_DIR HOST_TAG=$HOST_TAG"
 
       - name: Accept SDK licenses
         run: yes | sdkmanager --licenses || true
@@ -214,19 +269,28 @@ jobs:
       # cargo：ring 等带 C 源码的 crate 会重新执行 build script，cc-rs 探测
       # 不到 NDK r23+ 已移除的无 API 级别后缀 aarch64-linux-android-clang
       # （ring 的 rerun-if-env 指纹从"已设置"变"未设置"也会触发重编译）。
-      # 写入 CARGO_HOME/config.toml 后对任意 cwd 的 cargo 调用都生效。
+      # 写入 CARGO_HOME/config.toml 后对任意 cwd 的 cargo 调用都生效；
+      # 自建 Runner 持久化环境自动幂等刷新，防止历史路径残留。
       - name: Configure cargo NDK toolchain globally
         shell: bash
         run: |
-          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin"
+          test -d "$BIN"
           CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
           mkdir -p "$(dirname "$CFG")"
-          if grep -q "prism-android-ndk" "$CFG" 2>/dev/null; then
-            echo "NDK toolchain already configured"
-            exit 0
+          if [ -f "$CFG" ] && grep -q "prism-android-ndk" "$CFG" 2>/dev/null; then
+            node -e '
+              const fs = require("fs");
+              const p = process.argv[1];
+              const s = fs.readFileSync(p, "utf8");
+              const cleaned = s.replace(/\n?# prism-android-ndk-start[\s\S]*?# prism-android-ndk-end\n?/g, "")
+                               .replace(/\n?# prism-android-ndk[\s\S]*$/g, "");
+              fs.writeFileSync(p, cleaned);
+            ' "$CFG"
           fi
           cat >> "$CFG" <<EOF
 
+          # prism-android-ndk-start
           # prism-android-ndk
           [target.aarch64-linux-android]
           linker = "$BIN/aarch64-linux-android24-clang"
@@ -250,6 +314,7 @@ jobs:
           CC_x86_64_linux_android = "$BIN/x86_64-linux-android24-clang"
           CXX_x86_64_linux_android = "$BIN/x86_64-linux-android24-clang++"
           AR_x86_64_linux_android = "$BIN/llvm-ar"
+          # prism-android-ndk-end
           EOF
           cat "$CFG"
 
@@ -271,7 +336,7 @@ jobs:
         run: |
           set -e
           F=src-tauri/gen/android/app/build.gradle.kts
-          COMPILE_SDK=$(grep -Eo 'compileSdk\s*=\s*[0-9]+' "$F" | grep -Eo '[0-9]+' | head -1)
+          COMPILE_SDK=$(grep -Eo 'compileSdk[[:space:]]*=[[:space:]]*[0-9]+' "$F" | grep -Eo '[0-9]+' | head -1)
           echo "Detected compileSdk=${COMPILE_SDK:-unknown}"
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           if [ -n "$COMPILE_SDK" ]; then
@@ -329,9 +394,15 @@ jobs:
         run: |
           set -e
           F=src-tauri/gen/android/app/build.gradle.kts
-          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/g' "$F"
-          sed -i 's/isShrinkResources = true/isShrinkResources = false/g' "$F"
-          sed -i '/optimization/,/}/ s/enable = true/enable = false/' "$F"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            let s = fs.readFileSync(p, "utf8");
+            s = s.replace(/isMinifyEnabled\s*=\s*true/g, "isMinifyEnabled = false");
+            s = s.replace(/isShrinkResources\s*=\s*true/g, "isShrinkResources = false");
+            s = s.replace(/(optimization\s*\{[^}]*?)enable\s*=\s*true/g, "$1enable = false");
+            fs.writeFileSync(p, s, "utf8");
+          ' "$F"
           echo "--- release buildType ---"
           sed -n '/getByName("release")/,/^        }/p' "$F"
           # 首字节 BOM 校验：proguard-rules.pro 绝不允许 0xEF 开头
@@ -382,7 +453,7 @@ jobs:
         run: |
           set -e
           go mod tidy
-          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin"
           build() {
             arch="$1"; goarch="$2"; cc="$3"; target="$4"
             CGO_ENABLED=1 GOOS=android GOARCH="$goarch" \
@@ -419,7 +490,7 @@ jobs:
         id: prebuild
         shell: bash
         run: |
-          BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BIN="$NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin"
           export TAURI_ANDROID_PROJECT_PATH="$PWD/src-tauri/gen/android"
           export TAURI_ANDROID_PACKAGE_UNESCAPED="com.prism.proxy"
           export WRY_ANDROID_PACKAGE="com.prism.proxy"
@@ -581,9 +652,11 @@ jobs:
 
           KS="$HOME/.android/prism-ci.keystore"
           mkdir -p "$HOME/.android"
-          keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
-            -alias prism -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Prism, OU=Mobile, O=Prism, L=NA, ST=NA, C=CN"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+              -alias prism -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Prism, OU=Mobile, O=Prism, L=NA, ST=NA, C=CN"
+          fi
 
           find src-tauri/gen/android/app/build/outputs/apk -name "*-unsigned.apk" -type f \
             | while IFS= read -r apk; do
@@ -618,8 +691,19 @@ jobs:
 
   ios:
     name: Build TrollStore IPA
-    runs-on: macos-15
+    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'macos-15' }}
     steps:
+      - name: Prepare self-hosted macOS environment
+        shell: bash
+        run: |
+          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+            fi
+          done
+          rm -f Prism-*-TrollStore.ipa 2>/dev/null || true
+          echo "Runner: $(uname -a)"
+
       - uses: actions/checkout@v4
 
       - name: Setup Node
@@ -639,7 +723,21 @@ jobs:
           workspaces: src-tauri
 
       - name: Select Xcode
-        run: sudo xcode-select -switch /Applications/Xcode.app
+        shell: bash
+        run: |
+          set -e
+          CUR_DEV=$(xcode-select -p 2>/dev/null || true)
+          echo "Current DEVELOPER_DIR: ${CUR_DEV:-unset}"
+          if [ -d "/Applications/Xcode.app/Contents/Developer" ] && [ "$CUR_DEV" != "/Applications/Xcode.app/Contents/Developer" ]; then
+            if sudo -n xcode-select -switch /Applications/Xcode.app 2>/dev/null; then
+              echo "Switched Xcode via sudo"
+            else
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+              export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+              echo "Selected Xcode via DEVELOPER_DIR (non-sudo self-hosted)"
+            fi
+          fi
+          xcodebuild -version
 
       # 【APP-13 任务2】3 秒 Fail-Fast 预检：对扩展源码先做 swiftc -typecheck，
       # 避免 PacketTunnelProvider.swift 的作用域/未定义变量错误拖到 xcodebuild
@@ -771,8 +869,16 @@ jobs:
 
       # 注入系统 VPN 网络扩展（PacketTunnelProvider target + 主 App 隧道控制器）
       - name: Inject iOS VPN extension
+        shell: bash
         run: |
-          gem list xcodeproj -i >/dev/null 2>&1 || sudo gem install xcodeproj --no-document
+          set -e
+          if ! ruby -e 'require "xcodeproj"' >/dev/null 2>&1; then
+            USER_GEM_DIR=$(ruby -e 'puts Gem.user_dir')
+            export GEM_PATH="${USER_GEM_DIR}:$(ruby -e 'puts Gem.path.join(":")')"
+            if ! ruby -e 'require "xcodeproj"' >/dev/null 2>&1; then
+              gem install --user-install xcodeproj --no-document || sudo -n gem install xcodeproj --no-document
+            fi
+          fi
           ruby scripts/inject-ios-vpn.rb
 
       # 注入完成后 Xcode 实际编译的是 gen/apple 下的副本（此前 3 秒预检只查
@@ -1237,7 +1343,7 @@ jobs:
 
   build-macos:
     name: Build macOS DMG (${{ matrix.arch }})
-    runs-on: macos-15
+    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1249,6 +1355,17 @@ jobs:
             target: x86_64-apple-darwin
             file_arch: x86_64
     steps:
+      - name: Prepare self-hosted macOS environment
+        shell: bash
+        run: |
+          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
+            if [ -d "$p" ]; then
+              echo "$p" >> "$GITHUB_PATH"
+            fi
+          done
+          rm -f Prism_*_macOS_*.dmg 2>/dev/null || true
+          echo "Runner: $(uname -a)"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -1283,19 +1400,33 @@ jobs:
           key: macos-${{ matrix.arch }}
 
       - name: Select Xcode
-        run: sudo xcode-select -switch /Applications/Xcode.app
+        shell: bash
+        run: |
+          set -e
+          CUR_DEV=$(xcode-select -p 2>/dev/null || true)
+          echo "Current DEVELOPER_DIR: ${CUR_DEV:-unset}"
+          if [ -d "/Applications/Xcode.app/Contents/Developer" ] && [ "$CUR_DEV" != "/Applications/Xcode.app/Contents/Developer" ]; then
+            if sudo -n xcode-select -switch /Applications/Xcode.app 2>/dev/null; then
+              echo "Switched Xcode via sudo"
+            else
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+              export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+              echo "Selected Xcode via DEVELOPER_DIR (non-sudo self-hosted)"
+            fi
+          fi
+          xcodebuild -version
 
       - name: Install frontend deps
         run: npm ci
 
-      # 桌面端 sing-box 以 sidecar 随包分发（bundle.externalBin），
+      # 桌面端内核以 prism-core sidecar 随包分发（bundle.externalBin），
       # 构建前必须按目标平台抓取并校验架构，否则 tauri build 会因缺少 externalBin 失败
-      - name: Fetch sing-box sidecar & geo databases (${{ matrix.arch }})
+      - name: Fetch prism-core sidecar & geo databases (${{ matrix.arch }})
         shell: bash
         run: |
           set -e
           node scripts/fetch-kernel.cjs --force-geo --triplet ${{ matrix.target }}
-          TARGET_BIN="src-tauri/binaries/sing-box-${{ matrix.target }}"
+          TARGET_BIN="src-tauri/binaries/prism-core-${{ matrix.target }}"
           test -f "$TARGET_BIN"
           test -f src-tauri/binaries/geoip.db
           test -f src-tauri/binaries/geosite.db
@@ -1365,7 +1496,7 @@ jobs:
           chmod +x "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
 
           xattr -crs "$APP_BUNDLE" || true
-          find "$APP_BUNDLE" -type f -name "sing-box*" -exec chmod +x {} + 2>/dev/null || true
+          find "$APP_BUNDLE" -type f -name "prism-core*" -exec chmod +x {} + 2>/dev/null || true
           codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/prism-tun-helper"
           codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$APP_BUNDLE"
 

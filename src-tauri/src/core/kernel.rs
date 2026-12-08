@@ -167,6 +167,12 @@ impl KernelHandle {
             .context("failed to serialize kernel config")?;
         std::fs::write(&config_path, &config_bytes)
             .context("failed to write kernel config.json")?;
+        // 最小权限落盘：仅当前用户可读运行时配置（防同机其他低权限进程窥探）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         // 2. 清空旧内核日志，接管子进程 stdout/stderr（Go 日志默认写 stderr）
         let log_path = config.work_dir.join("kernel.log");
@@ -254,7 +260,7 @@ impl KernelHandle {
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("macOS TUN 特权助手任务异常退出: {e}"))??;
-                tracing::info!("sing-box started via macOS TUN helper, PID: {}", helper_pid);
+                tracing::info!("prism-core started via macOS TUN helper, PID: {}", helper_pid);
                 Some(helper_pid)
             } else {
                 None
@@ -285,7 +291,7 @@ impl KernelHandle {
                 let mut child = cmd.spawn().context("内核进程启动失败")?;
 
                 let pid = child.id().context("内核进程启动后立即退出")?;
-                tracing::info!("sing-box process started, PID: {}", pid);
+                tracing::info!("prism-core process started, PID: {}", pid);
                 register_kernel_pid(pid);
 
                 spawn_log_pipe(
@@ -310,7 +316,7 @@ impl KernelHandle {
         // 25ms 细粒度轮询（600 次 = 15s 总上限），内核就绪瞬间即放行。
         for attempt in 0..600u32 {
             if let Ok(value) = api.get_version().await {
-                tracing::info!("sing-box ready: {}", value);
+                tracing::info!("prism-core ready: {}", value);
                 ready = true;
                 break;
             }
@@ -452,7 +458,7 @@ impl KernelHandle {
 
     /// 优雅停止内核
     pub async fn shutdown(&self) -> Result<()> {
-        tracing::info!("shutting down sing-box process {}", self.pid);
+        tracing::info!("shutting down prism-core process {}", self.pid);
 
         // 先终止事件流任务，防止 stop/start 后订阅者翻倍
         // 锁守卫必须在 await 前释放（parking_lot 守卫不是 Send）
@@ -513,8 +519,12 @@ impl KernelHandle {
         crate::platform::ios::stop_tunnel();
 
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        clear_kernel_pid(self.pid);
-        tracing::info!("sing-box process {} stopped", self.pid);
+        {
+            clear_kernel_pid(self.pid);
+            // 桌面端正常断开后及时擦除明文运行时配置，减少磁盘残留暴露面
+            let _ = std::fs::remove_file(self.config.work_dir.join("config.json"));
+        }
+        tracing::info!("prism-core process {} stopped", self.pid);
         Ok(())
     }
 
@@ -915,13 +925,13 @@ fn ensure_geo_databases(config: &KernelConfig, app_handle: &AppHandle) -> Result
     Ok(())
 }
 
-/// work_dir 下的内核二进制最终路径（桌面：手动放置/历史落盘位置）
+/// work_dir 下的内核二进制最终路径（桌面：统一封装命名 prism-core）
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn kernel_binary_path(work_dir: &std::path::Path) -> PathBuf {
     let exe = if cfg!(windows) {
-        "sing-box.exe"
+        "prism-core.exe"
     } else {
-        "sing-box"
+        "prism-core"
     };
     work_dir.join(exe)
 }

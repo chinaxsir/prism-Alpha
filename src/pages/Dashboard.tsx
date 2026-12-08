@@ -1855,10 +1855,10 @@ function TrafficWaveformCard({
         </div>
       </div>
 
-      {/* 下部：1:1 真实像素双轨波形画布（移动端 / PC 零拉伸畸变、零裁切） */}
+      {/* 下部：1:1 真实像素无边框双轨波形画布（对齐 Surge / Shadowrocket 极简风格：去除嵌套内框，呼吸感更强） */}
       <div
         ref={canvasRef}
-        className="relative flex-1 min-h-[84px] md:min-h-[124px] mt-2 md:mt-2.5 w-full overflow-hidden rounded-xl border border-border/60 bg-surface/50"
+        className="relative flex-1 min-h-[84px] md:min-h-[124px] mt-2 md:mt-2.5 w-full overflow-hidden"
       >
         <svg
           viewBox={`0 0 ${W} ${H}`}
@@ -1988,9 +1988,9 @@ function TrafficWaveformCard({
           )}
         </svg>
 
-        {/* 动态量程上限标尺（仅运行且有信号时轻盈展示，移动端与 PC 均不遮挡曲线） */}
+        {/* 动态量程上限轻盈角标（无外框，极低视觉干扰） */}
         {running && hasAnySignal && (
-          <span className="pointer-events-none absolute right-2 top-1.5 rounded-md bg-surface-card/80 px-1.5 py-0.5 font-mono text-[9px] md:text-[10px] text-text-muted tabular-nums backdrop-blur-sm border border-border/50">
+          <span className="pointer-events-none absolute right-1 top-0.5 font-mono text-[9px] md:text-[10px] text-text-muted/70 tabular-nums">
             {formatSpeed(dynamicMax)}
           </span>
         )}

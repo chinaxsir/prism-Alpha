@@ -10,7 +10,7 @@
     "active": true,
     "targets": "all",
     "externalBin": [
-      "binaries/sing-box"
+      "binaries/prism-core"
     ],
     "resources": [
       "binaries/geoip.db",

@@ -660,7 +660,7 @@ try {
   const hostTriple = /host:\s*(\S+)/.exec(execSync('rustc -vV', { encoding: 'utf8' }))?.[1];
   if (hostTriple) {
     const ext = process.platform === 'win32' ? '.exe' : '';
-    ensurePlaceholder(`src-tauri/binaries/sing-box-${hostTriple}${ext}`, '');
+    ensurePlaceholder(`src-tauri/binaries/prism-core-${hostTriple}${ext}`, '');
   }
 } catch { /* rustc 不可用时交由 cargoCheck 报错 */ }
 if (compilePlaceholders.length) {

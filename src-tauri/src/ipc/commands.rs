@@ -1305,33 +1305,46 @@ fn manual_lock_keeps_node(state: &AppState, available: &[String]) -> bool {
     true
 }
 
-/// 解析 sing-box 二进制位置，优先级：
-/// 1. 环境变量 PRISM_KERNEL_PATH
-/// 2. 内核工作目录内 sing-box[.exe]（历史版本/手动放置位置）
-/// 3. 主程序同级目录 sing-box[.exe]
-/// （iOS/Android 内核内嵌于主程序，无独立二进制可解析）
+/// 解析桌面端内核二进制位置（商业防劫持优先级）：
+/// 1. 仅调试模式允许环境变量 PRISM_KERNEL_PATH（发布包彻底禁止环境变量劫持）
+/// 2. 主程序签名安装包同级目录 prism-core[.exe]（绝对优先于用户可写目录）
+/// 3. 内核工作目录内 prism-core[.exe]
+/// 4. 仅调试模式兼容历史遗留 sing-box[.exe]
+/// （iOS/Android 内核内嵌于主程序/扩展，无独立外部二进制）
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn resolve_kernel_path(
     work_dir: &std::path::Path,
 ) -> anyhow::Result<std::path::PathBuf> {
     let exe_name = if cfg!(windows) {
+        "prism-core.exe"
+    } else {
+        "prism-core"
+    };
+    #[cfg(debug_assertions)]
+    let legacy_name = if cfg!(windows) {
         "sing-box.exe"
     } else {
         "sing-box"
     };
 
-    let candidates: Vec<std::path::PathBuf> = match std::env::var("PRISM_KERNEL_PATH") {
-        Ok(path) => vec![path.into()],
-        Err(_) => {
-            let mut list = vec![crate::core::kernel::kernel_binary_path(work_dir)];
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                list.push(dir.join(exe_name));
-            }
-            list
-        }
-    };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("PRISM_KERNEL_PATH")
+        && !path.trim().is_empty()
+    {
+        candidates.push(path.into());
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(exe_name));
+        #[cfg(debug_assertions)]
+        candidates.push(dir.join(legacy_name));
+    }
+    candidates.push(crate::core::kernel::kernel_binary_path(work_dir));
+    #[cfg(debug_assertions)]
+    candidates.push(work_dir.join(legacy_name));
 
     for path in candidates {
         if path.is_file() {
@@ -1340,7 +1353,7 @@ pub(crate) fn resolve_kernel_path(
         }
     }
 
-    anyhow::bail!("未找到内核二进制")
+    anyhow::bail!("未找到内核组件，请重新安装应用")
 }
 
 #[tauri::command]
@@ -6191,22 +6204,20 @@ pub async fn get_runtime_snapshot(
                             };
                             (smooth_down as u64, smooth_up as u64)
                         } else if dt > 10.0 && total_down >= prev_down && total_up >= prev_up {
-                            // 移动端 App 退后台被系统挂起后恢复：按后台期间真实累计字节均值回填波形，
-                            // 既不额外耗电唤醒后台扩展，回前台瞬间波形也连续不断档
+                            // 移动端 App 退后台挂起后恢复：只记录当前瞬时均值单点，
+                            // 绝不再往 36s 窗口铺满相同平顶直线（杜绝亮屏后波形左侧出现僵硬水平横杠）
                             let avg_down = ((total_down - prev_down) as f64 / dt) as u64;
                             let avg_up = ((total_up - prev_up) as f64 / dt) as u64;
-                            let gap_secs = (dt.round() as usize).clamp(1, 36);
-                            backfill_gap = Some((gap_secs, avg_down, avg_up));
+                            backfill_gap = Some((1, avg_down, avg_up));
                             (avg_down, avg_up)
                         } else if total_down > 0 || total_up > 0 {
                             // 后台期间内核软重启导致累计量小于旧基准（如 en0->pdp_ip0 切网）：
-                            // 用新会话已累计字节均值回填，避免唤醒后波形一片空白停在 0 B/s
+                            // 同样仅补单点自然衔接，不伪造整段平顶高原
                             let window_secs = dt.clamp(1.0, 36.0);
                             let avg_down = (total_down as f64 / window_secs) as u64;
                             let avg_up = (total_up as f64 / window_secs) as u64;
                             if dt > 10.0 {
-                                let gap_secs = (window_secs.round() as usize).clamp(1, 36);
-                                backfill_gap = Some((gap_secs, avg_down, avg_up));
+                                backfill_gap = Some((1, avg_down, avg_up));
                             }
                             (avg_down, avg_up)
                         } else {
@@ -6238,21 +6249,17 @@ pub async fn get_runtime_snapshot(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some((gap_secs, avg_down, avg_up)) = backfill_gap {
+        if let Some((_gap_secs, avg_down, avg_up)) = backfill_gap {
+            // 挂起恢复后清掉陈旧滞后历史，只写入当前恢复单点，让实时波形从自然基线起波
+            let day = now_secs % 86400;
+            let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
             let mut hist = state.traffic_history.write();
-            for offset in (0..gap_secs).rev() {
-                let s = now_secs.saturating_sub(offset as u64);
-                let day = s % 86400;
-                let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);
-                hist.push_back(crate::core::state::TrafficSample {
-                    time: ts,
-                    up: avg_up,
-                    down: avg_down,
-                });
-            }
-            while hist.len() > 60 {
-                hist.pop_front();
-            }
+            hist.clear();
+            hist.push_back(crate::core::state::TrafficSample {
+                time: ts,
+                up: avg_up,
+                down: avg_down,
+            });
         } else if let Some((down, up)) = display {
             let day = now_secs % 86400;
             let ts = format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60);

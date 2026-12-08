@@ -237,7 +237,11 @@ function findBinary(dir, exeSuffix) {
 async function ensureKernel(triplet, force) {
   const asset = assetForTriplet(triplet);
   const exeSuffix = triplet.includes("windows") ? ".exe" : "";
-  const target = path.join(OUT_DIR, `sing-box-${triplet}${exeSuffix}`);
+  const target = path.join(OUT_DIR, `prism-core-${triplet}${exeSuffix}`);
+  const legacy = path.join(OUT_DIR, `sing-box-${triplet}${exeSuffix}`);
+  if (fs.existsSync(legacy)) {
+    fs.rmSync(legacy, { force: true });
+  }
 
   if (!force && fs.existsSync(target)) {
     console.log(`[fetch-kernel] 已存在，跳过: ${path.relative(ROOT, target)}（--force 可重新下载）`);

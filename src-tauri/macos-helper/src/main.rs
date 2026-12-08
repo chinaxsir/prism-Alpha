@@ -18,10 +18,10 @@ use std::io::Read;
 use std::path::Path;
 
 /// 协议/助手版本号：仅当助手协议或行为变更时递增，避免前端小版本升级重复弹窗索要密码
-pub const HELPER_VERSION: &str = "1";
+pub const HELPER_VERSION: &str = "2";
 
 pub const HELPER_DIR: &str = "/Library/Application Support/com.prism.proxy/helper";
-pub const SINGBOX_PATH: &str = "/Library/Application Support/com.prism.proxy/helper/sing-box";
+pub const SINGBOX_PATH: &str = "/Library/Application Support/com.prism.proxy/helper/prism-core";
 pub const TOKEN_PATH: &str = "/Library/Application Support/com.prism.proxy/helper/auth.token";
 pub const SOCKET_PATH: &str = "/var/run/com.prism.proxy.helper.sock";
 

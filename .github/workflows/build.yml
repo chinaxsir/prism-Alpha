@@ -42,9 +42,9 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
-      # sing-box 内核以 sidecar 随包分发（bundle.externalBin），
+      # 桌面端内核以 prism-core sidecar 随包分发（bundle.externalBin），
       # 构建前必须按目标平台抓取，否则 tauri build 会因缺少 externalBin 失败
-      - name: Fetch sing-box sidecar & latest geo databases
+      - name: Fetch prism-core sidecar & latest geo databases
         run: node scripts/fetch-kernel.cjs --force-geo --triplet ${{ matrix.target }}
 
       # 硬校验：内核 sidecar 与 geo 数据库必须随包分发——
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -e
           ls -1 src-tauri/binaries/
-          SIDECAR="src-tauri/binaries/sing-box-${{ matrix.target }}"
+          SIDECAR="src-tauri/binaries/prism-core-${{ matrix.target }}"
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then SIDECAR="$SIDECAR.exe"; fi
           test -f "$SIDECAR"
           test -f src-tauri/binaries/geoip.db

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 /// 必须与 `src-tauri/macos-helper/src/main.rs` 中的 `HELPER_VERSION` 保持一致
-pub const HELPER_VERSION: &str = "1";
+pub const HELPER_VERSION: &str = "2";
 pub const HELPER_LABEL: &str = "com.prism.proxy.helper";
 pub const HELPER_DIR: &str = "/Library/Application Support/com.prism.proxy/helper";
 pub const HELPER_BIN_PATH: &str = "/Library/Application Support/com.prism.proxy/helper/prism-tun-helper";
@@ -266,12 +266,13 @@ OWNER_GID={owner_gid}
 /usr/bin/codesign --verify "$HELPER_DIR/prism-tun-helper.new" >/dev/null 2>&1 || /usr/bin/codesign --force --sign - "$HELPER_DIR/prism-tun-helper.new" >/dev/null 2>&1 || true
 /bin/mv -f "$HELPER_DIR/prism-tun-helper.new" "$HELPER_DIR/prism-tun-helper"
 
-/bin/cp -f "$SRC_SINGBOX" "$HELPER_DIR/sing-box.new"
-/usr/sbin/chown root:wheel "$HELPER_DIR/sing-box.new"
-/bin/chmod 0755 "$HELPER_DIR/sing-box.new"
-/usr/bin/xattr -cr "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || true
-/usr/bin/codesign --verify "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || /usr/bin/codesign --force --sign - "$HELPER_DIR/sing-box.new" >/dev/null 2>&1 || true
-/bin/mv -f "$HELPER_DIR/sing-box.new" "$HELPER_DIR/sing-box"
+/bin/cp -f "$SRC_SINGBOX" "$HELPER_DIR/prism-core.new"
+/usr/sbin/chown root:wheel "$HELPER_DIR/prism-core.new"
+/bin/chmod 0755 "$HELPER_DIR/prism-core.new"
+/usr/bin/xattr -cr "$HELPER_DIR/prism-core.new" >/dev/null 2>&1 || true
+/usr/bin/codesign --verify "$HELPER_DIR/prism-core.new" >/dev/null 2>&1 || /usr/bin/codesign --force --sign - "$HELPER_DIR/prism-core.new" >/dev/null 2>&1 || true
+/bin/mv -f "$HELPER_DIR/prism-core.new" "$HELPER_DIR/prism-core"
+/bin/rm -f "$HELPER_DIR/sing-box" "$HELPER_DIR/sing-box.new"
 
 TOKEN=$(/usr/bin/od -An -tx1 -N32 /dev/urandom | /usr/bin/tr -d ' \t\r\n')
 printf '%s\n' "$TOKEN" > "$HELPER_DIR/auth.token.new"
@@ -768,8 +769,8 @@ mod tests {
     #[test]
     fn shell_quote_escapes_spaces_and_single_quotes() {
         assert_eq!(
-            shell_quote("/Applications/Prism.app/Contents/MacOS/sing-box"),
-            "'/Applications/Prism.app/Contents/MacOS/sing-box'"
+            shell_quote("/Applications/Prism.app/Contents/MacOS/prism-core"),
+            "'/Applications/Prism.app/Contents/MacOS/prism-core'"
         );
         assert_eq!(
             shell_quote("/Users/O'Connor/Application Support/test; rm -rf /"),
@@ -781,7 +782,7 @@ mod tests {
     fn install_script_contains_atomic_install_and_security_controls() {
         let script = build_install_script(
             Path::new("/Volumes/Prism 1.0/Prism.app/Contents/MacOS/prism-tun-helper"),
-            Path::new("/Volumes/Prism 1.0/Prism.app/Contents/MacOS/sing-box"),
+            Path::new("/Volumes/Prism 1.0/Prism.app/Contents/MacOS/prism-core"),
             501,
             20,
         );
@@ -789,7 +790,7 @@ mod tests {
         assert!(script.contains("OWNER_UID=501"));
         assert!(script.contains("OWNER_GID=20"));
         assert!(script.contains("prism-tun-helper.new"));
-        assert!(script.contains("sing-box.new"));
+        assert!(script.contains("prism-core.new"));
         assert!(script.contains("chmod 0600 \"$HELPER_DIR/auth.token.new\""));
         assert!(script.contains("chown \"${OWNER_UID}:${OWNER_GID}\""));
         assert!(script.contains("xattr -cr"));
@@ -805,10 +806,10 @@ mod tests {
     #[test]
     fn protocol_parse_roundtrips() {
         let status = parse_status_response(
-            "OK status version=1 singbox_sha256=abcdef0123456789 running_pid=1234 owner_pid=5678\n",
+            "OK status version=2 singbox_sha256=abcdef0123456789 running_pid=1234 owner_pid=5678\n",
         )
         .unwrap();
-        assert_eq!(status.version, "1");
+        assert_eq!(status.version, "2");
         assert_eq!(status.singbox_sha256, "abcdef0123456789");
         assert_eq!(status.running_pid, 1234);
         assert_eq!(status.owner_pid, 5678);
