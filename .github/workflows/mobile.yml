@@ -7,15 +7,6 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Runner target (auto: self-hosted macOS X64 on prism-Alpha, GitHub-hosted on Prism)"
-        type: choice
-        default: auto
-        options:
-          - auto
-          - self-hosted
-          - github-hosted
 
 permissions:
   contents: write
@@ -27,26 +18,17 @@ env:
 jobs:
   android:
     name: Build Android APK
-    # prism-Alpha 仓库默认路由至自建 macOS X64 Runner（xSirdeiMac），主仓 Prism 保持 ubuntu-24.04 避免挂起；
-    # 亦可在 workflow_dispatch 手动切换 self-hosted / github-hosted。
-    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
+    env:
+      # init / build 两个步骤都要通过 NDK_HOME 找到 NDK；
+      # 路径为 GitHub Ubuntu runner 标准 SDK 位置（不用 env 上下文：
+      # 它不包含系统级环境变量）
+      NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
     steps:
-      # 自建 macOS Runner 补齐 PATH，避免 launchd 默认极简环境找不到 cargo / brew / go
-      - name: Prepare runner PATH
-        shell: bash
-        run: |
-          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
-            if [ -d "$p" ]; then
-              echo "$p" >> "$GITHUB_PATH"
-            fi
-          done
-          echo "Runner: $(uname -a)"
-
       # ubuntu-24.04 runner 可用空间仅 ~14GB，而本 job 需要同时承载
       # Android Rust release 构建 + NDK + Go 内核 + Gradle，
-      # 仅在 Linux 托管 Runner 上清理无用预装工具链释放空间（自建 macOS Runner 自动跳过）。
+      # 清除构建用不到的预装大型工具链，可释放 ~20GB。
       - name: Free disk space
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set +e
@@ -691,19 +673,8 @@ jobs:
 
   ios:
     name: Build TrollStore IPA
-    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'macos-15' }}
+    runs-on: macos-15
     steps:
-      - name: Prepare self-hosted macOS environment
-        shell: bash
-        run: |
-          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
-            if [ -d "$p" ]; then
-              echo "$p" >> "$GITHUB_PATH"
-            fi
-          done
-          rm -f Prism-*-TrollStore.ipa 2>/dev/null || true
-          echo "Runner: $(uname -a)"
-
       - uses: actions/checkout@v4
 
       - name: Setup Node
@@ -723,21 +694,7 @@ jobs:
           workspaces: src-tauri
 
       - name: Select Xcode
-        shell: bash
-        run: |
-          set -e
-          CUR_DEV=$(xcode-select -p 2>/dev/null || true)
-          echo "Current DEVELOPER_DIR: ${CUR_DEV:-unset}"
-          if [ -d "/Applications/Xcode.app/Contents/Developer" ] && [ "$CUR_DEV" != "/Applications/Xcode.app/Contents/Developer" ]; then
-            if sudo -n xcode-select -switch /Applications/Xcode.app 2>/dev/null; then
-              echo "Switched Xcode via sudo"
-            else
-              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
-              export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-              echo "Selected Xcode via DEVELOPER_DIR (non-sudo self-hosted)"
-            fi
-          fi
-          xcodebuild -version
+        run: sudo xcode-select -switch /Applications/Xcode.app
 
       # 【APP-13 任务2】3 秒 Fail-Fast 预检：对扩展源码先做 swiftc -typecheck，
       # 避免 PacketTunnelProvider.swift 的作用域/未定义变量错误拖到 xcodebuild
@@ -1343,7 +1300,7 @@ jobs:
 
   build-macos:
     name: Build macOS DMG (${{ matrix.arch }})
-    runs-on: ${{ ((github.repository == 'chinaxsir/prism-Alpha' && inputs.runner != 'github-hosted') || inputs.runner == 'self-hosted') && fromJSON('["self-hosted", "macOS", "X64"]') || 'macos-15' }}
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -1355,17 +1312,6 @@ jobs:
             target: x86_64-apple-darwin
             file_arch: x86_64
     steps:
-      - name: Prepare self-hosted macOS environment
-        shell: bash
-        run: |
-          for p in "$HOME/.cargo/bin" "/usr/local/bin" "/opt/homebrew/bin" "/usr/local/go/bin" "$HOME/go/bin"; do
-            if [ -d "$p" ]; then
-              echo "$p" >> "$GITHUB_PATH"
-            fi
-          done
-          rm -f Prism_*_macOS_*.dmg 2>/dev/null || true
-          echo "Runner: $(uname -a)"
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -1400,21 +1346,7 @@ jobs:
           key: macos-${{ matrix.arch }}
 
       - name: Select Xcode
-        shell: bash
-        run: |
-          set -e
-          CUR_DEV=$(xcode-select -p 2>/dev/null || true)
-          echo "Current DEVELOPER_DIR: ${CUR_DEV:-unset}"
-          if [ -d "/Applications/Xcode.app/Contents/Developer" ] && [ "$CUR_DEV" != "/Applications/Xcode.app/Contents/Developer" ]; then
-            if sudo -n xcode-select -switch /Applications/Xcode.app 2>/dev/null; then
-              echo "Switched Xcode via sudo"
-            else
-              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
-              export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
-              echo "Selected Xcode via DEVELOPER_DIR (non-sudo self-hosted)"
-            fi
-          fi
-          xcodebuild -version
+        run: sudo xcode-select -switch /Applications/Xcode.app
 
       - name: Install frontend deps
         run: npm ci

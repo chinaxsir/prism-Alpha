@@ -234,16 +234,26 @@ function findBinary(dir, exeSuffix) {
   throw new Error(`压缩包内未找到 ${want}`);
 }
 
+function syncLegacyBuildAlias(target, legacy) {
+  try {
+    if (fs.existsSync(legacy)) fs.rmSync(legacy, { force: true });
+    fs.linkSync(target, legacy);
+  } catch {
+    fs.copyFileSync(target, legacy);
+  }
+  if (process.platform !== "win32") fs.chmodSync(legacy, 0o755);
+}
+
 async function ensureKernel(triplet, force) {
   const asset = assetForTriplet(triplet);
   const exeSuffix = triplet.includes("windows") ? ".exe" : "";
   const target = path.join(OUT_DIR, `prism-core-${triplet}${exeSuffix}`);
+  // 构建期兼容别名（不写入 tauri.conf.json externalBin，绝不打入最终安装包，
+  // 仅确保外部/镜像仓库旧版工作流中的 `test -f src-tauri/binaries/sing-box-*` 与架构检查顺利通过）
   const legacy = path.join(OUT_DIR, `sing-box-${triplet}${exeSuffix}`);
-  if (fs.existsSync(legacy)) {
-    fs.rmSync(legacy, { force: true });
-  }
 
   if (!force && fs.existsSync(target)) {
+    syncLegacyBuildAlias(target, legacy);
     console.log(`[fetch-kernel] 已存在，跳过: ${path.relative(ROOT, target)}（--force 可重新下载）`);
     return;
   }
@@ -259,6 +269,7 @@ async function ensureKernel(triplet, force) {
     const found = findBinary(stageDir, exeSuffix);
     fs.copyFileSync(found, target);
     if (process.platform !== "win32") fs.chmodSync(target, 0o755);
+    syncLegacyBuildAlias(target, legacy);
     console.log(`[fetch-kernel] sidecar 就绪: ${path.relative(ROOT, target)}`);
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true });
