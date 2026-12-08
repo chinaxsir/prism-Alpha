@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Globe2,
   ListFilter,
@@ -15,7 +16,9 @@ import {
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { isIpLiteral, useCoreStore } from "@/stores/core";
+import { useProStore } from "@/stores/pro";
 import { extractRootDomain, isIpHost } from "@/utils/domain";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatBytes } from "@/utils/format";
 
 interface Agg {
@@ -36,7 +39,8 @@ type RuleAction = "DIRECT" | "PROXY" | "REJECT";
 /// 聚合数据由后端在 kernel.rs + events.rs 中持续累积（store.analytics），
 /// 切页与后台不丢；本页仅保留规则类型的本地查询。
 export default function Analytics() {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
+  const proUnlocked = useProStore((s) => s.unlocked);
   const status = useCoreStore((s) => s.status);
   const analytics = useCoreStore((s) => s.analytics);
   const ipToDomain = useCoreStore((s) => s.ipToDomain);
@@ -203,7 +207,7 @@ export default function Analytics() {
       setRuleHost(null);
     } catch (e) {
       console.error("quick rule failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
@@ -274,7 +278,7 @@ export default function Analytics() {
               className="w-full rounded-lg bg-background border border-border px-2.5 py-1.5 text-xs text-text placeholder:text-text-muted focus:border-accent focus:outline-none"
             />
           }
-          onAddRule={(k) => setRuleHost(k)}
+          onAddRule={proUnlocked ? (k) => setRuleHost(k) : undefined}
           headerExtra={
             <div className="inline-flex rounded-lg bg-background p-0.5 border border-border text-[11px]">
               <button
@@ -337,51 +341,54 @@ export default function Analytics() {
         />
       </div>
 
-      {/* 【APP49 任务4】快捷规则弹层：直连 / 代理 / 拦截（默认高亮直连） */}
-      {ruleHost && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => setRuleHost(null)}
-        >
+      {/* 【APP49 任务4】快捷规则弹层：直连 / 代理 / 拦截（仅 Pro 展示，走 Portal 挂载至 body 杜绝裁剪） */}
+      {ruleHost &&
+        proUnlocked &&
+        createPortal(
           <div
-            className="w-full max-w-xs rounded-xl bg-surface-card p-4 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setRuleHost(null)}
           >
-            <div className="mb-3 text-sm font-medium">
-              {t("analytics.addRuleTitle", { host: ruleHost })}
-            </div>
-            <div className="space-y-2">
-              {(
-                [
-                  ["DIRECT", "analytics.ruleDirect"],
-                  ["PROXY", "analytics.ruleProxy"],
-                  ["REJECT", "analytics.ruleReject"],
-                ] as const
-              ).map(([action, key], i) => (
-                <button
-                  key={action}
-                  type="button"
-                  onClick={() => void applyQuickRule(action)}
-                  className={`w-full rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                    i === 0
-                      ? "bg-accent/15 text-accent hover:bg-accent/25"
-                      : "bg-surface-hover text-gray-200 hover:bg-accent/20 hover:text-accent"
-                  }`}
-                >
-                  {t(key)}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => setRuleHost(null)}
-              className="mt-3 w-full rounded-lg bg-surface-card py-1.5 text-xs text-gray-400 hover:text-gray-200"
+            <div
+              className="w-full max-w-xs rounded-xl border border-border bg-surface-card p-4 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
             >
-              {t("common.cancel")}
-            </button>
-          </div>
-        </div>
-      )}
+              <div className="mb-3 text-sm font-medium">
+                {t("analytics.addRuleTitle", { host: ruleHost })}
+              </div>
+              <div className="space-y-2">
+                {(
+                  [
+                    ["DIRECT", "analytics.ruleDirect"],
+                    ["PROXY", "analytics.ruleProxy"],
+                    ["REJECT", "analytics.ruleReject"],
+                  ] as const
+                ).map(([action, key], i) => (
+                  <button
+                    key={action}
+                    type="button"
+                    onClick={() => void applyQuickRule(action)}
+                    className={`w-full rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                      i === 0
+                        ? "bg-accent/15 text-accent hover:bg-accent/25"
+                        : "bg-surface-hover text-gray-200 hover:bg-accent/20 hover:text-accent"
+                    }`}
+                  >
+                    {t(key)}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setRuleHost(null)}
+                className="mt-3 w-full rounded-lg bg-surface-card py-1.5 text-xs text-gray-400 hover:text-gray-200"
+              >
+                {t("common.cancel")}
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

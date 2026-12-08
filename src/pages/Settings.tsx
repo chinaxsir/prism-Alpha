@@ -23,6 +23,7 @@ import {
   Ticket,
   Layers,
   Cloud,
+  Download,
   Wrench,
 } from "lucide-react";
 
@@ -60,6 +61,7 @@ import { isDesktop, isMacOS, isMobile } from "@/pro/gating";
 import Switch from "@/components/ui/Switch";
 import { usePrefsStore, type Language, type ThemePref } from "@/stores/prefs";
 import { translateBackendMessage, useTranslation } from "@/i18n";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import {
   clampScrollTop,
   shouldPreventTouchOverscroll,
@@ -431,7 +433,7 @@ export default function Settings() {
   const persistSettings = (next: UserSettings) => {
     saveSettings(next)
       .then(flashAutoSaved)
-      .catch((e) => toast.error(String(e)));
+      .catch((e) => toast.error(sanitizeUiErrorText(e, lang)));
   };
 
   /// 【APP45 任务3】内核网络栈相关（allowLan / mixedPort / ipv6 / blockQuic）：
@@ -534,18 +536,18 @@ export default function Settings() {
       warnings?.forEach((w) => toast.info(w));
     } catch (e) {
       useCoreStore.getState().setGoLanSettings(current);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
   const runModes = MODES.filter((m) => (mobile ? m.key === "tun" : true));
-  const cloudSyncActive = Boolean(
+  const isCloudEligible = Boolean(
     proUnlocked &&
       entitlement.syncAvailable &&
       !entitlement.alpha &&
-      (entitlement.plan === "pro" || entitlement.plan === "team") &&
-      form.cloudBackupAutoSync !== false,
+      (entitlement.plan === "pro" || entitlement.plan === "team"),
   );
+  const cloudSyncActive = isCloudEligible && form.cloudBackupAutoSync !== false;
 
   return (
     <>
@@ -900,10 +902,10 @@ export default function Settings() {
         />
       </SettingsGroup>
 
-      {/* 工具与数据：商业化清爽排版（诊断测试 / 云端备份同步 / 移动端运行日志；分流规则库统一收口至「软件版本」中心，零重复） */}
+      {/* 工具与数据：商业化清爽排版（诊断测试 / 备份与同步 / 移动端运行日志；分流规则库统一收口至「软件版本」中心，零重复） */}
       <SettingsGroup
         title={t("settings.toolsGroup")}
-        desc={t("settings.toolsGroupDesc")}
+        desc={isCloudEligible ? t("settings.toolsGroupDesc") : t("settings.toolsGroupDescLocal")}
         icon={<Wrench size={17} />}
         iconColor="text-surge-blue"
       >
@@ -928,7 +930,7 @@ export default function Settings() {
           <ChevronRight size={14} className="shrink-0 text-gray-600" />
         </button>
 
-        {/* 配置备份与同步（Pro / 买断云端自动备份同步 + 全端本地文件迁移） */}
+        {/* 配置备份与同步（激活 Pro / 买断显示云端自动同步 + 本地迁移；未激活仅显示本地备份与迁移） */}
         <button
           type="button"
           onClick={() => setBackupOpen(true)}
@@ -940,12 +942,22 @@ export default function Settings() {
         >
           <div className="flex items-center gap-3 flex-1 min-w-0">
             <RowIcon>
-              <Cloud size={14} className="text-accent" />
+              {isCloudEligible ? (
+                <Cloud size={14} className="text-accent" />
+              ) : (
+                <Download size={14} className="text-accent" />
+              )}
             </RowIcon>
             <div className="min-w-0">
-              <div className="text-sm truncate">{t("settings.toolBackup")}</div>
+              <div className="text-sm truncate">
+                {isCloudEligible ? t("settings.toolBackup") : t("settings.toolBackupLocal")}
+              </div>
               <div className="text-[11px] text-gray-500 truncate">
-                {cloudSyncActive ? t("settings.toolBackupSyncOn") : t("settings.toolBackupDesc")}
+                {!isCloudEligible
+                  ? t("settings.toolBackupLocalDesc")
+                  : cloudSyncActive
+                    ? t("settings.toolBackupSyncOn")
+                    : t("settings.toolBackupDesc")}
               </div>
             </div>
           </div>
@@ -1246,7 +1258,6 @@ export default function Settings() {
       <BackupMigrateModal
         open={backupOpen}
         onClose={() => setBackupOpen(false)}
-        onOpenActivate={() => setShowActivate(true)}
       />
     </>
   );

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Check, Loader2, Lock, Sparkles } from "lucide-react";
 
 import { Feature } from "@/pro/gating";
@@ -274,9 +275,9 @@ export function ActivateProModal({
     onClose();
   };
 
-  return (
+  const modal = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-[999] flex items-center justify-center bg-black/60 p-4"
       onClick={dismiss}
     >
       <div
@@ -408,6 +409,8 @@ export function ActivateProModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }
 
 /**

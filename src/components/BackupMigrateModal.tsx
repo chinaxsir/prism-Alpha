@@ -10,7 +10,6 @@ import {
   Download,
   Lock,
   RefreshCw,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -40,7 +39,6 @@ import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 interface Props {
   open: boolean;
   onClose: () => void;
-  onOpenActivate?: () => void;
 }
 
 const DEFAULT_SECTIONS: BackupSections = {
@@ -77,12 +75,21 @@ function formatSyncTime(isoOrUnix: string | number | null | undefined): string {
   return d.toLocaleString();
 }
 
-export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Props) {
+export default function BackupMigrateModal({ open, onClose }: Props) {
   const { t, resolved: lang } = useTranslation();
   const entitlement = useProStore((s) => s.entitlement);
   const proUnlocked = useProStore((s) => s.unlocked);
 
-  const [tab, setTab] = useState<"cloud" | "export" | "import">("cloud");
+  const storeCloudEligible = Boolean(
+    proUnlocked &&
+      entitlement.syncAvailable &&
+      !entitlement.alpha &&
+      (entitlement.plan === "pro" || entitlement.plan === "team"),
+  );
+
+  const [tab, setTab] = useState<"cloud" | "export" | "import">(() =>
+    storeCloudEligible ? "cloud" : "export",
+  );
   const [sections, setSections] = useState<BackupSections>({ ...DEFAULT_SECTIONS });
 
   // Cloud Sync state (Pro / Lifetime only)
@@ -130,19 +137,28 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
     if (!open) return;
     setErrorMsg(null);
     setCloudClearArmed(false);
-    void refreshCloud();
-  }, [open, refreshCloud]);
+    if (storeCloudEligible) {
+      setTab("cloud");
+      void refreshCloud();
+    } else {
+      setCloudStatus(null);
+      setTab((prev) => (prev === "cloud" ? "export" : prev));
+    }
+  }, [open, storeCloudEligible, refreshCloud]);
+
+  const isCloudEligible =
+    storeCloudEligible && (cloudStatus ? cloudStatus.eligible : true);
+
+  useEffect(() => {
+    if (open && !isCloudEligible && tab === "cloud") {
+      setTab("export");
+    }
+  }, [open, isCloudEligible, tab]);
 
   if (!open) return null;
 
-  const isCloudEligible =
-    cloudStatus?.eligible ??
-    Boolean(
-      proUnlocked &&
-        entitlement.syncAvailable &&
-        !entitlement.alpha &&
-        (entitlement.plan === "pro" || entitlement.plan === "team"),
-    );
+  const activeTab: "cloud" | "export" | "import" =
+    !isCloudEligible && tab === "cloud" ? "export" : tab;
 
   const toggleSection = (key: keyof BackupSections) => {
     setSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -333,7 +349,18 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
     { key: "settings", label: t("backup.secSettings") },
   ];
 
-  const showSectionPicker = tab !== "cloud" || isCloudEligible;
+  const showSectionPicker = activeTab !== "cloud" || isCloudEligible;
+
+  const visibleTabs = isCloudEligible
+    ? ([
+        { id: "cloud", label: t("backup.tabCloud"), icon: <Cloud size={13} /> },
+        { id: "export", label: t("backup.tabExport"), icon: <Download size={13} /> },
+        { id: "import", label: t("backup.tabImport"), icon: <Upload size={13} /> },
+      ] as const)
+    : ([
+        { id: "export", label: t("backup.tabExport"), icon: <Download size={13} /> },
+        { id: "import", label: t("backup.tabImport"), icon: <Upload size={13} /> },
+      ] as const);
 
   const modal = (
     <div
@@ -348,11 +375,15 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/12 text-accent">
-              <Cloud size={16} />
+              {isCloudEligible ? <Cloud size={16} /> : <Download size={16} />}
             </span>
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-text truncate">{t("backup.title")}</h3>
-              <p className="text-[11px] text-text-muted truncate">{t("backup.subtitle")}</p>
+              <h3 className="text-sm font-semibold text-text truncate">
+                {isCloudEligible ? t("backup.title") : t("backup.titleLocal")}
+              </h3>
+              <p className="text-[11px] text-text-muted truncate">
+                {isCloudEligible ? t("backup.subtitle") : t("backup.subtitleLocal")}
+              </p>
             </div>
           </div>
           <button
@@ -365,16 +396,15 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
           </button>
         </div>
 
-        {/* 三态 Tab：云端同步 / 导出文件 / 导入恢复 */}
+        {/* Tab 栏：Pro / 买断显示「云端同步 / 导出文件 / 导入恢复」，未激活仅显示「导出文件 / 导入恢复」 */}
         <div className="px-5 pt-3.5 shrink-0">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-surface-hover p-1 text-xs">
-            {(
-              [
-                { id: "cloud", label: t("backup.tabCloud"), icon: <Cloud size={13} /> },
-                { id: "export", label: t("backup.tabExport"), icon: <Download size={13} /> },
-                { id: "import", label: t("backup.tabImport"), icon: <Upload size={13} /> },
-              ] as const
-            ).map((item) => (
+          <div
+            className={clsx(
+              "grid gap-1 rounded-xl bg-surface-hover p-1 text-xs",
+              isCloudEligible ? "grid-cols-3" : "grid-cols-2",
+            )}
+          >
+            {visibleTabs.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -384,7 +414,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                 }}
                 className={clsx(
                   "flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors",
-                  tab === item.id
+                  activeTab === item.id
                     ? "bg-accent text-white shadow-sm"
                     : "text-text-muted hover:text-text",
                 )}
@@ -403,148 +433,113 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
             </div>
           )}
 
-          {/* Tab 1：云端自动备份与同步（仅 Pro / 买断） */}
-          {tab === "cloud" && (
+          {/* Tab 1：云端自动备份与同步（仅 Pro / 买断激活后展示） */}
+          {activeTab === "cloud" && isCloudEligible && (
             <>
-              {!isCloudEligible ? (
-                <div className="rounded-2xl border border-accent/25 bg-accent/6 p-4 space-y-3">
-                  <div className="flex items-start gap-3">
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surge-amber/15 text-surge-amber">
-                      <Sparkles size={17} />
-                    </span>
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-sm font-semibold text-text">
-                        {t("backup.cloudProTitle")}
-                      </div>
-                      <p className="text-xs leading-relaxed text-text-muted">
-                        {entitlement.alpha
-                          ? t("backup.cloudAlphaDesc")
-                          : t("backup.cloudProDesc")}
-                      </p>
-                    </div>
+              {/* 自动同步总开关 */}
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface/60 px-3.5 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-text">
+                    {t("backup.cloudAutoTitle")}
                   </div>
-                  {!entitlement.alpha && onOpenActivate && (
+                  <div className="mt-0.5 text-[11px] text-text-muted leading-relaxed">
+                    {t("backup.cloudAutoDesc")}
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(cloudStatus?.autoSync)}
+                  disabled={cloudToggling || cloudStatus?.policyEnabled === false}
+                  onChange={(v) => void handleToggleAutoSync(v)}
+                />
+              </div>
+
+              {/* 云端快照状态卡 */}
+              <div className="rounded-xl border border-border bg-surface/50 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={clsx(
+                        "h-2 w-2 rounded-full shrink-0",
+                        cloudStatus?.policyEnabled === false
+                          ? "bg-amber-500"
+                          : cloudStatus?.exists
+                            ? "bg-emerald-500"
+                            : "bg-gray-400",
+                      )}
+                    />
+                    <span className="font-semibold text-text truncate">
+                      {cloudStatus?.policyEnabled === false
+                        ? t("backup.cloudPolicyOff")
+                        : cloudStatus?.exists
+                          ? t("backup.cloudStatusReady")
+                          : t("backup.cloudStatusEmpty")}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {cloudStatus?.cloud && (
+                      <span className="rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                        {t("backup.cloudRev", { rev: cloudStatus.cloud.revision })}
+                      </span>
+                    )}
                     <button
                       type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenActivate();
-                      }}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-accent py-2.5 text-xs font-semibold text-white hover:bg-accent-hover transition-colors"
+                      disabled={cloudLoading}
+                      onClick={() => void refreshCloud()}
+                      aria-label={t("common.refresh")}
+                      className="rounded-md p-1 text-text-muted hover:bg-surface-hover hover:text-text disabled:opacity-50"
                     >
-                      <Sparkles size={13} />
-                      <span>{t("backup.cloudUpgradeBtn")}</span>
+                      <RefreshCw size={12} className={cloudLoading ? "animate-spin" : ""} />
                     </button>
-                  )}
-                </div>
-              ) : (
-                <>
-                  {/* 自动同步总开关 */}
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface/60 px-3.5 py-3">
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-text">
-                        {t("backup.cloudAutoTitle")}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-text-muted leading-relaxed">
-                        {t("backup.cloudAutoDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={Boolean(cloudStatus?.autoSync)}
-                      disabled={cloudToggling || cloudStatus?.policyEnabled === false}
-                      onChange={(v) => void handleToggleAutoSync(v)}
-                    />
                   </div>
+                </div>
 
-                  {/* 云端快照状态卡 */}
-                  <div className="rounded-xl border border-border bg-surface/50 p-3.5 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={clsx(
-                            "h-2 w-2 rounded-full shrink-0",
-                            cloudStatus?.policyEnabled === false
-                              ? "bg-amber-500"
-                              : cloudStatus?.exists
-                                ? "bg-emerald-500"
-                                : "bg-gray-400",
-                          )}
-                        />
-                        <span className="font-semibold text-text truncate">
-                          {cloudStatus?.policyEnabled === false
-                            ? t("backup.cloudPolicyOff")
-                            : cloudStatus?.exists
-                              ? t("backup.cloudStatusReady")
-                              : t("backup.cloudStatusEmpty")}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {cloudStatus?.cloud && (
-                          <span className="rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] text-accent">
-                            {t("backup.cloudRev", { rev: cloudStatus.cloud.revision })}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          disabled={cloudLoading}
-                          onClick={() => void refreshCloud()}
-                          aria-label={t("common.refresh")}
-                          className="rounded-md p-1 text-text-muted hover:bg-surface-hover hover:text-text disabled:opacity-50"
-                        >
-                          <RefreshCw size={12} className={cloudLoading ? "animate-spin" : ""} />
-                        </button>
-                      </div>
+                {cloudStatus?.exists && cloudStatus.cloud && (
+                  <div className="space-y-1 pt-1 text-[11px] text-text-muted">
+                    <div>
+                      {t("backup.exportSummary", {
+                        subs: cloudStatus.cloud.subsCount,
+                        rules: cloudStatus.cloud.rulesCount,
+                        lan: cloudStatus.cloud.golanCount,
+                        cus: cloudStatus.cloud.gocusCount,
+                      })}
                     </div>
-
-                    {cloudStatus?.exists && cloudStatus.cloud && (
-                      <div className="space-y-1 pt-1 text-[11px] text-text-muted">
-                        <div>
-                          {t("backup.exportSummary", {
-                            subs: cloudStatus.cloud.subsCount,
-                            rules: cloudStatus.cloud.rulesCount,
-                            lan: cloudStatus.cloud.golanCount,
-                            cus: cloudStatus.cloud.gocusCount,
-                          })}
-                        </div>
-                        {cloudStatus.cloud.deviceName && (
-                          <div className="truncate">
-                            {t("backup.cloudFromDevice", {
-                              device: `${cloudStatus.cloud.deviceName}${
-                                cloudStatus.cloud.platform ? ` (${cloudStatus.cloud.platform})` : ""
-                              }`,
-                            })}
-                          </div>
-                        )}
-                        <div>
-                          {t("backup.cloudUpdatedAt", {
-                            time: formatSyncTime(cloudStatus.cloud.updatedAt),
-                          })}
-                        </div>
+                    {cloudStatus.cloud.deviceName && (
+                      <div className="truncate">
+                        {t("backup.cloudFromDevice", {
+                          device: `${cloudStatus.cloud.deviceName}${
+                            cloudStatus.cloud.platform ? ` (${cloudStatus.cloud.platform})` : ""
+                          }`,
+                        })}
                       </div>
                     )}
-                  </div>
-
-                  {/* 恢复模式选择（存在云端备份时展示） */}
-                  {cloudStatus?.exists && (
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {(["merge", "replace"] as const).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => setCloudMode(m)}
-                          className={clsx(
-                            "rounded-lg border py-1.5 text-[11px] font-medium transition-colors",
-                            cloudMode === m
-                              ? "border-accent bg-accent text-white"
-                              : "border-border bg-surface text-text-muted hover:text-text",
-                          )}
-                        >
-                          {m === "merge" ? t("backup.modeMerge") : t("backup.modeReplace")}
-                        </button>
-                      ))}
+                    <div>
+                      {t("backup.cloudUpdatedAt", {
+                        time: formatSyncTime(cloudStatus.cloud.updatedAt),
+                      })}
                     </div>
-                  )}
-                </>
+                  </div>
+                )}
+              </div>
+
+              {/* 恢复模式选择（存在云端备份时展示） */}
+              {cloudStatus?.exists && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(["merge", "replace"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setCloudMode(m)}
+                      className={clsx(
+                        "rounded-lg border py-1.5 text-[11px] font-medium transition-colors",
+                        cloudMode === m
+                          ? "border-accent bg-accent text-white"
+                          : "border-border bg-surface text-text-muted hover:text-text",
+                      )}
+                    >
+                      {m === "merge" ? t("backup.modeMerge") : t("backup.modeReplace")}
+                    </button>
+                  ))}
+                </div>
               )}
             </>
           )}
@@ -583,7 +578,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
           )}
 
           {/* Tab 2：导出文件 */}
-          {tab === "export" && (
+          {activeTab === "export" && (
             <>
               <div className="space-y-2">
                 <input
@@ -645,7 +640,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
           )}
 
           {/* Tab 3：导入恢复 */}
-          {tab === "import" && (
+          {activeTab === "import" && (
             <div className="space-y-2.5">
               <input
                 ref={fileRef}
@@ -744,7 +739,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
 
         {/* 底栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-surface/40 px-5 py-3 shrink-0">
-          {tab === "cloud" && isCloudEligible && cloudStatus?.exists ? (
+          {activeTab === "cloud" && isCloudEligible && cloudStatus?.exists ? (
             <button
               type="button"
               disabled={cloudClearing}
@@ -766,54 +761,44 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
           )}
 
           <div className="flex items-center justify-end gap-2 ml-auto">
-            {tab === "cloud" ? (
-              isCloudEligible ? (
-                <>
-                  {cloudStatus?.exists && (
-                    <button
-                      type="button"
-                      disabled={
-                        cloudPulling ||
-                        cloudPushing ||
-                        !anySectionSelected ||
-                        cloudStatus.policyEnabled === false
-                      }
-                      onClick={() => void handleCloudPull()}
-                      className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-50 transition-colors"
-                    >
-                      <CloudDownload size={13} className="shrink-0" />
-                      <span>
-                        {cloudPulling ? t("backup.cloudPulling") : t("backup.cloudPullBtn")}
-                      </span>
-                    </button>
-                  )}
+            {activeTab === "cloud" && isCloudEligible ? (
+              <>
+                {cloudStatus?.exists && (
                   <button
                     type="button"
                     disabled={
-                      cloudPushing ||
                       cloudPulling ||
+                      cloudPushing ||
                       !anySectionSelected ||
-                      cloudStatus?.policyEnabled === false
+                      cloudStatus.policyEnabled === false
                     }
-                    onClick={() => void handleCloudPush()}
-                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
+                    onClick={() => void handleCloudPull()}
+                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-50 transition-colors"
                   >
-                    <CloudUpload size={13} className="shrink-0" />
+                    <CloudDownload size={13} className="shrink-0" />
                     <span>
-                      {cloudPushing ? t("backup.cloudPushing") : t("backup.cloudPushBtn")}
+                      {cloudPulling ? t("backup.cloudPulling") : t("backup.cloudPullBtn")}
                     </span>
                   </button>
-                </>
-              ) : (
+                )}
                 <button
                   type="button"
-                  onClick={onClose}
-                  className="shrink-0 whitespace-nowrap rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
+                  disabled={
+                    cloudPushing ||
+                    cloudPulling ||
+                    !anySectionSelected ||
+                    cloudStatus?.policyEnabled === false
+                  }
+                  onClick={() => void handleCloudPush()}
+                  className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                 >
-                  {t("common.close")}
+                  <CloudUpload size={13} className="shrink-0" />
+                  <span>
+                    {cloudPushing ? t("backup.cloudPushing") : t("backup.cloudPushBtn")}
+                  </span>
                 </button>
-              )
-            ) : tab === "export" ? (
+              </>
+            ) : activeTab === "export" ? (
               <>
                 <button
                   type="button"

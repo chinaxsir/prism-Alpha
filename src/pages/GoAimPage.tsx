@@ -14,7 +14,9 @@ import clsx from "clsx";
 import {
   clearGoAimPinnedNode,
   exportSingleNodeReport,
+  getCoreStatus,
   getGoAimStatus,
+  getSettings,
   runGoAimProbe,
   selectProxy,
   setGoAimEnabled,
@@ -159,7 +161,13 @@ export default function GoAimPage() {
     if (!running || switchingNode) return;
     setSwitchingNode(nodeName);
     try {
-      await selectProxy("Proxy", nodeName);
+      const st = await getCoreStatus().catch(() => null);
+      const group = st?.mainSelector || "";
+      await selectProxy(group, nodeName);
+      const latestSettings = await getSettings().catch(() => null);
+      if (latestSettings) {
+        useCoreStore.getState().setSettings(latestSettings);
+      }
       toast.success(t("dashboard.pickerSwitched", { name: nodeName }));
     } catch (e) {
       toast.error(translateBackendMessage(String(e), lang));

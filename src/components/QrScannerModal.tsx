@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { createPortal } from "react-dom";
 import jsQR from "jsqr";
 import { Camera, ImagePlus, QrCode, ScanLine, Upload, X } from "lucide-react";
 
@@ -11,6 +12,7 @@ import Spinner from "@/components/ui/Spinner";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { isDesktop, isMacOS } from "@/pro/gating";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 
 interface Props {
   open: boolean;
@@ -97,7 +99,7 @@ async function loadImageSource(blob: Blob): Promise<LoadedImageSource> {
 /** 多引擎图片二维码识别：
  *  1) 优先调用浏览器原生 BarcodeDetector（硬件加速，对倾斜/低对比二维码极稳）；
  *  2) 回退到多尺度 jsQR（2200 -> 1280 -> 720，同时尝试常规与反色模式）。 */
-async function decodeQrFromBlob(blob: Blob): Promise<string | null> {
+export async function decodeQrFromBlob(blob: Blob): Promise<string | null> {
   const loaded = await loadImageSource(blob);
   try {
     const { source, width, height } = loaded;
@@ -203,7 +205,7 @@ async function openMobileCameraStream(): Promise<MediaStream> {
  * 识别成功后统一交给后端 `import_qr_or_text_payload` 智能解析导入。
  */
 export default function QrScannerModal({ open, onClose, onImported }: Props) {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const desktop = isDesktop();
   const mac = isMacOS();
 
@@ -267,14 +269,14 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
         onClose();
       } catch (e) {
         console.error("qr import failed:", e);
-        toast.error(t("sub.importFailed", { error: String(e) }));
+        toast.error(t("sub.importFailed", { error: sanitizeUiErrorText(e, lang) }));
         handledRef.current = false;
         onClose();
       } finally {
         setImporting(false);
       }
     },
-    [onClose, onImported, stopCamera, t],
+    [lang, onClose, onImported, stopCamera, t],
   );
 
   /** 摄像头逐帧扫描（仅移动端） */
@@ -472,7 +474,7 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
 
   if (!open) return null;
 
-  return (
+  const modal = (
     <div
       className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
       onClick={onClose}
@@ -650,4 +652,6 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }

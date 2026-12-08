@@ -510,6 +510,8 @@ const zh: Record<string, string> = {
   // ---- 配置备份与云端同步 ----
   "backup.title": "配置备份与同步",
   "backup.subtitle": "多设备云端自动同步与本地文件迁移",
+  "backup.titleLocal": "配置备份与迁移",
+  "backup.subtitleLocal": "通过保护口令导出或导入本地配置文件",
   "backup.tabCloud": "云端同步",
   "backup.tabExport": "导出文件",
   "backup.tabImport": "导入恢复",
@@ -1096,6 +1098,8 @@ const en: Record<string, string> = {
   // ---- Backup & Cloud Sync ----
   "backup.title": "Backup & Cloud Sync",
   "backup.subtitle": "Multi-device cloud auto-sync & local file migration",
+  "backup.titleLocal": "Backup & Migration",
+  "backup.subtitleLocal": "Export or restore local configuration files with a passcode",
   "backup.tabCloud": "Cloud Sync",
   "backup.tabExport": "Export File",
   "backup.tabImport": "Import File",

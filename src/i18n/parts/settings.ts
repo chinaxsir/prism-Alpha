@@ -55,6 +55,7 @@ const zh: Record<string, string> = {
   // ---- 工具与数据（商业化精简重构） ----
   "settings.toolsGroup": "工具与数据",
   "settings.toolsGroupDesc": "网络连通性体检与多设备配置同步",
+  "settings.toolsGroupDescLocal": "网络连通性体检与本地配置迁移",
   "settings.toolDiag": "网络诊断与分流测试",
   "settings.toolDiagDesc": "检测国内外连通性、解析防护与域名分流命中",
   "settings.toolGeoDb": "路由规则库",
@@ -66,7 +67,9 @@ const zh: Record<string, string> = {
   "settings.toolGeoDbUpdatedToast": "路由规则库已更新至最新",
   "settings.toolGeoDbUpToDateToast": "路由规则库已是最新",
   "settings.toolBackup": "配置备份与同步",
-  "settings.toolBackupDesc": "云端自动同步（Pro/买断）与跨设备文件迁移",
+  "settings.toolBackupDesc": "云端自动同步与跨设备文件迁移",
+  "settings.toolBackupLocal": "配置备份与迁移",
+  "settings.toolBackupLocalDesc": "本地导出与导入配置，换机快速迁移",
   "settings.toolBackupSyncOn": "云端自动同步已开启 · 支持多设备与文件迁移",
   "settings.toolBackupBadgeOn": "云同步",
 
@@ -184,6 +187,7 @@ const en: Record<string, string> = {
   // ---- Tools & Data ----
   "settings.toolsGroup": "Tools & Data",
   "settings.toolsGroupDesc": "Connectivity checkup & multi-device config sync",
+  "settings.toolsGroupDescLocal": "Connectivity checkup & local config migration",
   "settings.toolDiag": "Network Diagnostics & Routing Test",
   "settings.toolDiagDesc": "Test direct/proxy latency, DNS protection & live rule hits",
   "settings.toolGeoDb": "Routing Rules",
@@ -195,7 +199,9 @@ const en: Record<string, string> = {
   "settings.toolGeoDbUpdatedToast": "Routing rules updated to latest",
   "settings.toolGeoDbUpToDateToast": "Routing rules are already up to date",
   "settings.toolBackup": "Backup & Cloud Sync",
-  "settings.toolBackupDesc": "Cloud auto-sync (Pro/Lifetime) & cross-device file migration",
+  "settings.toolBackupDesc": "Cloud auto-sync & cross-device file migration",
+  "settings.toolBackupLocal": "Backup & Migration",
+  "settings.toolBackupLocalDesc": "Export and restore local configs across devices",
   "settings.toolBackupSyncOn": "Cloud auto-sync on · Multi-device & file migration",
   "settings.toolBackupBadgeOn": "Synced",
 

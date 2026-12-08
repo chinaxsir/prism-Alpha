@@ -62,10 +62,11 @@ import {
   type VersionPolicy,
 } from "@/api/ipc";
 import { isDesktop, isMobile } from "@/pro/gating";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { shouldAutoPromptOnLaunch } from "@/utils/versionPolicy";
 
 export default function App() {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const navigate = useNavigate();
   const desktop = isDesktop();
   const initPro = useProStore((s) => s.init);
@@ -415,7 +416,7 @@ export default function App() {
           toast.success(t("toast.outboundSwitched"));
         }
       } catch (e) {
-        toast.error(String(e));
+        toast.error(sanitizeUiErrorText(e, lang));
       }
     };
 
@@ -439,7 +440,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisible);
       void unlisten.then((fn) => fn());
     };
-  }, [t]);
+  }, [t, lang]);
 
   // 实时速率与内存：以 WS traffic://tick 为主通道（1Hz），telemetry://tick 仅同步今日流量
   // 并在 WS 短暂重连期间（>2.2s 无推送）接管速率，彻底消除双源互相覆盖造成的锯齿波纹
@@ -686,7 +687,7 @@ export default function App() {
               store.setUptime(0);
               store.setStartedAtMs(null);
             })
-            .catch((err) => toast.error(String(err)));
+            .catch((err) => toast.error(sanitizeUiErrorText(err, lang)));
         } else {
           store.setStatus("starting");
           void startCore()
@@ -696,14 +697,14 @@ export default function App() {
             })
             .catch((err) => {
               store.setStatus("error");
-              toast.error(String(err));
+              toast.error(sanitizeUiErrorText(err, lang));
             });
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [desktop, navigate]);
+  }, [desktop, navigate, lang]);
 
   return (
     <div className="flex flex-col h-screen bg-surface text-gray-200 overflow-hidden">

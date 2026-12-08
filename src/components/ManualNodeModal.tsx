@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { ClipboardPaste, Plus, SlidersHorizontal, X } from "lucide-react";
 
 import {
@@ -10,6 +11,7 @@ import {
 import Spinner from "@/components/ui/Spinner";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 
 interface Props {
   open: boolean;
@@ -43,7 +45,7 @@ export default function ManualNodeModal({
   onClose,
   onImported,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const [tab, setTab] = useState<Tab>("form");
   const [submitting, setSubmitting] = useState(false);
   const [protocol, setProtocol] = useState<string>("vmess");
@@ -138,7 +140,7 @@ export default function ManualNodeModal({
       finish(await addManualNodeStruct(payload));
     } catch (e) {
       console.error("add manual node failed:", e);
-      toast.error(t("sub.importFailed", { error: String(e) }));
+      toast.error(t("sub.importFailed", { error: sanitizeUiErrorText(e, lang) }));
     } finally {
       setSubmitting(false);
     }
@@ -155,7 +157,7 @@ export default function ManualNodeModal({
       finish(await importQrOrTextPayload(text, name.trim() || null));
     } catch (e) {
       console.error("paste import failed:", e);
-      toast.error(t("sub.importFailed", { error: String(e) }));
+      toast.error(t("sub.importFailed", { error: sanitizeUiErrorText(e, lang) }));
     } finally {
       setSubmitting(false);
     }
@@ -163,7 +165,7 @@ export default function ManualNodeModal({
 
   if (!open) return null;
 
-  return (
+  const modal = (
     <div
       className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
       onClick={onClose}
@@ -481,4 +483,6 @@ export default function ManualNodeModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }

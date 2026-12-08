@@ -44,6 +44,8 @@ const zh: Record<string, string> = {
   // 【ACP7 任务1】扫码 / 手动节点
   "sub.scanQr": "扫码导入",
   "sub.scanQrDesktop": "识别二维码",
+  "sub.scanningImage": "正在识别二维码…",
+  "sub.freeSingleSubLimit": "免费版仅支持 1 条远程订阅，多订阅需要 Prism Pro 授权",
   "sub.manualNode": "手动节点",
   "sub.scanTitle": "扫描二维码",
   "sub.scanDesktopTitle": "识别二维码导入",
@@ -137,6 +139,8 @@ const en: Record<string, string> = {
   // 【ACP7 任务1】QR scan / manual node
   "sub.scanQr": "Scan QR",
   "sub.scanQrDesktop": "Import QR Code",
+  "sub.scanningImage": "Scanning QR image…",
+  "sub.freeSingleSubLimit": "Free tier supports 1 remote subscription. Upgrade to Prism Pro for multiple subscriptions",
   "sub.manualNode": "Manual Node",
   "sub.scanTitle": "Scan QR Code",
   "sub.scanDesktopTitle": "Import from QR Code",

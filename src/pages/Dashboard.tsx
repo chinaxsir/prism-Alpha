@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import {
   Power,
@@ -26,6 +27,7 @@ import {
   getCachedProxies,
   getCoreStatus,
   getProxyGroups,
+  getSettings,
   selectProxy,
   startCore,
   stopCore,
@@ -54,6 +56,7 @@ import {
 import { useProStore } from "@/stores/pro";
 import { useTranslation, translateBackendMessage } from "@/i18n";
 import { useAppVisible } from "@/hooks/useAppVisible";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatBytes, formatSpeed, formatUptime } from "@/utils/format";
 import { delayClass, delayText } from "@/utils/latency";
 import {
@@ -513,17 +516,17 @@ export default function Dashboard() {
       await setGoAimEnabled(v);
     } catch (e) {
       if (prevStatus) useCoreStore.getState().setGoAimStatus(prevStatus);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
   const toggleLan = async (v: boolean) => {
     const store = useCoreStore.getState();
     const s = store.goLanSettings;
-    // APP 任务5：未配置时拦截开启，Toast 引导并跳转配置区
+    // APP 任务5：未配置时拦截开启，Toast 引导并跳转对应端配置区
     if (v && (!s || !isGoLanConfigured(s))) {
       toast.error(t("dashboard.lan.configureFirst"));
-      navigate("/settings?focus=goLan");
+      navigate(desktop ? "/go-lan" : "/settings?focus=goLan");
       return;
     }
     if (!s) return;
@@ -533,17 +536,17 @@ export default function Dashboard() {
       await saveGoLanSettings(next);
     } catch (e) {
       useCoreStore.getState().setGoLanSettings(s);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
   const toggleCus = async (v: boolean) => {
     const store = useCoreStore.getState();
     const s = store.goCusSettings;
-    // APP 任务5：无模块时拦截开启，Toast 引导并跳转 Go Cus 模块页
+    // APP 任务5：无模块时拦截开启，Toast 引导并跳转对应端 Go Cus 工作区
     if (v && (!s || s.modules.length === 0)) {
       toast.error(t("dashboard.cus.configureFirst"));
-      navigate("/proxies?tab=goCus");
+      navigate(desktop ? "/go-cus" : "/proxies?tab=goCus");
       return;
     }
     if (!s) return;
@@ -553,7 +556,7 @@ export default function Dashboard() {
       await saveGoCusSettings(next);
     } catch (e) {
       useCoreStore.getState().setGoCusSettings(s);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
@@ -616,26 +619,27 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes]);
 
-  /// 从仪表盘直接指定使用节点
+  /// 从仪表盘直接指定使用节点（运行中实时热切；未启动时持久化预选，启动后立即沿用）
   const pickNode = async (name: string) => {
     if (selecting) return;
-    // 未启动时仅做预选：内核 API 不存在，无法真正切换；
-    // 本地记住选择，启动自动选点后用户仍可手动改选
-    if (!mainSelector) {
-      setCurrentNode(name);
-      setPickerOpen(false);
-      toast.success(t("dashboard.pickerPreselected", { name }));
-      return;
-    }
     setSelecting(true);
     try {
-      await selectProxy(mainSelector, name);
+      await selectProxy(mainSelector || "", name);
       setCurrentNode(name);
+      setPersistedNode(name);
+      const latestSettings = await getSettings().catch(() => null);
+      if (latestSettings) {
+        useCoreStore.getState().setSettings(latestSettings);
+      }
       setPickerOpen(false);
-      toast.success(t("dashboard.pickerSwitched", { name }));
+      toast.success(
+        running
+          ? t("dashboard.pickerSwitched", { name })
+          : t("dashboard.pickerPreselected", { name }),
+      );
     } catch (e) {
       console.error("pick node failed:", e);
-      toast.error(t("dashboard.pickerFailed", { error: String(e) }));
+      toast.error(t("dashboard.pickerFailed", { error: sanitizeUiErrorText(e, lang) }));
     } finally {
       setSelecting(false);
     }
@@ -777,6 +781,8 @@ export default function Dashboard() {
         const st = await getCoreStatus();
         setMode(st.mode);
         setStatus(st.status);
+        const storeState = useCoreStore.getState();
+        storeState.setSettings({ ...storeState.settings, mode: st.mode });
         toast.success(
           st.status === "running"
             ? t("settings.modeSwitchedRunning")
@@ -1267,68 +1273,70 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* 快捷选点弹窗（与移动端共享同一逻辑） */}
-        {pickerOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            onClick={() => setPickerOpen(false)}
-          >
-            <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
+        {/* 快捷选点弹窗（Portal 挂载至 body，与移动端共享同一逻辑） */}
+        {pickerOpen &&
+          createPortal(
             <div
-              className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
-              onClick={(e) => e.stopPropagation()}
+              className="fixed inset-0 z-[90] flex items-center justify-center p-4"
+              onClick={() => setPickerOpen(false)}
             >
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-border">
-                <div className="flex items-center gap-2 text-sm font-semibold text-text">
-                  <Globe size={15} className="text-accent" />
-                  {t("dashboard.pickerTitle")}
+              <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
+              <div
+                className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between px-5 py-3.5 border-b border-border">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-text">
+                    <Globe size={15} className="text-accent" />
+                    {t("dashboard.pickerTitle")}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPickerOpen(false)}
+                    className="p-1 text-text-muted hover:text-text"
+                  >
+                    <X size={16} />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setPickerOpen(false)}
-                  className="p-1 text-text-muted hover:text-text"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto p-2">
-                {sortedNodes.map((n) => {
-                  const d = nodeDelay(n);
-                  const selected = currentNode === n.name;
-                  return (
-                    <button
-                      key={n.name}
-                      onClick={() => pickNode(n.name)}
-                      disabled={selecting}
-                      className={clsx(
-                        "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors",
-                        selected ? "bg-accent/10" : "hover:bg-surface-hover",
-                      )}
-                    >
-                      <span
+                <div className="flex-1 overflow-y-auto p-2">
+                  {sortedNodes.map((n) => {
+                    const d = nodeDelay(n);
+                    const selected = (currentNode || persistedNode) === n.name;
+                    return (
+                      <button
+                        key={n.name}
+                        onClick={() => pickNode(n.name)}
+                        disabled={selecting}
                         className={clsx(
-                          "shrink-0 w-1.5 h-1.5 rounded-full",
-                          selected ? "bg-accent" : "bg-transparent",
-                        )}
-                      />
-                      <span
-                        className={clsx(
-                          "flex-1 truncate text-sm",
-                          selected ? "text-text font-medium" : "text-text-muted",
+                          "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors",
+                          selected ? "bg-accent/10" : "hover:bg-surface-hover",
                         )}
                       >
-                        {n.name}
-                      </span>
-                      <span className={clsx("shrink-0 text-xs font-mono tabular-nums", delayClass(d))}>
-                        {delayText(d, lang)}
-                      </span>
-                    </button>
-                  );
-                })}
+                        <span
+                          className={clsx(
+                            "shrink-0 w-1.5 h-1.5 rounded-full",
+                            selected ? "bg-accent" : "bg-transparent",
+                          )}
+                        />
+                        <span
+                          className={clsx(
+                            "flex-1 truncate text-sm",
+                            selected ? "text-text font-medium" : "text-text-muted",
+                          )}
+                        >
+                          {n.name}
+                        </span>
+                        <span className={clsx("shrink-0 text-xs font-mono tabular-nums", delayClass(d))}>
+                          {delayText(d, lang)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body,
+          )}
       </div>
     );
   }
@@ -1558,72 +1566,74 @@ export default function Dashboard() {
         />
       </div>
 
-      {/* 节点选择器弹窗：点击「当前节点」指标卡打开，按延迟从低到高排列 */}
-      {pickerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          onClick={() => setPickerOpen(false)}
-        >
-          <div className="absolute inset-0 bg-black/60" />
+      {/* 节点选择器弹窗：Portal 挂载至 body，点击「当前节点」指标卡打开，按延迟从低到高排列 */}
+      {pickerOpen &&
+        createPortal(
           <div
-            className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[90] flex items-center justify-center p-4"
+            onClick={() => setPickerOpen(false)}
           >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-              <div className="flex items-center gap-2 text-sm font-semibold text-gray-100">
-                <Globe size={15} className="text-accent" />
-                {t("dashboard.pickerTitle")}
+            <div className="absolute inset-0 bg-black/60" />
+            <div
+              className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+                <div className="flex items-center gap-2 text-sm font-semibold text-gray-100">
+                  <Globe size={15} className="text-accent" />
+                  {t("dashboard.pickerTitle")}
+                </div>
+                <button
+                  onClick={() => setPickerOpen(false)}
+                  className="p-1 text-gray-500 hover:text-gray-200"
+                >
+                  <X size={16} />
+                </button>
               </div>
-              <button
-                onClick={() => setPickerOpen(false)}
-                className="p-1 text-gray-500 hover:text-gray-200"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-2">
-              {sortedNodes.map((n) => {
-                const d = nodeDelay(n);
-                const selected = currentNode === n.name;
-                return (
-                  <button
-                    key={n.name}
-                    onClick={() => pickNode(n.name)}
-                    disabled={selecting}
-                    className={clsx(
-                      "w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left transition-colors",
-                      selected ? "bg-accent/10" : "hover:bg-glass"
-                    )}
-                  >
-                    <span
+              <div className="flex-1 overflow-y-auto p-2">
+                {sortedNodes.map((n) => {
+                  const d = nodeDelay(n);
+                  const selected = (currentNode || persistedNode) === n.name;
+                  return (
+                    <button
+                      key={n.name}
+                      onClick={() => pickNode(n.name)}
+                      disabled={selecting}
                       className={clsx(
-                        "shrink-0 w-1.5 h-1.5 rounded-full",
-                        selected ? "bg-accent" : "bg-transparent"
-                      )}
-                    />
-                    <span
-                      className={clsx(
-                        "flex-1 truncate text-sm",
-                        selected ? "text-gray-100 font-medium" : "text-gray-300"
+                        "w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-left transition-colors",
+                        selected ? "bg-accent/10" : "hover:bg-glass"
                       )}
                     >
-                      {n.name}
-                    </span>
-                    <span
-                      className={clsx(
-                        "shrink-0 text-xs font-mono",
-                        delayClass(d)
-                      )}
-                    >
-                      {delayText(d, lang)}
-                    </span>
-                  </button>
-                );
-              })}
+                      <span
+                        className={clsx(
+                          "shrink-0 w-1.5 h-1.5 rounded-full",
+                          selected ? "bg-accent" : "bg-transparent"
+                        )}
+                      />
+                      <span
+                        className={clsx(
+                          "flex-1 truncate text-sm",
+                          selected ? "text-gray-100 font-medium" : "text-gray-300"
+                        )}
+                      >
+                        {n.name}
+                      </span>
+                      <span
+                        className={clsx(
+                          "shrink-0 text-xs font-mono",
+                          delayClass(d)
+                        )}
+                      >
+                        {delayText(d, lang)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* 【APP-4 任务3】未激活不再提供任何激活弹窗入口，Pro 功能一律静默禁用 */}
       <GoLanModal

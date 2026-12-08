@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { RefreshCw, Rss, Trash2, Pencil, Check, X, ScanLine, Plus, Folder } from "lucide-react";
 
 import {
   deleteSubscription,
+  importQrOrTextPayload,
   listSubscriptions,
   renameSubscription,
   setSubscriptionGroup,
@@ -14,7 +15,7 @@ import {
   type SubscriptionRecord,
 } from "@/api/ipc";
 import ManualNodeModal from "@/components/ManualNodeModal";
-import QrScannerModal from "@/components/QrScannerModal";
+import QrScannerModal, { decodeQrFromBlob } from "@/components/QrScannerModal";
 import EmptyState from "@/components/ui/EmptyState";
 import Spinner from "@/components/ui/Spinner";
 import Switch from "@/components/ui/Switch";
@@ -23,6 +24,7 @@ import { useTranslation } from "@/i18n";
 import { useProStore } from "@/stores/pro";
 import { useCoreStore } from "@/stores/core";
 import { isDesktop } from "@/pro/gating";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatRelativeTime } from "@/utils/time";
 import { formatBytes } from "@/utils/format";
 
@@ -36,7 +38,7 @@ function displayName(record: SubscriptionRecord): string {
 }
 
 export default function Subscription() {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   // 【APP-10 任务4】首帧直出全局 store 缓存（App 启动已水合），
   // 消除订阅启用开关切页闪烁；无缓存时回落空列表走原加载路径
   const [subs, setSubs] = useState<SubscriptionRecord[]>(
@@ -66,6 +68,8 @@ export default function Subscription() {
   // 【ACP7 任务1】扫码 / 手动节点双入口
   const [scanOpen, setScanOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
+  const [decodingQr, setDecodingQr] = useState(false);
+  const desktopQrFileRef = useRef<HTMLInputElement | null>(null);
   const unlocked = useProStore((s) => s.unlocked);
   const desktop = isDesktop();
 
@@ -77,11 +81,11 @@ export default function Subscription() {
       useCoreStore.getState().setSubscriptions(records ?? []);
     } catch (e) {
       console.error("load subscriptions failed:", e);
-      toast.error(t("sub.loadFailed", { error: String(e) }));
+      toast.error(t("sub.loadFailed", { error: sanitizeUiErrorText(e, lang) }));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [lang, t]);
 
   useEffect(() => {
     load();
@@ -93,15 +97,19 @@ export default function Subscription() {
     };
   }, [load]);
 
+  const MANUAL_SUB_URL = "local://manual-nodes";
+
   const handleAdd = async () => {
     const trimmed = url.trim();
     if (!/^https?:\/\/.+/.test(trimmed)) {
       setActionError(t("sub.invalidUrl"));
       return;
     }
-    // 免费版仅支持单订阅：第二条起需要 Pro（全平台门控）
-    // 【APP-4 任务3】未激活点击静默忽略：不弹 Toast / 激活弹窗
-    if (!unlocked && subs.length >= 1) {
+    // 免费版仅支持 1 条远程订阅（本地手动节点不占配额），超出时明确展示内联提示，绝不静默假死
+    const remoteSubs = subs.filter((r) => r.url !== MANUAL_SUB_URL);
+    const alreadyExists = remoteSubs.some((r) => r.url === trimmed);
+    if (!unlocked && remoteSubs.length >= 1 && !alreadyExists) {
+      setActionError(t("sub.freeSingleSubLimit"));
       return;
     }
     setAdding(true);
@@ -114,19 +122,70 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("add subscription failed:", e);
-      setActionError(String(e));
+      setActionError(sanitizeUiErrorText(e, lang));
     } finally {
       setAdding(false);
     }
   };
 
-  /// 【ACP7 任务1】扫码 / 手动节点入口：与本页免费版单订阅门控保持一致
-  const MANUAL_SUB_URL = "local://manual-nodes";
-  const hasManualSub = subs.some((r) => r.url === MANUAL_SUB_URL);
+  /// 【ACP7 任务1】扫码 / 手动节点入口：
+  /// - 桌面端「识别二维码」：在用户点击手势内同步触发系统原生图片选择器（兼容 macOS WKWebView），
+  ///   选中二维码图片后直接离线解码并导入；
+  /// - 移动端「扫码导入」：打开实时摄像头 + 相册识别弹窗；
+  /// - 全平台「手动节点」：统一打开 ManualNodeModal（表单 + 粘贴），本地节点不占用免费版远程订阅配额。
   const openImport = (which: "scan" | "manual") => {
-    if (!unlocked && subs.length >= 1 && !hasManualSub) return;
-    if (which === "scan") setScanOpen(true);
-    else setManualOpen(true);
+    setActionError(null);
+    if (which === "scan") {
+      if (desktop) {
+        if (!decodingQr) {
+          desktopQrFileRef.current?.click();
+        }
+      } else {
+        setScanOpen(true);
+      }
+    } else {
+      setManualOpen(true);
+    }
+  };
+
+  /// 桌面端选图识别二维码并导入
+  const handleDesktopQrFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || decodingQr) return;
+    setDecodingQr(true);
+    setActionError(null);
+    try {
+      const decoded = await decodeQrFromBlob(file);
+      if (!decoded) {
+        const msg = t("sub.scanNoCode");
+        setActionError(msg);
+        toast.error(msg);
+        return;
+      }
+      const outcome = await importQrOrTextPayload(decoded, name.trim() || null);
+      if (outcome.kind === "subscription") {
+        toast.success(
+          t("sub.importSubscriptionSuccess", { count: outcome.nodeCount }),
+        );
+      } else {
+        toast.success(
+          t("sub.importSuccess", {
+            count: outcome.nodeCount,
+            total: outcome.total,
+          }),
+        );
+      }
+      setName("");
+      await load();
+    } catch (err) {
+      console.error("desktop qr image import failed:", err);
+      const msg = sanitizeUiErrorText(err, lang);
+      setActionError(msg);
+      toast.error(t("sub.importFailed", { error: msg }));
+    } finally {
+      setDecodingQr(false);
+    }
   };
 
   /// 导入成功后刷新订阅列表（全局 store 同步，切页首帧即最新）
@@ -149,7 +208,7 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("rename subscription failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
@@ -164,7 +223,7 @@ export default function Subscription() {
       toast.success(t("sub.groupSaved"));
       await load();
     } catch (e) {
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
@@ -194,7 +253,7 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("update all subscriptions failed:", e);
-      setActionError(String(e));
+      setActionError(sanitizeUiErrorText(e, lang));
     } finally {
       setUpdatingAll(false);
     }
@@ -210,7 +269,7 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("update subscription failed:", e);
-      setActionError(String(e));
+      setActionError(sanitizeUiErrorText(e, lang));
     } finally {
       setUpdatingUrl(null);
     }
@@ -230,7 +289,7 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("toggle subscription failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
       await load();
     }
   };
@@ -243,7 +302,7 @@ export default function Subscription() {
       await load();
     } catch (e) {
       console.error("delete subscription failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     }
   };
 
@@ -273,15 +332,31 @@ export default function Subscription() {
       <div className="bg-surface-card rounded-xl p-5">
         <h2 className="text-[16px] font-bold text-text mb-4">{t("sub.addTitle")}</h2>
         {/* 【ACP7 任务1】双入口：扫码 / 手动节点（移动端纵向堆叠，桌面端同行） */}
+        {desktop && (
+          <input
+            ref={desktopQrFileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => void handleDesktopQrFileChange(e)}
+          />
+        )}
         <div className="mb-3 flex flex-col gap-2 sm:flex-row">
           <button
+            type="button"
+            disabled={decodingQr}
             onClick={() => openImport("scan")}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent"
+            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent disabled:opacity-60"
           >
-            <ScanLine size={15} />
-            {desktop ? t("sub.scanQrDesktop") : t("sub.scanQr")}
+            {decodingQr ? <Spinner size={14} /> : <ScanLine size={15} />}
+            {decodingQr
+              ? t("sub.scanningImage")
+              : desktop
+                ? t("sub.scanQrDesktop")
+                : t("sub.scanQr")}
           </button>
           <button
+            type="button"
             onClick={() => openImport("manual")}
             className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent"
           >
@@ -566,18 +641,20 @@ export default function Subscription() {
                     onChange={() => handleToggle(record)}
                     title={t(record.enabled ? "sub.toggleDisable" : "sub.toggleEnable")}
                   />
-                  <button
-                    onClick={() => handleUpdate(record)}
-                    disabled={updatingUrl === record.url}
-                    className="flex items-center gap-1.5 rounded-lg bg-[#EEEEF0] dark:bg-[#2C2C2E] px-4 py-1.5 text-[14px] font-bold text-[#000000] dark:text-[#FFFFFF] active:opacity-70 transition-opacity disabled:opacity-50"
-                  >
-                    {updatingUrl === record.url ? (
-                      <Spinner size={12} />
-                    ) : (
-                      <RefreshCw size={12} />
-                    )}
-                    {t("sub.update")}
-                  </button>
+                  {record.url !== MANUAL_SUB_URL && (
+                    <button
+                      onClick={() => handleUpdate(record)}
+                      disabled={updatingUrl === record.url}
+                      className="flex items-center gap-1.5 rounded-lg bg-[#EEEEF0] dark:bg-[#2C2C2E] px-4 py-1.5 text-[14px] font-bold text-[#000000] dark:text-[#FFFFFF] active:opacity-70 transition-opacity disabled:opacity-50"
+                    >
+                      {updatingUrl === record.url ? (
+                        <Spinner size={12} />
+                      ) : (
+                        <RefreshCw size={12} />
+                      )}
+                      {t("sub.update")}
+                    </button>
+                  )}
 
                   {confirmUrl === record.url ? (
                     <>

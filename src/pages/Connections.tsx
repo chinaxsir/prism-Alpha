@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowDown,
@@ -22,6 +23,7 @@ import { useProStore } from "@/stores/pro";
 import { Feature } from "@/pro/gating";
 import ProGate from "@/components/ProGate";
 import { toast } from "@/components/ui/Toast";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 
 type FilterKey = "all" | "active" | "tcp" | "udp";
 
@@ -144,7 +146,7 @@ export default function Connections() {
       forceTick((n) => n + 1);
     } catch (e) {
       console.error("close connection failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, resolved));
     }
   };
 
@@ -155,7 +157,7 @@ export default function Connections() {
       toast.success(t("proxies.conn.allClosed"));
     } catch (e) {
       console.error("close all connections failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, resolved));
     }
   };
 
@@ -179,7 +181,7 @@ export default function Connections() {
       setRuleHost(null);
     } catch (e) {
       console.error("quick rule failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, resolved));
     }
   };
 
@@ -377,45 +379,47 @@ export default function Connections() {
         </div>
       )}
 
-      {/* 快捷分流弹层：为选中连接的目标添加自定义规则 */}
-      {ruleHost && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => setRuleHost(null)}
-        >
+      {/* 快捷分流弹层：Portal 挂载至 body，为选中连接的目标添加自定义规则 */}
+      {ruleHost &&
+        createPortal(
           <div
-            className="w-full max-w-xs rounded-xl bg-surface-card p-4 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setRuleHost(null)}
           >
-            <div className="mb-3 text-sm font-medium">
-              {t("proxies.conn.quickRuleTitle", { host: ruleHost })}
-            </div>
-            <div className="space-y-2">
-              {(
-                [
-                  ["DIRECT", "proxies.conn.quickRuleDirect"],
-                  ["PROXY", "proxies.conn.quickRuleProxy"],
-                  ["REJECT", "proxies.conn.quickRuleReject"],
-                ] as const
-              ).map(([action, key]) => (
-                <button
-                  key={action}
-                  onClick={() => void applyQuickRule(action)}
-                  className="w-full rounded-lg bg-surface-hover px-3 py-2 text-left text-sm text-gray-200 transition-colors hover:bg-accent/20 hover:text-accent"
-                >
-                  {t(key)}
-                </button>
-              ))}
-            </div>
-            <button
-              onClick={() => setRuleHost(null)}
-              className="mt-3 w-full rounded-lg bg-surface-card py-1.5 text-xs text-gray-400 hover:text-gray-200"
+            <div
+              className="w-full max-w-xs rounded-xl border border-border bg-surface-card p-4 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
             >
-              {t("common.cancel")}
-            </button>
-          </div>
-        </div>
-      )}
+              <div className="mb-3 text-sm font-medium">
+                {t("proxies.conn.quickRuleTitle", { host: ruleHost })}
+              </div>
+              <div className="space-y-2">
+                {(
+                  [
+                    ["DIRECT", "proxies.conn.quickRuleDirect"],
+                    ["PROXY", "proxies.conn.quickRuleProxy"],
+                    ["REJECT", "proxies.conn.quickRuleReject"],
+                  ] as const
+                ).map(([action, key]) => (
+                  <button
+                    key={action}
+                    onClick={() => void applyQuickRule(action)}
+                    className="w-full rounded-lg bg-surface-hover px-3 py-2 text-left text-sm text-gray-200 transition-colors hover:bg-accent/20 hover:text-accent"
+                  >
+                    {t(key)}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={() => setRuleHost(null)}
+                className="mt-3 w-full rounded-lg bg-surface-card py-1.5 text-xs text-gray-400 hover:text-gray-200"
+              >
+                {t("common.cancel")}
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

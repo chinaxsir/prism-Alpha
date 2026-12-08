@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ArrowDown, ArrowUp, ListChecks, ListFilter, Pencil, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 
 import {
@@ -13,6 +14,7 @@ import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { Feature } from "@/pro/gating";
 import { extractRootDomain } from "@/utils/domain";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { ruleTypeClass } from "@/utils/ruleType";
 
 // 兼容旧引用（Connections / 其他地方从本页导入根域提取）
@@ -35,7 +37,7 @@ const RULE_TYPES = [
 ];
 
 export default function Rules() {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const [rules, setRules] = useState<Rule[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -120,7 +122,7 @@ export default function Rules() {
       loadRules();
     } catch (e) {
       console.error("save custom rules failed:", e);
-      toast.error(String(e));
+      toast.error(sanitizeUiErrorText(e, lang));
     } finally {
       setSaving(false);
     }
@@ -378,73 +380,75 @@ export default function Rules() {
         </div>
       </ProGate>
 
-      {/* 【APP42 任务4.2】策略选择器：搜索过滤 + 一键应用 */}
-      {pickerIndex != null && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => {
-            setPickerIndex(null);
-            setPickerQuery("");
-          }}
-        >
+      {/* 【APP42 任务4.2】策略选择器：Portal 挂载至 body，搜索过滤 + 一键应用 */}
+      {pickerIndex != null &&
+        createPortal(
           <div
-            className="flex max-h-[70vh] w-full max-w-sm flex-col rounded-xl border border-border bg-surface-card p-4 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4"
+            onClick={() => {
+              setPickerIndex(null);
+              setPickerQuery("");
+            }}
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-sm font-semibold">
-                {t("proxies.rules.pickPolicy")}
-                <span className="ml-2 font-mono text-[11px] text-gray-500">
-                  {custom[pickerIndex]?.split(",")[1]}
-                </span>
-              </h3>
-              <button
-                onClick={() => {
-                  setPickerIndex(null);
-                  setPickerQuery("");
-                }}
-                className="rounded p-1 text-gray-400 hover:text-gray-100"
-              >
-                <X size={15} />
-              </button>
+            <div
+              className="flex max-h-[70vh] w-full max-w-sm flex-col rounded-xl border border-border bg-surface-card p-4 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-sm font-semibold">
+                  {t("proxies.rules.pickPolicy")}
+                  <span className="ml-2 font-mono text-[11px] text-gray-500">
+                    {custom[pickerIndex]?.split(",")[1]}
+                  </span>
+                </h3>
+                <button
+                  onClick={() => {
+                    setPickerIndex(null);
+                    setPickerQuery("");
+                  }}
+                  className="rounded p-1 text-gray-400 hover:text-gray-100"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="mb-2 flex items-center gap-2 rounded-lg border border-border bg-surface-hover px-3 py-1.5">
+                <Search size={13} className="text-gray-500" />
+                <input
+                  autoFocus
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  placeholder={t("proxies.rules.searchPolicy")}
+                  className="flex-1 bg-transparent text-sm outline-none"
+                />
+              </div>
+              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+                {filteredPolicies.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-gray-500">
+                    {t("proxies.rules.noPolicy")}
+                  </p>
+                ) : (
+                  filteredPolicies.map((p) => (
+                    <button
+                      key={p}
+                      onClick={() => applyPolicy(p)}
+                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs transition-colors hover:bg-surface-hover ${
+                        p === custom[pickerIndex]?.split(",")[2]?.trim()
+                          ? "text-accent"
+                          : "text-gray-300"
+                      }`}
+                    >
+                      <span className="truncate font-mono">{p}</span>
+                      {p === custom[pickerIndex]?.split(",")[2]?.trim() && (
+                        <span className="text-[11px]">{t("proxies.rules.currentPolicy")}</span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
             </div>
-            <div className="mb-2 flex items-center gap-2 rounded-lg border border-border bg-surface-hover px-3 py-1.5">
-              <Search size={13} className="text-gray-500" />
-              <input
-                autoFocus
-                value={pickerQuery}
-                onChange={(e) => setPickerQuery(e.target.value)}
-                placeholder={t("proxies.rules.searchPolicy")}
-                className="flex-1 bg-transparent text-sm outline-none"
-              />
-            </div>
-            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
-              {filteredPolicies.length === 0 ? (
-                <p className="py-6 text-center text-xs text-gray-500">
-                  {t("proxies.rules.noPolicy")}
-                </p>
-              ) : (
-                filteredPolicies.map((p) => (
-                  <button
-                    key={p}
-                    onClick={() => applyPolicy(p)}
-                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs transition-colors hover:bg-surface-hover ${
-                      p === custom[pickerIndex]?.split(",")[2]?.trim()
-                        ? "text-accent"
-                        : "text-gray-300"
-                    }`}
-                  >
-                    <span className="truncate font-mono">{p}</span>
-                    {p === custom[pickerIndex]?.split(",")[2]?.trim() && (
-                      <span className="text-[11px]">{t("proxies.rules.currentPolicy")}</span>
-                    )}
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

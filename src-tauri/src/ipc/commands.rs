@@ -1858,59 +1858,72 @@ pub async fn select_proxy(
     // 回到旧代理！彻底修复：枚举所有 Selector 类型组，逐个 PUT 同步到同一
     // 节点，任何一组返回 404（节点刚导入、内核还不认识）→ 自动重新生成
     // config.json + 重启内核（start_core_inner），确保节点 100% 接管。
-    let api = state.kernel_api();
-    let mut had_404 = false;
-    if let Ok(proxies_map) = api.get_proxies().await {
-        if let Some(map) = proxies_map.get("proxies").and_then(|m| m.as_object()) {
-            let mut all_selectors: Vec<String> = Vec::new();
-            for (k, v) in map {
-                let Some(t) = v.get("type").and_then(|t| t.as_str()) else {
-                    continue;
-                };
-                if t == "Selector"
-                    && !crate::core::config_builder::is_builtin_non_proxy_tag(k)
-                    // 已经切过的组（用户指定 group + GLOBAL）不再切两次
-                    && k != &group
-                    && k != "GLOBAL"
-                {
-                    all_selectors.push(k.clone());
-                }
-            }
-            // 顺序：用户指定 group → GLOBAL → 其余 Selector。
-            // GLOBAL 先于其余组避免被内核默认同步覆盖；用户组最先保证
-            // 主选择器立即生效（仪表盘首帧显示选中节点）。
-            let try_select = async |sel: &str| -> bool {
-                match api.select_proxy(sel, &name).await {
-                    Ok(()) => false,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        tracing::warn!("selector '{sel}' 切节点失败: {msg}");
-                        msg.contains("404")
+    // 节点持久化与广播已完成；未运行内核时无需请求本地 Clash API（0ms 返回预选结果）
+    let resolved_group = if group.trim().is_empty() {
+        state
+            .main_selector
+            .read()
+            .clone()
+            .unwrap_or_else(|| "Proxy".to_string())
+    } else {
+        group.clone()
+    };
+    let is_running = *state.status.read() == crate::core::state::CoreStatus::Running;
+    if is_running {
+        let api = state.kernel_api();
+        let mut had_404 = false;
+        if let Ok(proxies_map) = api.get_proxies().await {
+            if let Some(map) = proxies_map.get("proxies").and_then(|m| m.as_object()) {
+                let mut all_selectors: Vec<String> = Vec::new();
+                for (k, v) in map {
+                    let Some(t) = v.get("type").and_then(|t| t.as_str()) else {
+                        continue;
+                    };
+                    if t == "Selector"
+                        && !crate::core::config_builder::is_builtin_non_proxy_tag(k)
+                        // 已经切过的组（用户指定 group + GLOBAL）不再切两次
+                        && k != &resolved_group
+                        && k != "GLOBAL"
+                    {
+                        all_selectors.push(k.clone());
                     }
                 }
-            };
-            if try_select(&group).await {
-                had_404 = true;
-            }
-            if group != "GLOBAL" && try_select("GLOBAL").await {
-                had_404 = true;
-            }
-            for sel in &all_selectors {
-                if try_select(sel).await {
+                // 顺序：用户指定 group → GLOBAL → 其余 Selector。
+                // GLOBAL 先于其余组避免被内核默认同步覆盖；用户组最先保证
+                // 主选择器立即生效（仪表盘首帧显示选中节点）。
+                let try_select = async |sel: &str| -> bool {
+                    match api.select_proxy(sel, &name).await {
+                        Ok(()) => false,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            tracing::warn!("selector '{sel}' 切节点失败: {msg}");
+                            msg.contains("404")
+                        }
+                    }
+                };
+                if try_select(&resolved_group).await {
                     had_404 = true;
+                }
+                if resolved_group != "GLOBAL" && try_select("GLOBAL").await {
+                    had_404 = true;
+                }
+                for sel in &all_selectors {
+                    if try_select(sel).await {
+                        had_404 = true;
+                    }
                 }
             }
         }
-    }
 
-    // 任何一个 selector 返回 404 → 重载运行中配置以接纳新节点
-    // （iOS 走原子热重载不撕毁 NE 会话；桌面/Android 走标准状态机 restart_core，
-    // 根治原 do_stop + start_core_inner 在 Running 态直接短路导致内核被停掉却仍显示运行中的 bug）
-    if had_404 && *state.status.read() == crate::core::state::CoreStatus::Running {
-        tracing::info!("触发内核重载以接纳新节点 '{name}'");
-        if let Err(e) = reload_running_core(&app, state.inner()).await {
-            log_cmd_error("选点后重载内核失败", &e);
-            tracing::error!("vpn reload 失败: {e}");
+        // 任何一个 selector 返回 404 → 重载运行中配置以接纳新节点
+        // （iOS 走原子热重载不撕毁 NE 会话；桌面/Android 走标准状态机 restart_core，
+        // 根治原 do_stop + start_core_inner 在 Running 态直接短路导致内核被停掉却仍显示运行中的 bug）
+        if had_404 && *state.status.read() == crate::core::state::CoreStatus::Running {
+            tracing::info!("触发内核重载以接纳新节点 '{name}'");
+            if let Err(e) = reload_running_core(&app, state.inner()).await {
+                log_cmd_error("选点后重载内核失败", &e);
+                tracing::error!("vpn reload 失败: {e}");
+            }
         }
     }
 
@@ -1918,7 +1931,9 @@ pub async fn select_proxy(
     // 若 Go AIM 开启，立即写入 go_aim_pinned_node 并落盘——此后探测评级
     // 照跑，但选点始终尊重该节点（手动指定优先级高于自动评级，绝不覆盖）
     let main_group = state.main_selector.read().clone();
-    if state.settings.read().go_aim_enabled && Some(&group) == main_group.as_ref() {
+    if state.settings.read().go_aim_enabled
+        && (Some(&resolved_group) == main_group.as_ref() || main_group.is_none())
+    {
         let mut settings = state.settings.read().clone();
         if settings.go_aim_pinned_node.as_deref() != Some(name.as_str()) {
             settings.go_aim_pinned_node = Some(name.clone());
@@ -1935,13 +1950,13 @@ pub async fn select_proxy(
     }
 
     // 「切换策略时关闭连接」：断开后由应用按新节点重建，避免旧连接继续走旧节点
-    if state.settings.read().close_connections_on_switch {
+    if is_running && state.settings.read().close_connections_on_switch {
         let _ = state.kernel_api().close_all_connections().await;
     }
 
     // 仪表盘「当前节点」卡与 Go AIM 卡一致性（APP-4 任务4.1）：
     // 切换节点后广播 proxies://changed，Dashboard 立即重拉主组 now
-    let _ = app.emit("proxies://changed", serde_json::json!({ "group": group }));
+    let _ = app.emit("proxies://changed", serde_json::json!({ "group": resolved_group }));
     Ok(())
 }
 
@@ -1972,7 +1987,9 @@ pub async fn reset_node_selection_to_auto(
 
 /// 商业化门控（多订阅，纯磁盘校验函数，便于单测）：
 /// - Pro 激活态不限制订阅数；
-/// - 免费版允许添加第 1 条订阅或刷新已保存的订阅，禁止新增第 2 条独立订阅。
+/// - 免费版允许添加第 1 条远程订阅或刷新已保存的订阅，禁止新增第 2 条独立远程订阅；
+/// - 本地手动节点订阅（`local://manual-nodes`，供扫码单节点与手动表单节点落盘）
+///   不占用免费版远程订阅配额，确保全平台用户随时可添加/导入自建节点。
 fn check_subscription_quota_for_dir(
     data_dir: &std::path::Path,
     pro_active: bool,
@@ -1982,9 +1999,15 @@ fn check_subscription_quota_for_dir(
         return Ok(());
     }
     let normalized = sanitize_subscription_url(target_url);
-    let existing = crate::core::store::load_subscriptions(data_dir);
-    if existing.is_empty()
-        || existing
+    if crate::core::subscription::is_local_subscription(&normalized) {
+        return Ok(());
+    }
+    let existing_remote: Vec<_> = crate::core::store::load_subscriptions(data_dir)
+        .into_iter()
+        .filter(|r| !crate::core::subscription::is_local_subscription(&r.url))
+        .collect();
+    if existing_remote.is_empty()
+        || existing_remote
             .iter()
             .any(|r| sanitize_subscription_url(&r.url) == normalized)
     {
@@ -8376,6 +8399,24 @@ rules:
             super::check_subscription_quota_for_dir(&dir, false, "https://b.example.com/sub")
                 .is_err(),
             "免费版不得添加第 2 条订阅"
+        );
+        // 免费版在已有 1 条远程订阅时，仍允许导入本地手动节点（不占用远程订阅配额）
+        assert!(
+            super::check_subscription_quota_for_dir(
+                &dir,
+                false,
+                crate::core::subscription::MANUAL_SUB_URL,
+            )
+            .is_ok(),
+            "免费版应允许通过扫码或手动表单添加本地手动节点"
+        );
+        crate::core::store::upsert_subscription(&dir, crate::core::subscription::MANUAL_SUB_URL)
+            .unwrap();
+        // 即使存在本地手动节点，免费版仍不得新增第 2 条远程订阅
+        assert!(
+            super::check_subscription_quota_for_dir(&dir, false, "https://b.example.com/sub")
+                .is_err(),
+            "免费版不得添加第 2 条远程订阅"
         );
         // Pro 激活态放行多订阅
         assert!(

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Zap, Gauge, RefreshCw, ChevronRight, Search, Lock, Download, ShieldCheck } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { Link, useSearchParams } from "react-router-dom";
@@ -137,9 +138,9 @@ function AimNodeDetailModal({
     }
   };
 
-  return (
+  const modal = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4"
       onClick={onClose}
     >
       <div
@@ -221,6 +222,8 @@ function AimNodeDetailModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }
 
 export default function Proxies() {
@@ -454,7 +457,8 @@ export default function Proxies() {
           server: p.server,
         }));
       setNodes(entries);
-      setCurrent("");
+      // 未启动时保留用户已持久化选中的节点高亮，避免列表切页后选中态丢失
+      setCurrent(useCoreStore.getState().settings.selectedNode ?? "");
       // 【APP52 任务1】恢复持久化延迟：实测 >0 进 delays，0 进 failed，
       // 未测速保持 undefined（排序居中）。【APP54 任务2】再叠加前端镜像，
       // 切页/启停 VPN 均不会丢失已测出的延迟。

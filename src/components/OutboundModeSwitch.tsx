@@ -6,6 +6,7 @@ import { setOutboundMode } from "@/api/ipc";
 import { useCoreStore, type OutboundMode } from "@/stores/core";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 
 const MODES: { key: OutboundMode; labelKey: string; Icon: typeof Globe }[] = [
   { key: "rule", labelKey: "outbound.rule", Icon: Sliders },
@@ -19,7 +20,7 @@ const MODES: { key: OutboundMode; labelKey: string; Icon: typeof Globe }[] = [
  * 点击后乐观更新 UI，再调 set_outbound_mode；失败回滚并 toast 提示。
  */
 export default function OutboundModeSwitch() {
-  const { t } = useTranslation();
+  const { t, resolved: lang } = useTranslation();
   const mode = useCoreStore((s) => s.outboundMode);
   const setStoreMode = useCoreStore((s) => s.setOutboundMode);
   const [busy, setBusy] = useState(false);
@@ -34,7 +35,7 @@ export default function OutboundModeSwitch() {
       toast.success(t("toast.outboundSwitched"));
     } catch (e) {
       setStoreMode(prev); // 失败回滚
-      toast.error(t("toast.outboundFailed", { error: String(e) }));
+      toast.error(t("toast.outboundFailed", { error: sanitizeUiErrorText(e, lang) }));
     } finally {
       setBusy(false);
     }
