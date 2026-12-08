@@ -208,8 +208,15 @@ fn generate_obf_seed() {
          pub const OBF_KEY: [u8; 32] = {key:?};\n"
     );
     std::fs::write(out_dir.join("obf_seed.rs"), src).expect("write obf_seed.rs");
+    let build_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=PRISM_BUILD_UNIX={build_unix}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PRISM_OBF_SALT");
+    println!("cargo:rerun-if-env-changed=PRISM_BUILD_SUNSET_DAYS");
+    println!("cargo:rerun-if-env-changed=PRISM_POLICY_MIRROR_URL");
     // tauri-build 2.7.x 未对 TAURI_ANDROID_PROJECT_PATH 输出 rerun-if-env-changed：
     // 若预构建或缓存命中时该变量曾为空，后续设置该变量时 Cargo 会跳过 build.rs，
     // 导致 gen/android/tauri.settings.gradle 与 app/tauri.build.gradle.kts 未生成。

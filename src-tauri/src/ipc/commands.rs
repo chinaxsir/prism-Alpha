@@ -1739,10 +1739,17 @@ pub async fn set_outbound_mode(
 ) -> Result<(), String> {
     let mut snapshot = state.settings.read().clone();
     snapshot.outbound_mode = mode;
+    let selected_node = snapshot.selected_node.clone();
     state
-        .save_settings(snapshot)
+        .save_settings(snapshot.clone())
         .map_err(|e| format!("保存设置失败: {e}"))?;
     // 【APP54 任务3】规则模块：出站模式切换
+    let mode_str = match mode {
+        OutboundMode::Rule => "rule",
+        OutboundMode::Global => "global",
+        OutboundMode::Direct => "direct",
+    };
+    let is_running = *state.status.read() == CoreStatus::Running;
     crate::core::logger::info(
         crate::core::logger::MOD_RULE,
         &format!(
@@ -1752,21 +1759,25 @@ pub async fn set_outbound_mode(
                 OutboundMode::Global => "全局",
                 OutboundMode::Direct => "直连",
             },
-            if *state.status.read() == CoreStatus::Running {
-                "热切换"
-            } else {
-                "已保存"
-            }
+            if is_running { "热切换" } else { "已保存" }
         ),
     );
 
-    if *state.status.read() == CoreStatus::Running {
-        let mode_str = match mode {
-            OutboundMode::Rule => "rule",
-            OutboundMode::Global => "global",
-            OutboundMode::Direct => "direct",
-        };
+    if is_running {
         let api = state.kernel_api();
+        // 切换至全局/规则模式前先对齐 GLOBAL / Proxy 选择器到用户当前选中节点，
+        // 杜绝全局模式沿用陈旧首节点导致节点错配
+        if let Some(node) = selected_node.as_deref().filter(|s| !s.trim().is_empty()) {
+            match mode {
+                OutboundMode::Global => {
+                    let _ = api.select_proxy("GLOBAL", node).await;
+                }
+                OutboundMode::Rule => {
+                    let _ = api.select_proxy("Proxy", node).await;
+                }
+                OutboundMode::Direct => {}
+            }
+        }
         api.patch_mode(mode_str)
             .await
             .map_err(|e| format!("热切换出站模式失败: {}", sanitize_err(&e.to_string())))?;
@@ -1775,10 +1786,15 @@ pub async fn set_outbound_mode(
         if state.settings.read().close_connections_on_switch {
             let _ = api.close_all_connections().await;
         }
-        use tauri::Emitter;
-        let _ = app.emit("outbound-mode://changed", mode_str);
     }
-    sync_mobile_quick_state(state.inner(), *state.status.read() == CoreStatus::Running);
+    // 无论运行态或停止态均广播权威模式与设置，保证仪表盘 / 标题栏 / 节点页 / 系统磁贴实时一致
+    use tauri::Emitter;
+    let _ = app.emit("outbound-mode://changed", mode_str);
+    let _ = app.emit(
+        "settings://updated",
+        serde_json::to_value(snapshot).unwrap_or_default(),
+    );
+    sync_mobile_quick_state(state.inner(), is_running);
     Ok(())
 }
 
@@ -8011,7 +8027,15 @@ pub(crate) fn sync_mobile_quick_state(state: &AppState, running: bool) {
     #[cfg(target_os = "android")]
     crate::platform::android::sync_quick_tile_state(running, mode_str, node_name);
     #[cfg(target_os = "ios")]
-    crate::platform::ios::sync_widget_state(running, mode_str, node_name);
+    {
+        crate::platform::ios::sync_widget_state(running, mode_str, node_name);
+        // 同步写入 App Group 模式标记文件：iOS 扩展 kqueue 毫秒级感知并原地热更新
+        // L3 excludedRoutes（规则/直连排除 CN 网段，全局清空 CN 排除），全程不重启内核！
+        if let Some(group_dir) = crate::platform::ios::app_group_dir() {
+            let mode_file = std::path::Path::new(&group_dir).join("prism_outbound_mode.txt");
+            let _ = crate::core::store::atomic_write(&mode_file, mode_str.as_bytes());
+        }
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _ = (running, mode_str, node_name);
 }

@@ -711,6 +711,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var configDirWatcher: DispatchSourceFileSystemObject?
     private var pendingConfigReload: DispatchWorkItem?
     private var lastConfigMTime: Date?
+    /// 最近一次已应用到 L3 excludedRoutes 的出站模式（仅在 vpnQueue 内读写），
+    /// 支持运行期 规则/直连 <-> 全局 零内核重启热切换 excludedRoutes。
+    private var lastAppliedOutboundMode: String = ""
 
     // MARK: - 生命周期
 
@@ -1256,7 +1259,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 【APC4 任务1.4】规则/直连模式：CN 直连 CIDR 在 L3 层直接绕开 utun
         // （与 sing-box route_exclude_address / 内核规则分流双保险）；
         // 全局代理模式不排除，保证「所有流量出境」的用户预期。
-        if currentOutboundMode() != "global" {
+        let activeMode = currentOutboundMode()
+        lastAppliedOutboundMode = activeMode
+        if activeMode != "global" {
             for cidrStr in cnDirectCIDRs {
                 guard let parsed = parseIPv4Prefix(cidrStr), parsed.prefix > 0 else { continue }
                 excluded.append(
@@ -1353,6 +1358,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func checkConfigHotReload() {
         vpnQueue.async { [weak self] in
             guard let self = self else { return }
+            // 先检测运行期出站模式热切换（规则/直连 <-> 全局）：仅热更新 L3 excludedRoutes，
+            // 全程不重启 Go 内核，保证 VPN 不断线、计时器不归零。
+            self.checkOutboundModeHotSwitchOnVpnQueue()
+
             guard let latest = self.configFileModificationDate() else { return }
             guard let last = self.lastConfigMTime else {
                 self.lastConfigMTime = latest
@@ -1459,9 +1468,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return values.contentModificationDate
     }
 
-    /// 【APC4 任务1.4】当前出站模式：读取共享配置 experimental.clash_api.default_mode。
-    /// 缺省/读取失败一律按 rule 处理（与内核默认值一致）；仅 global 不裁剪 CN 网段。
+    /// 共享出站模式热切换标记文件 URL（与 prism_config.json 同目录，供 kqueue 毫秒级感知）
+    private func sharedOutboundModeFileURL() -> URL? {
+        guard let dir = sharedConfigFileURL()?.deletingLastPathComponent() else { return nil }
+        return dir.appendingPathComponent("prism_outbound_mode.txt")
+    }
+
+    /// 【APC4 任务1.4 + 三模无缝热切换】当前出站模式：
+    /// 优先读取主 App 热切换写入的 prism_outbound_mode.txt，缺省回落至共享配置
+    /// experimental.clash_api.default_mode，均不可读时按 rule 处理。
     private func currentOutboundMode() -> String {
+        if let modeURL = sharedOutboundModeFileURL(),
+           let raw = try? String(contentsOf: modeURL, encoding: .utf8)
+        {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed == "rule" || trimmed == "global" || trimmed == "direct" {
+                return trimmed
+            }
+        }
         guard let url = sharedConfigFileURL(),
               let data = try? Data(contentsOf: url),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1471,6 +1495,70 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               !mode.isEmpty
         else { return "rule" }
         return mode.lowercased()
+    }
+
+    /// 运行期出站模式热更新 L3 excludedRoutes（必须在 vpnQueue 上调用，零内核重启）：
+    /// - 切换至 global：移除 CN 直连网段排除，使国内 IPv4 流量同样经 TUN 走 GLOBAL 代理；
+    /// - 切换回 rule / direct：恢复 158 条 CN 直连网段到 excludedRoutes，恢复硬件级直连效率；
+    /// - 始终保留 On-Demand 局域网直连、WG 服务端 /32 与国内公共 DNS /32 豁免。
+    private func checkOutboundModeHotSwitchOnVpnQueue() {
+        stateLock.lock()
+        let running = (currentState == .running)
+        stateLock.unlock()
+        guard running, !isReloadingForNetworkChange else { return }
+        guard let settings = lastAppliedTunSettings, let ipv4 = settings.ipv4Settings else { return }
+
+        let nextMode = currentOutboundMode()
+        if lastAppliedOutboundMode.isEmpty {
+            lastAppliedOutboundMode = nextMode
+            return
+        }
+        guard nextMode != lastAppliedOutboundMode else { return }
+        let prevExcludeCn = (lastAppliedOutboundMode != "global")
+        let nextExcludeCn = (nextMode != "global")
+        lastAppliedOutboundMode = nextMode
+        // rule <-> direct 之间 excludedRoutes 集合一致，无需触碰系统隧道网络设置
+        guard prevExcludeCn != nextExcludeCn else { return }
+
+        var excluded: [NEIPv4Route] = []
+        for cidrStr in loadGoLanBypassCidrs() {
+            guard let parsed = parseIPv4Prefix(cidrStr), parsed.prefix > 0 else { continue }
+            excluded.append(
+                NEIPv4Route(
+                    destinationAddress: parsed.networkAddress,
+                    subnetMask: parsed.subnetMask
+                )
+            )
+        }
+        for epIP in loadGoLanWgServerIPs() {
+            excluded.append(
+                NEIPv4Route(destinationAddress: epIP, subnetMask: "255.255.255.255")
+            )
+        }
+        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "180.76.76.76", "114.114.114.114"] {
+            excluded.append(
+                NEIPv4Route(destinationAddress: upstreamDNS, subnetMask: "255.255.255.255")
+            )
+        }
+        if nextExcludeCn {
+            for cidrStr in cnDirectCIDRs {
+                guard let parsed = parseIPv4Prefix(cidrStr), parsed.prefix > 0 else { continue }
+                excluded.append(
+                    NEIPv4Route(
+                        destinationAddress: parsed.networkAddress,
+                        subnetMask: parsed.subnetMask
+                    )
+                )
+            }
+        }
+        ipv4.excludedRoutes = excluded
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error = error {
+                self?.writeExtLog("WARN", "[Mode-HotSwitch] L3 路由热更新失败(\(nextMode)): \(error.localizedDescription)")
+            } else {
+                self?.writeExtLog("INFO", "[Mode-HotSwitch] 出站模式热切换(\(nextMode))：CN L3 排除=\(nextExcludeCn)")
+            }
+        }
     }
 
     /// 当前绑定的物理网卡（配置热重载时沿用已生效的绑定，不做重新探测）
@@ -1507,6 +1595,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.pendingConfigReload?.cancel()
                 self.pendingConfigReload = nil
                 self.lastConfigMTime = nil
+                self.lastAppliedOutboundMode = ""
             }
             // 【APP69 任务2】停止在途 Go Lan 握手探测（25 秒保活已移除），
             // 并取消待执行的基站切换软重启
@@ -1767,7 +1856,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 【APC4 任务1.4】规则/直连模式：CN 直连 CIDR 在 L3 层直接绕开 utun
         // （与 sing-box route_exclude_address / 内核规则分流双保险）；
         // 全局代理模式不排除，保证「所有流量出境」的用户预期。
-        if currentOutboundMode() != "global" {
+        let activeMode = currentOutboundMode()
+        lastAppliedOutboundMode = activeMode
+        if activeMode != "global" {
             for cidrStr in cnDirectCIDRs {
                 guard let parsed = parseIPv4Prefix(cidrStr), parsed.prefix > 0 else { continue }
                 excluded.append(

@@ -989,8 +989,13 @@ pub(crate) fn should_gracefully_defer_block(
 struct SignedVersionClaims {
     status: Option<String>,
     min_version: Option<String>,
+    latest_version: Option<String>,
     deadline_at: Option<String>,
     enforce_mode: Option<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    summary_en: Option<String>,
+    download_url: Option<String>,
 }
 
 fn extract_signed_version_claims(
@@ -1010,9 +1015,780 @@ fn extract_signed_version_claims(
     SignedVersionClaims {
         status: pick(&["versionPolicyStatus", "version_policy_status"]),
         min_version: pick(&["versionPolicyMinVersion", "version_policy_min_version"]),
+        latest_version: pick(&["versionPolicyLatestVersion", "version_policy_latest_version"]),
         deadline_at: pick(&["versionPolicyDeadlineAt", "version_policy_deadline_at"]),
         enforce_mode: pick(&["versionPolicyEnforceMode", "version_policy_enforce_mode"]),
+        title: pick(&["versionPolicyTitle", "version_policy_title"]),
+        summary: pick(&["versionPolicySummary", "version_policy_summary"]),
+        summary_en: pick(&["versionPolicySummaryEn", "version_policy_summary_en"]),
+        download_url: pick(&["versionPolicyDownloadUrl", "version_policy_download_url"]),
     }
+}
+
+// ---------------- 离线抗屏蔽持久化策略缓存 + 签名公开清单求值 ----------------
+
+const POLICY_CACHE_FILE: &str = "app_policy_cache.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedSignedPolicy {
+    envelope: crate::core::ed25519_verify::SignedEnvelope,
+    cached_app_version: String,
+    #[serde(default)]
+    fallback_policy: Option<VersionPolicy>,
+    #[serde(default)]
+    max_seen_issued_at: i64,
+    #[serde(default)]
+    max_seen_unix: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestMinRule {
+    platform: String,
+    #[serde(default)]
+    min_version: String,
+    #[serde(default)]
+    recommended_version: Option<String>,
+    #[serde(default)]
+    warn_below_version: Option<String>,
+    #[serde(default)]
+    deadline_at: Option<String>,
+    #[serde(default)]
+    enforce_mode: Option<String>,
+    #[serde(default)]
+    major_line: Option<u32>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    summary_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestBlockedVersion {
+    platform: String,
+    version: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestDownloadEntry {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PublicPolicyManifestResp {
+    #[serde(default)]
+    signed: Option<crate::core::ed25519_verify::SignedEnvelope>,
+}
+
+fn parse_major_u32(ver: &str) -> Option<u32> {
+    let trimmed = ver.trim().trim_start_matches(['v', 'V']);
+    trimmed.split('.').next()?.parse::<u32>().ok()
+}
+
+fn is_nonzero_semver(v: Option<&str>) -> Option<&str> {
+    let s = v?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if compare_semver(s, "0.0.0") == Some(std::cmp::Ordering::Equal) {
+        return None;
+    }
+    Some(s)
+}
+
+fn max_semver_opt(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let va = is_nonzero_semver(a);
+    let vb = is_nonzero_semver(b);
+    match (va, vb) {
+        (None, None) => None,
+        (Some(x), None) => Some(x.to_string()),
+        (None, Some(y)) => Some(y.to_string()),
+        (Some(x), Some(y)) => match compare_semver(x, y) {
+            Some(std::cmp::Ordering::Less) => Some(y.to_string()),
+            _ => Some(x.to_string()),
+        },
+    }
+}
+
+/// 有效防回拨单调时钟：即使系统时间被人为调回过去，也不允许压低历史观测高水位线，
+/// 彻底防止通过改系统日期绕过 7 天日落宽限期。
+pub(crate) fn effective_monotonic_now(system_now: i64, max_seen_unix: i64) -> i64 {
+    system_now.max(max_seen_unix)
+}
+
+/// 本地严格求值已通过 Ed25519 验签的 `version_manifest` 载荷，产出与服务端完全一致的四级版本策略
+/// （仅推荐更新 optional / 7 天日落宽限期 warn / 优雅强制升级 force+graceful / 紧急立即强断 force+immediate）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_version_manifest_claims(
+    claims: &crate::core::ed25519_verify::TokenPayload,
+    base: &str,
+    platform: &str,
+    arch: Option<&str>,
+    current_version: &str,
+    is_alpha: bool,
+    buyout_included_major: Option<u32>,
+    effective_now: i64,
+) -> Option<VersionPolicy> {
+    let base_clean = base.trim_end_matches('/');
+    let channel = if is_alpha { "alpha" } else { "stable" }.to_string();
+    let web_url = if is_alpha {
+        format!("{base_clean}/alpha")
+    } else {
+        format!("{base_clean}/downloads")
+    };
+    let notes_url = format!("{base_clean}/changelog");
+
+    let min_rules: Vec<ManifestMinRule> = claims
+        .extra
+        .get("minRules")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let blocked_versions: Vec<ManifestBlockedVersion> = claims
+        .extra
+        .get("blockedVersions")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let latest_downloads: std::collections::HashMap<String, ManifestDownloadEntry> = claims
+        .extra
+        .get("latestDownloads")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let want_key = download_platform_key(platform, arch);
+    let dl_entry = if is_alpha {
+        latest_downloads
+            .get(&format!("alpha:{want_key}"))
+            .or_else(|| latest_downloads.get(&format!("alpha:{platform}")))
+    } else {
+        latest_downloads
+            .get(want_key)
+            .or_else(|| latest_downloads.get(platform))
+    };
+    let dl_latest = dl_entry
+        .map(|d| d.version.trim())
+        .filter(|s| !s.is_empty());
+    let dl_url = if is_alpha {
+        Some(web_url.clone())
+    } else {
+        dl_entry
+            .and_then(|d| resolve_prism_url(base_clean, &d.url))
+            .or_else(|| Some(web_url.clone()))
+    };
+
+    // 1) 精确版本封禁规则优先（平台精确优先，all 兜底）
+    let matched_blocked = blocked_versions
+        .iter()
+        .find(|b| {
+            b.platform.eq_ignore_ascii_case(platform)
+                && compare_semver(&b.version, current_version) == Some(std::cmp::Ordering::Equal)
+        })
+        .or_else(|| {
+            blocked_versions.iter().find(|b| {
+                b.platform.eq_ignore_ascii_case("all")
+                    && compare_semver(&b.version, current_version)
+                        == Some(std::cmp::Ordering::Equal)
+            })
+        });
+    if let Some(blk) = matched_blocked {
+        return Some(VersionPolicy {
+            status: "force".into(),
+            enforce_mode: "graceful".into(),
+            channel,
+            current_version: current_version.into(),
+            latest_version: dl_latest.map(String::from),
+            min_version: None,
+            deadline_at: None,
+            title: None,
+            summary: blk.note.clone(),
+            summary_en: None,
+            highlights: Vec::new(),
+            highlights_en: Vec::new(),
+            download_url: dl_url,
+            web_url: Some(web_url),
+            release_notes_url: Some(notes_url),
+            sha256: None,
+            file_size: None,
+        });
+    }
+
+    // 2) 分平台四级生命周期策略（平台精确优先，all 兜底）
+    let min_rule = min_rules
+        .iter()
+        .find(|r| r.platform.eq_ignore_ascii_case(platform))
+        .or_else(|| min_rules.iter().find(|r| r.platform.eq_ignore_ascii_case("all")));
+
+    let mut min_rule_applies = min_rule.is_some();
+    if let (Some(rule), Some(inc_major), Some(cli_major)) = (
+        min_rule,
+        buyout_included_major,
+        parse_major_u32(current_version),
+    ) && cli_major <= inc_major
+    {
+        if let Some(line) = rule.major_line {
+            if line != inc_major {
+                min_rule_applies = false;
+            }
+        } else if let Some(min_v) = is_nonzero_semver(Some(&rule.min_version))
+            && let Some(min_maj) = parse_major_u32(min_v)
+            && min_maj > inc_major
+        {
+            min_rule_applies = false;
+        }
+    }
+
+    let enforce_mode = min_rule
+        .and_then(|r| r.enforce_mode.as_deref())
+        .filter(|m| m.eq_ignore_ascii_case("immediate"))
+        .map(|_| "immediate".to_string())
+        .unwrap_or_else(|| "graceful".to_string());
+
+    let mut status = "ok".to_string();
+    let mut active_deadline: Option<String> = None;
+
+    if min_rule_applies && let Some(rule) = min_rule {
+        if let Some(min_v) = is_nonzero_semver(Some(&rule.min_version))
+            && compare_semver(current_version, min_v) == Some(std::cmp::Ordering::Less)
+        {
+            status = "force".into();
+        } else if let Some(warn_v) = is_nonzero_semver(rule.warn_below_version.as_deref())
+            && compare_semver(current_version, warn_v) == Some(std::cmp::Ordering::Less)
+        {
+            let expired = rule
+                .deadline_at
+                .as_deref()
+                .and_then(license::parse_expires_at)
+                .is_some_and(|dl| effective_now >= dl);
+            if expired {
+                status = "force".into();
+            } else {
+                status = "warn".into();
+                active_deadline = rule.deadline_at.clone();
+            }
+        }
+    }
+
+    let latest_version = max_semver_opt(
+        if min_rule_applies {
+            min_rule.and_then(|r| r.recommended_version.as_deref())
+        } else {
+            None
+        },
+        max_semver_opt(
+            dl_latest,
+            if min_rule_applies {
+                min_rule.map(|r| r.min_version.as_str())
+            } else {
+                None
+            },
+        )
+        .as_deref(),
+    );
+
+    if status == "ok"
+        && let Some(lv) = latest_version.as_deref()
+        && compare_semver(current_version, lv) == Some(std::cmp::Ordering::Less)
+    {
+        status = "optional".into();
+    }
+
+    Some(VersionPolicy {
+        status,
+        enforce_mode,
+        channel,
+        current_version: current_version.into(),
+        latest_version,
+        min_version: if min_rule_applies {
+            min_rule
+                .and_then(|r| is_nonzero_semver(Some(&r.min_version)))
+                .map(String::from)
+        } else {
+            None
+        },
+        deadline_at: active_deadline,
+        title: if min_rule_applies {
+            min_rule.and_then(|r| r.title.clone())
+        } else {
+            None
+        },
+        summary: if min_rule_applies {
+            min_rule.and_then(|r| r.summary.clone())
+        } else {
+            None
+        },
+        summary_en: if min_rule_applies {
+            min_rule.and_then(|r| r.summary_en.clone())
+        } else {
+            None
+        },
+        highlights: Vec::new(),
+        highlights_en: Vec::new(),
+        download_url: dl_url,
+        web_url: Some(web_url),
+        release_notes_url: Some(notes_url),
+        sha256: None,
+        file_size: None,
+    })
+}
+
+/// 可选编译期日落熔断（仅在 CI 显式注入 `PRISM_BUILD_SUNSET_DAYS` 时生效，如 Alpha 内测包 / 紧急过渡版；
+/// 正式稳定版默认不启用，确保离线基础体验不受影响）。
+pub(crate) fn evaluate_build_sunset_policy(
+    base: &str,
+    current_version: &str,
+    is_alpha: bool,
+    build_unix: i64,
+    sunset_days: Option<i64>,
+    effective_now: i64,
+) -> Option<VersionPolicy> {
+    let days = sunset_days.filter(|&d| d > 0)?;
+    if build_unix <= 0 {
+        return None;
+    }
+    let sunset_at = build_unix.saturating_add(days.saturating_mul(86_400));
+    let warn_window = 7 * 86_400;
+    if effective_now < sunset_at.saturating_sub(warn_window) {
+        return None;
+    }
+    let base_clean = base.trim_end_matches('/');
+    let web_url = if is_alpha {
+        format!("{base_clean}/alpha")
+    } else {
+        format!("{base_clean}/downloads")
+    };
+    let status = if effective_now >= sunset_at {
+        "force"
+    } else {
+        "warn"
+    };
+    Some(VersionPolicy {
+        status: status.into(),
+        enforce_mode: "graceful".into(),
+        channel: if is_alpha { "alpha" } else { "stable" }.into(),
+        current_version: current_version.into(),
+        latest_version: None,
+        min_version: None,
+        deadline_at: Some(sunset_at.to_string()),
+        title: None,
+        summary: Some(if status == "force" {
+            "当前测试版本已到达生命周期截止日期，请升级至最新版本继续使用".into()
+        } else {
+            "当前测试版本即将到期，请尽快升级至最新版本".into()
+        }),
+        summary_en: Some(if status == "force" {
+            "This build has reached its end-of-life date. Please upgrade to the latest version."
+                .into()
+        } else {
+            "This build is approaching its end-of-life date. Please upgrade soon.".into()
+        }),
+        highlights: Vec::new(),
+        highlights_en: Vec::new(),
+        download_url: Some(web_url.clone()),
+        web_url: Some(web_url),
+        release_notes_url: Some(format!("{base_clean}/changelog")),
+        sha256: None,
+        file_size: None,
+    })
+}
+
+fn load_policy_cache(data_dir: &std::path::Path) -> Option<CachedSignedPolicy> {
+    let bytes = std::fs::read(data_dir.join(POLICY_CACHE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 持久化已验签的版本管控策略（单调防回滚：拒绝旧 `issued_at` 覆盖新策略，记录时钟高水位线）。
+fn persist_signed_policy_cache(
+    data_dir: &std::path::Path,
+    envelope: &crate::core::ed25519_verify::SignedEnvelope,
+    issued_at: i64,
+    fallback_policy: Option<VersionPolicy>,
+) {
+    let now = license::now_secs();
+    let current_ver = env!("CARGO_PKG_VERSION").to_string();
+    let existing = load_policy_cache(data_dir);
+    if let Some(ref prev) = existing
+        && prev.cached_app_version == current_ver
+        && issued_at > 0
+        && prev.max_seen_issued_at > issued_at
+    {
+        return;
+    }
+    let next = CachedSignedPolicy {
+        envelope: envelope.clone(),
+        cached_app_version: current_ver,
+        fallback_policy,
+        max_seen_issued_at: existing
+            .as_ref()
+            .map(|p| p.max_seen_issued_at.max(issued_at))
+            .unwrap_or(issued_at),
+        max_seen_unix: existing
+            .as_ref()
+            .map(|p| p.max_seen_unix.max(now))
+            .unwrap_or(now),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&next) {
+        let _ = super::store::atomic_write(&data_dir.join(POLICY_CACHE_FILE), &bytes);
+    }
+}
+
+/// 离线重算已持久化的 Ed25519 签名策略（含时钟防回拨 + 宽限期离线自动升格 `warn -> force` + 升级自愈）。
+fn evaluate_persisted_policy_offline(
+    data_dir: &std::path::Path,
+    base: &str,
+    platform: &str,
+    arch: Option<&str>,
+    current_version: &str,
+    is_alpha: bool,
+    device_id: &str,
+    install_id: &str,
+    buyout_included_major: Option<u32>,
+) -> Option<(VersionPolicy, Option<(String, String)>)> {
+    let now = license::now_secs();
+    let mut cache = load_policy_cache(data_dir)?;
+    let effective_now = effective_monotonic_now(now, cache.max_seen_unix);
+    if now > cache.max_seen_unix {
+        cache.max_seen_unix = now;
+        if let Ok(bytes) = serde_json::to_vec(&cache) {
+            let _ = super::store::atomic_write(&data_dir.join(POLICY_CACHE_FILE), &bytes);
+        }
+    }
+
+    let kind = cache.envelope.kind.as_deref().unwrap_or("app_policy");
+    if kind == "version_manifest" {
+        let claims = crate::core::ed25519_verify::verify_signed_policy_offline(
+            &cache.envelope,
+            "",
+            "",
+            "version_manifest",
+        )
+        .ok()?;
+        let policy = evaluate_version_manifest_claims(
+            &claims,
+            base,
+            platform,
+            arch,
+            current_version,
+            is_alpha,
+            buyout_included_major,
+            effective_now,
+        )?;
+        let block = if policy.status == "force" {
+            let msg = policy
+                .summary
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_message(REASON_VERSION));
+            Some((REASON_VERSION.to_string(), msg))
+        } else {
+            None
+        };
+        return Some((policy, block));
+    }
+
+    // app_policy 签名信封离线校验
+    let claims = crate::core::ed25519_verify::verify_signed_policy_offline(
+        &cache.envelope,
+        device_id,
+        install_id,
+        "app_policy",
+    )
+    .ok()?;
+    let signed_vc = extract_signed_version_claims(&claims);
+
+    // 若用户已安装升级后的新版 APP：若新版本满足 min_version 且无设备/账号封禁，自动解除历史版本阻断
+    let app_upgraded = cache.cached_app_version != current_version;
+    let claims_reason = claims.reason.as_deref().unwrap_or("");
+    let norm_reason = normalize_block_reason(claims_reason);
+    let claims_allowed = claims.allowed.unwrap_or(true);
+    let claims_msg = claims
+        .extra
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if app_upgraded && norm_reason == REASON_VERSION {
+        let still_below_min = signed_vc
+            .min_version
+            .as_deref()
+            .and_then(|m| is_nonzero_semver(Some(m)))
+            .is_some_and(|m| compare_semver(current_version, m) == Some(std::cmp::Ordering::Less));
+        if !still_below_min {
+            let _ = std::fs::remove_file(data_dir.join(POLICY_CACHE_FILE));
+            return None;
+        }
+    }
+
+    let mut base_policy = cache.fallback_policy.clone();
+    if let Some(ref mut p) = base_policy {
+        p.current_version = current_version.to_string();
+        if let Some(ref lv) = signed_vc.latest_version {
+            p.latest_version = Some(lv.clone());
+        }
+        if let Some(ref ti) = signed_vc.title {
+            p.title = Some(ti.clone());
+        }
+        if let Some(ref sm) = signed_vc.summary {
+            p.summary = Some(sm.clone());
+        }
+        if let Some(ref se) = signed_vc.summary_en {
+            p.summary_en = Some(se.clone());
+        }
+        if let Some(ref du) = signed_vc.download_url {
+            p.download_url = resolve_prism_url(base.trim_end_matches('/'), du);
+        }
+    }
+
+    let policy = resolve_effective_version_policy(
+        base,
+        platform,
+        arch,
+        current_version,
+        is_alpha,
+        claims_allowed,
+        &norm_reason,
+        claims_msg,
+        base_policy,
+        Some(&signed_vc),
+        None,
+        effective_now,
+    );
+
+    if !claims_allowed {
+        return Some((
+            policy,
+            Some((
+                if norm_reason.is_empty() {
+                    REASON_VERSION.to_string()
+                } else {
+                    norm_reason
+                },
+                claims_msg.to_string(),
+            )),
+        ));
+    }
+    if policy.status == "force" {
+        let msg = policy
+            .summary
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_message(REASON_VERSION));
+        return Some((policy, Some((REASON_VERSION.to_string(), msg))));
+    }
+    Some((policy, None))
+}
+
+/// 启动期 / 离线态立即加载并重算本地已签名版本策略与可选编译期日落熔断。
+async fn apply_offline_cached_policy(app: &AppHandle, state: &AppState) {
+    let settings = state.settings.read().clone();
+    let base = super::license::api_base(&settings);
+    let platform = platform_name();
+    let arch = platform_arch();
+    let current_version = env!("CARGO_PKG_VERSION");
+    let ent = state.entitlement.read().clone();
+    let is_alpha = ent.alpha;
+    let buyout_major = if ent.plan.as_deref() == Some("team") && !ent.alpha {
+        ent.included_major
+    } else {
+        None
+    };
+    let device_id = license::device_id(&state.data_dir).unwrap_or_default();
+    let install_id = license::get_or_create_install_id(&state.data_dir).unwrap_or_default();
+
+    if let Some((policy, block_opt)) = evaluate_persisted_policy_offline(
+        &state.data_dir,
+        &base,
+        platform,
+        arch,
+        current_version,
+        is_alpha,
+        &device_id,
+        &install_id,
+        buyout_major,
+    ) {
+        publish_version_policy(app, state, policy.clone());
+        if let Some((reason, message)) = block_opt {
+            let block_policy = (reason == REASON_VERSION).then_some(policy);
+            let _ =
+                enforce_control_block(app, state, &reason, &message, block_policy, &device_id)
+                    .await;
+            return;
+        }
+    }
+
+    // 可选编译期日落保险丝（仅 CI 注入 PRISM_BUILD_SUNSET_DAYS 时生效）
+    let build_unix = option_env!("PRISM_BUILD_UNIX")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let sunset_days = option_env!("PRISM_BUILD_SUNSET_DAYS").and_then(|s| s.parse::<i64>().ok());
+    let now = license::now_secs();
+    if let Some(sunset_policy) =
+        evaluate_build_sunset_policy(&base, current_version, is_alpha, build_unix, sunset_days, now)
+    {
+        publish_version_policy(app, state, sunset_policy.clone());
+        if sunset_policy.status == "force" {
+            let msg = sunset_policy
+                .summary
+                .clone()
+                .unwrap_or_else(|| default_message(REASON_VERSION));
+            let _ = enforce_control_block(
+                app,
+                state,
+                REASON_VERSION,
+                &msg,
+                Some(sunset_policy),
+                &device_id,
+            )
+            .await;
+        }
+    }
+}
+
+/// 抗屏蔽只读签名清单兜底（仅当直连 `/api/app/check` 与 `/heartbeat` 全部不可达时触发）：
+/// - 全程零用户敏感信息（仅 GET 公开版本策略清单，绝不上传 device_id / license_key）；
+/// - 先尝试编译期静态镜像（直连），再在内核已运行时经本机代理拉取 `/api/app/policy-manifest`；
+/// - 必须通过 `prism-1` Ed25519 严格验签方才采信并持久化，杜绝中间人/恶意代理伪造策略。
+async fn fetch_and_apply_signed_manifest_fallback(
+    app: &AppHandle,
+    state: &AppState,
+    base: &str,
+    platform: &str,
+    arch: Option<&str>,
+    is_alpha: bool,
+    device_id: &str,
+) -> bool {
+    let mut candidates: Vec<(String, Option<u16>)> = Vec::new();
+    if let Some(mirror) = option_env!("PRISM_POLICY_MIRROR_URL")
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+    {
+        candidates.push((mirror.to_string(), None));
+    }
+    if *state.status.read() == CoreStatus::Running {
+        let mixed_port = state.settings.read().mixed_port;
+        if mixed_port > 0 {
+            let manifest_url = format!(
+                "{}{}",
+                base.trim_end_matches('/'),
+                crate::obf!("/api/app/policy-manifest")
+            );
+            candidates.push((manifest_url, Some(mixed_port)));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let ent = state.entitlement.read().clone();
+    let buyout_major = if ent.plan.as_deref() == Some("team") && !ent.alpha {
+        ent.included_major
+    } else {
+        None
+    };
+
+    for (url, proxy_port) in candidates {
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(REPORT_CONNECT_TIMEOUT)
+            .timeout(REPORT_TIMEOUT);
+        builder = if let Some(port) = proxy_port {
+            let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
+                continue;
+            };
+            builder.proxy(proxy)
+        } else {
+            builder.no_proxy()
+        };
+        let Ok(client) = builder.build() else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&url)
+            .header("X-Request-Source", super::license::REQUEST_SOURCE)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(parsed) = resp.json::<PublicPolicyManifestResp>().await else {
+            continue;
+        };
+        let Some(env) = parsed.signed else {
+            continue;
+        };
+        let now = license::now_secs();
+        let Ok(claims) = crate::core::ed25519_verify::verify(
+            &env,
+            "",
+            "",
+            None,
+            Some("version_manifest"),
+            now,
+        ) else {
+            warn!("app-control: signed policy manifest verification rejected");
+            continue;
+        };
+        let effective_now = load_policy_cache(&state.data_dir)
+            .map(|c| effective_monotonic_now(now, c.max_seen_unix))
+            .unwrap_or(now);
+        let Some(policy) = evaluate_version_manifest_claims(
+            &claims,
+            base,
+            platform,
+            arch,
+            env!("CARGO_PKG_VERSION"),
+            is_alpha,
+            buyout_major,
+            effective_now,
+        ) else {
+            continue;
+        };
+
+        persist_signed_policy_cache(
+            &state.data_dir,
+            &env,
+            claims.issued_at.unwrap_or(now),
+            Some(policy.clone()),
+        );
+        LAST_SUCCESS_UNIX.store(now, Ordering::Release);
+        publish_version_policy(app, state, policy.clone());
+        if policy.status == "force" {
+            let msg = policy
+                .summary
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| default_message(REASON_VERSION));
+            let _ = enforce_control_block(
+                app,
+                state,
+                REASON_VERSION,
+                &msg,
+                Some(policy),
+                device_id,
+            )
+            .await;
+        } else if state
+            .control_block
+            .read()
+            .as_ref()
+            .is_some_and(|b| b.reason == REASON_VERSION)
+        {
+            clear_control_block(app, state, "", "");
+        }
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1778,7 +2554,21 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             return;
         }
         Err(e) => {
-            warn!("app-control: {:?} failed (fail-open): {}", kind, e);
+            warn!("app-control: {:?} direct failed, trying offline/manifest fallback: {}", kind, e);
+            let is_alpha = has_alpha_key || state.entitlement.read().alpha;
+            if !fetch_and_apply_signed_manifest_fallback(
+                app,
+                state,
+                &base,
+                platform,
+                arch,
+                is_alpha,
+                &device_id_str,
+            )
+            .await
+            {
+                apply_offline_cached_policy(app, state).await;
+            }
             return;
         }
     };
@@ -1793,6 +2583,7 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
 
     // 1. 授权级熔断：优先使用 app_policy 签名 payload（【APC8 任务5】）。
     //    有 signed 但验签失败时**绝不回落到未签名字段**，本轮 runtime 直接忽略。
+    let mut verified_policy_issued_at: Option<i64> = None;
     let (effective_runtime, signed_version_claims): (
         Option<RuntimePerception>,
         Option<SignedVersionClaims>,
@@ -1806,6 +2597,7 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             license::now_secs(),
         ) {
             Ok(claims) => {
+                verified_policy_issued_at = claims.issued_at;
                 let vc = extract_signed_version_claims(&claims);
                 (Some(policy_runtime(&claims, resp.runtime.as_ref())), Some(vc))
             }
@@ -1858,6 +2650,12 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         false,
     )
     .await;
+
+    // 3. 持久化已验签的管控信封（含 warn 宽限期与 force 强制升级），防断网/屏蔽官网绕过
+    if let (Some(env), Some(iat)) = (resp.signed.as_ref(), verified_policy_issued_at) {
+        let effective_policy = state.version_policy.read().clone();
+        persist_signed_policy_cache(&state.data_dir, env, iat, effective_policy);
+    }
 }
 
 /// 统一落地版本生命周期策略与管控级阻断（report_once / force_runtime_check / recheck_control_now 共用）
@@ -2025,10 +2823,11 @@ async fn enforce_control_block(
     (reason, message)
 }
 
-/// 启动单次上报：立即执行一次（不等首个心跳周期）
+/// 启动单次上报：先离线秒级恢复本地已签名管控缓存（防断网/屏蔽官网绕过），再发起联网检查
 pub fn spawn_startup_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
+        apply_offline_cached_policy(&app, &state).await;
         report_once(&app, &state, ReportKind::Check).await;
     });
 }
@@ -2259,10 +3058,31 @@ pub async fn recheck_control_now(
         });
     }
 
-    let resp = post_control_resilient(&url, &payload).await.map_err(|e| {
-        warn!("app-control: manual recheck network failed: {e}");
-        "update_network_unavailable".to_string()
-    })?;
+    let resp = match post_control_resilient(&url, &payload).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("app-control: manual recheck direct failed, trying manifest fallback: {e}");
+            let is_alpha = has_alpha_key || state.entitlement.read().alpha;
+            if fetch_and_apply_signed_manifest_fallback(
+                app,
+                state,
+                &base,
+                platform,
+                arch,
+                is_alpha,
+                &payload.device_id,
+            )
+            .await
+            {
+                return Ok(AppControlSnapshot {
+                    control_block: state.control_block.read().clone(),
+                    version_policy: state.version_policy.read().clone(),
+                });
+            }
+            apply_offline_cached_policy(app, state).await;
+            return Err("update_network_unavailable".to_string());
+        }
+    };
 
     if !resp.status().is_success() {
         warn!(
@@ -2277,6 +3097,7 @@ pub async fn recheck_control_now(
     })?;
     LAST_SUCCESS_UNIX.store(license::now_secs(), Ordering::Release);
 
+    let mut verified_policy_issued_at: Option<i64> = None;
     let (effective_runtime, signed_version_claims): (
         Option<RuntimePerception>,
         Option<SignedVersionClaims>,
@@ -2290,6 +3111,7 @@ pub async fn recheck_control_now(
             license::now_secs(),
         ) {
             Ok(claims) => {
+                verified_policy_issued_at = claims.issued_at;
                 let vc = extract_signed_version_claims(&claims);
                 (Some(policy_runtime(&claims, parsed.runtime.as_ref())), Some(vc))
             }
@@ -2318,6 +3140,11 @@ pub async fn recheck_control_now(
         true,
     )
     .await;
+
+    if let (Some(env), Some(iat)) = (parsed.signed.as_ref(), verified_policy_issued_at) {
+        let effective_policy = state.version_policy.read().clone();
+        persist_signed_policy_cache(&state.data_dir, env, iat, effective_policy);
+    }
 
     Ok(AppControlSnapshot {
         control_block: state.control_block.read().clone(),
@@ -2734,6 +3561,7 @@ mod tests {
                 min_version: Some("0.4.38".into()),
                 deadline_at: Some("2026-12-01T00:00:00.000Z".into()),
                 enforce_mode: Some("immediate".into()),
+                ..Default::default()
             }),
             Some(&catalog),
             1_800_000_000,
@@ -2745,5 +3573,156 @@ mod tests {
             escalated.download_url.as_deref(),
             Some("https://prism.sarl/download/prism-proxy/ios")
         );
+    }
+
+    /// 离线抗屏蔽签名策略清单：覆盖四级版本控制（推荐 / 7天宽限 / 宽限到期离线升格强断 / 紧急强断 / 精准版本黑名单 / 买断保护）
+    #[test]
+    fn offline_manifest_evaluates_all_four_tiers_and_escalates_deadline() {
+        let claims: crate::core::ed25519_verify::TokenPayload =
+            serde_json::from_value(serde_json::json!({
+                "kind": "version_manifest",
+                "keyId": "prism-1",
+                "issuedAt": 1_765_000_000i64,
+                "tokenExpiresAt": 1_765_604_800i64,
+                "minRules": [
+                    {
+                        "platform": "ios",
+                        "min_version": "0.4.38",
+                        "recommended_version": "0.4.45",
+                        "warn_below_version": "0.4.43",
+                        "deadline_at": "2026-12-15T00:00:00.000Z",
+                        "enforce_mode": "immediate",
+                        "title": "安全升级提醒",
+                        "summary": "请升级至最新稳定版"
+                    }
+                ],
+                "blockedVersions": [
+                    { "platform": "all", "version": "0.4.40", "note": "该版本存在已知漏洞" }
+                ],
+                "latestDownloads": {
+                    "ios": { "version": "0.4.45", "url": "https://prism.sarl/download/prism-proxy/ios" }
+                }
+            }))
+            .unwrap();
+
+        let before_deadline = license::parse_expires_at("2026-12-10T00:00:00.000Z").unwrap();
+        let after_deadline = license::parse_expires_at("2026-12-16T00:00:00.000Z").unwrap();
+
+        // 1) 仅推荐更新（0.4.43 < 0.4.45）
+        let p_opt = evaluate_version_manifest_claims(
+            &claims,
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.43",
+            false,
+            None,
+            before_deadline,
+        )
+        .unwrap();
+        assert_eq!(p_opt.status, "optional");
+        assert_eq!(p_opt.latest_version.as_deref(), Some("0.4.45"));
+
+        // 2) 7 天日落宽限期内（0.4.42 < warn_below 0.4.43，且未到期）
+        let p_warn = evaluate_version_manifest_claims(
+            &claims,
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.42",
+            false,
+            None,
+            before_deadline,
+        )
+        .unwrap();
+        assert_eq!(p_warn.status, "warn");
+        assert_eq!(p_warn.deadline_at.as_deref(), Some("2026-12-15T00:00:00.000Z"));
+
+        // 3) 断网超时自动升格（即使彻底断开官网，超过 deadline_at 自动升格 force + immediate）
+        let p_escalated = evaluate_version_manifest_claims(
+            &claims,
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.42",
+            false,
+            None,
+            after_deadline,
+        )
+        .unwrap();
+        assert_eq!(p_escalated.status, "force");
+        assert_eq!(p_escalated.enforce_mode, "immediate");
+
+        // 4) 精准封禁某问题版本（0.4.40）
+        let p_blk = evaluate_version_manifest_claims(
+            &claims,
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.40",
+            false,
+            None,
+            before_deadline,
+        )
+        .unwrap();
+        assert_eq!(p_blk.status, "force");
+        assert_eq!(p_blk.summary.as_deref(), Some("该版本存在已知漏洞"));
+
+        // 5) 低于最低版本直接 force + immediate
+        let p_min = evaluate_version_manifest_claims(
+            &claims,
+            "https://prism.sarl",
+            "ios",
+            None,
+            "0.4.35",
+            false,
+            None,
+            before_deadline,
+        )
+        .unwrap();
+        assert_eq!(p_min.status, "force");
+        assert_eq!(p_min.enforce_mode, "immediate");
+    }
+
+    /// 时钟回拨免疫 + 编译期日落保险丝测试
+    #[test]
+    fn offline_policy_clock_rollback_and_build_sunset() {
+        let high_water = 1_800_000_000i64;
+        let rolled_back = 1_700_000_000i64;
+        assert_eq!(effective_monotonic_now(rolled_back, high_water), high_water);
+
+        let build_ts = 1_700_000_000i64;
+        // 正常 60 天日落：第 10 天不触发；第 55 天触发 warn；第 61 天触发 force
+        assert!(
+            evaluate_build_sunset_policy(
+                "https://prism.sarl",
+                "0.4.43",
+                true,
+                build_ts,
+                Some(60),
+                build_ts + 10 * 86_400
+            )
+            .is_none()
+        );
+        let warn = evaluate_build_sunset_policy(
+            "https://prism.sarl",
+            "0.4.43",
+            true,
+            build_ts,
+            Some(60),
+            build_ts + 55 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(warn.status, "warn");
+        let force = evaluate_build_sunset_policy(
+            "https://prism.sarl",
+            "0.4.43",
+            true,
+            build_ts,
+            Some(60),
+            build_ts + 61 * 86_400,
+        )
+        .unwrap();
+        assert_eq!(force.status, "force");
     }
 }

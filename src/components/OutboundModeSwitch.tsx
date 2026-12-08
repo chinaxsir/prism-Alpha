@@ -48,14 +48,14 @@ export default function OutboundModeSwitch() {
           onClick={() => choose(key)}
           disabled={busy && key !== mode}
           className={clsx(
-            "flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-60",
+            "flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-60",
             mode === key
-              ? "bg-accent text-white"
-              : "text-gray-400 hover:bg-glass hover:text-gray-200"
+              ? "bg-accent text-white shadow-sm"
+              : "text-text-muted hover:bg-glass hover:text-text"
           )}
         >
-          <Icon size={13} />
-          {t(labelKey)}
+          <Icon size={13} className="shrink-0" />
+          <span>{t(labelKey)}</span>
         </button>
       ))}
     </div>

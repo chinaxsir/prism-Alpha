@@ -827,7 +827,7 @@ export default function Proxies() {
         <button
           onClick={handleTest}
           disabled={testing || delayProgress.running || nodes.length === 0}
-          className="flex shrink-0 items-center gap-1.5 rounded-xl bg-[#007AFF] px-3.5 py-2 text-[13px] font-bold text-white active:opacity-80 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-2 text-[13px] font-bold text-white transition-colors active:opacity-80 disabled:opacity-50 disabled:cursor-not-allowed"
           title={t("proxies.speedTest")}
         >
           <Zap size={13} className={clsx("shrink-0", testing && "animate-pulse")} />

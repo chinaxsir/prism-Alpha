@@ -2150,18 +2150,11 @@ pub fn build(
     } else if settings.outbound_mode == OutboundMode::Global {
         warnings.push("全局模式需要至少一个节点，当前订阅无节点，回退为规则模式".into());
     }
-    let final_tag = match settings.outbound_mode {
-        OutboundMode::Rule => rule_final.clone(),
-        OutboundMode::Direct => "direct".to_string(),
-        OutboundMode::Global => {
-            if node_tags.is_empty() {
-                // 无节点时 GLOBAL 组未生成，final 不能指向不存在的组
-                rule_final.clone()
-            } else {
-                "GLOBAL".to_string()
-            }
-        }
-    };
+    // 路由最终兜底统一指向主代理组（有节点时恒为 Proxy/rule_final，无节点时为 direct）：
+    // 初始出站模式由 experimental.clash_api.default_mode 控制，直连由 Step 5
+    // `clash_mode: direct -> direct` 置顶接管，全局由 Step 7 `clash_mode: global -> GLOBAL` 接管。
+    // 绝不将 route.final 写死为 "direct"，确保从「直连」启动后随时热切回「规则/全局」无需重启内核且 100% 生效！
+    let final_tag = rule_final.clone();
 
     // 【APP70 任务2.2】clash_mode 全局/直连热切换规则、官网直连与
     // QUIC 阻断统一在下方「route.rules 黄金顺序装配」按第 5/6/9 条落位，
@@ -2487,11 +2480,13 @@ pub fn build(
             // DNS 在 L3 层就绕过 TUN，不再「先全量进 TUN 再分流」。
             // 全局代理模式不做排除（用户明确要求全部出境）。
             if settings.outbound_mode != OutboundMode::Global {
-                let mut exclude: Vec<String> = CN_DIRECT_CIDRS
-                    .iter()
-                    .filter(|c| is_public_ipv4_cidr(c))
-                    .map(|c| (*c).to_string())
-                    .collect();
+                let mut seen_exclude: HashSet<&str> = HashSet::new();
+                let mut exclude: Vec<String> = Vec::with_capacity(CN_DIRECT_CIDRS.len() + 5);
+                for c in CN_DIRECT_CIDRS {
+                    if is_public_ipv4_cidr(c) && seen_exclude.insert(*c) {
+                        exclude.push((*c).to_string());
+                    }
+                }
                 for dns in [
                     "223.5.5.5/32",
                     "223.6.6.6/32",
@@ -2499,7 +2494,9 @@ pub fn build(
                     "180.76.76.76/32",
                     "114.114.114.114/32",
                 ] {
-                    exclude.push(dns.to_string());
+                    if seen_exclude.insert(dns) {
+                        exclude.push(dns.to_string());
+                    }
                 }
                 obj.insert("route_exclude_address".into(), json!(exclude));
             }
@@ -2760,7 +2757,9 @@ pub fn build(
     if let Some(server) = lan_dns_server {
         dns_servers.push(server);
     }
-    let dns_cache_capacity: u32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
+    // 提高 DNS 缓存容量减少重复 DoH/UDP53 往返：iOS 严格锁定 1024 守住 50MB Jetsam 红线，
+    // 桌面与 Android 提升至 8192，显著降低高频站点二次建连延迟
+    let dns_cache_capacity: u32 = if cfg!(target_os = "ios") { 1024 } else { 8192 };
     let dns = json!({
         "servers": dns_servers,
         "rules": dns_rules,
@@ -2798,7 +2797,11 @@ pub fn build(
         "clash_api": clash_api,
         "cache_file": {
             "enabled": true,
-            "path": cache_path.to_string_lossy()
+            "path": cache_path.to_string_lossy(),
+            // 启用 sing-box 原生 RDRC（Rejected DNS Response Cache）：缓存被拦截/无效的 DNS 应答，
+            // 避免重复触发上游 DoH/UDP53 往返，提升转发效率与降低后台耗电
+            "store_rdrc": true,
+            "rdrc_timeout": "7d"
         }
     });
 
@@ -3021,17 +3024,13 @@ pub fn build(
     final_rules.push(json!({ "ip_cidr": CN_DIRECT_CIDRS, "outbound": "direct" }));
     final_rules.push(json!({ "geoip": "private", "outbound": "direct" }));
     final_rules.push(json!({ "geoip": "cn", "outbound": "direct" }));
-    // 【APP-5 任务1.2】海外公共 DNS IP（Google DoT/DoH 853/443）强制走代理，
-    // 防止 iOS 系统或应用发起的 8.8.8.8:853 / 8.8.4.4:443 / 1.1.1.1 等请求
-    // 漏到 direct 出站在国内网络下直连超时卡顿
-    if settings.outbound_mode != OutboundMode::Direct {
-        let main_tag = match settings.outbound_mode {
-            OutboundMode::Global if !node_tags.is_empty() => "GLOBAL".to_string(),
-            _ => main_proxy_target.clone(),
-        };
+    // 【APP-5 任务1.2】海外公共 DNS IP（Google DoT/DoH 853/443）走代理：
+    // 无条件生成（直连模式已被顶部 Step 5 clash_mode: direct 优先直出，全局模式已被 Step 7 拦截），
+    // 确保从「直连」模式启动后热切换回「规则」模式时，海外公共 DNS 仍可正确经代理出境。
+    if main_proxy_target != "direct" {
         final_rules.push(json!({
             "ip_cidr": ["8.8.8.8/32", "8.8.4.4/32", "1.1.1.1/32", "1.0.0.1/32"],
-            "outbound": main_tag,
+            "outbound": main_proxy_target.clone(),
         }));
     }
     // —— 9.5 路由出站闭环兜底：防止用户自定义规则或残缺订阅引用已被剔除/不存在的
@@ -3097,13 +3096,10 @@ pub fn build(
         "outbounds": outbounds,
         "route": {
             "rules": final_route_rules,
-            // 【APP47 任务3.3】规则模式最终出口恒为 Proxy（所有节点汇入、
-            // 用户在节点页所选节点 100% 接管）；全局模式走 GLOBAL，直连走 direct
-            "final": if settings.outbound_mode == OutboundMode::Rule {
-                prism_proxy_tag.clone().unwrap_or_else(|| final_tag.clone())
-            } else {
-                final_tag.clone()
-            },
+            // 【APP47 任务3.3 + 三模无缝热切换】route.final 恒为 Proxy 主选择器（无节点时为 direct）；
+            // 直连模式由 Step 5 clash_mode: direct 接管、全局模式由 Step 7 clash_mode: global 接管，
+            // 任何初始模式下启动后，运行期 PATCH /configs 任意互切 规则/全局/直连 均实时 100% 生效且不断网。
+            "final": prism_proxy_tag.clone().unwrap_or_else(|| final_tag.clone()),
             // 【APP50 任务2】移动端（iOS/Android）必须禁用
             // auto_detect_interface：iOS 沙盒内 DefaultInterfaceMonitor
             // 恒 nil（no available network interface），Android SELinux
@@ -8657,6 +8653,66 @@ rules:
             tun.get("interface_name").and_then(|v| v.as_str()),
             super::tun_interface_name_for_target(std::env::consts::OS)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归测试：从任意出站模式（规则 / 全局 / 直连）启动后，无需重启内核即可实时热切至任意其他模式，
+    /// 且启用了 RDRC 缓存与去重 L3 排除路由。
+    #[test]
+    fn three_mode_hot_switch_and_efficiency_invariants() {
+        let yaml = r#"
+proxies:
+  - { name: HK-1, type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: pass }
+proxy-groups:
+  - { name: Proxy, type: select, proxies: [HK-1] }
+rules:
+  - MATCH,Proxy
+"#;
+        let dir = std::env::temp_dir().join("prism-hot-switch-invariants-test");
+        let _ = std::fs::create_dir_all(&dir);
+        for (mode, expected_default) in [
+            (OutboundMode::Rule, "rule"),
+            (OutboundMode::Global, "global"),
+            (OutboundMode::Direct, "direct"),
+        ] {
+            let settings = UserSettings {
+                outbound_mode: mode,
+                ..UserSettings::default()
+            };
+            let built = build(
+                &[("https://example.com/sub".into(), "Sub".into(), yaml.into())],
+                &[],
+                RunMode::Tun,
+                &settings,
+                &dir,
+                &dir,
+                "127.0.0.1:9090",
+                "secret",
+                &Default::default(),
+                &Default::default(),
+            )
+            .expect("build must succeed");
+
+            assert_eq!(
+                built.config["experimental"]["clash_api"]["default_mode"].as_str(),
+                Some(expected_default)
+            );
+            // 任何初始模式下 route.final 都必须保持 Proxy，杜绝「直连启动后热切规则失效」
+            assert_eq!(built.config["route"]["final"].as_str(), Some("Proxy"));
+            assert_eq!(
+                built.config["experimental"]["cache_file"]["store_rdrc"].as_bool(),
+                Some(true)
+            );
+            let rules = built.config["route"]["rules"].as_array().unwrap();
+            assert!(rules.iter().any(|r| r["clash_mode"] == "direct" && r["outbound"] == "direct"));
+            assert!(rules.iter().any(|r| r["clash_mode"] == "global" && r["outbound"] == "GLOBAL"));
+            assert!(rules.iter().any(|r| {
+                r["outbound"] == "Proxy"
+                    && r["ip_cidr"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == "8.8.8.8/32"))
+            }));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

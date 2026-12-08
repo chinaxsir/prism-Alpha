@@ -309,7 +309,7 @@ export default function Subscription() {
           <button
             onClick={handleAdd}
             disabled={adding || !url.trim()}
-            className="flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#007AFF] hover:bg-[#0066DD] transition-colors text-[15px] font-bold text-white shadow-sm disabled:opacity-50"
+            className="flex shrink-0 whitespace-nowrap items-center justify-center gap-2 px-6 py-3 rounded-xl bg-accent hover:bg-accent-hover transition-colors text-[15px] font-bold text-white shadow-sm disabled:opacity-50"
           >
             {adding && <Spinner size={14} className="text-white" />}
             {adding ? t("sub.adding") : t("sub.addAndUpdate")}

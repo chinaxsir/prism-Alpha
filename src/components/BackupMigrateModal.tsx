@@ -345,8 +345,8 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
         className="flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
       >
         {/* 顶栏 */}
-        <div className="flex items-center justify-between border-b border-border px-5 py-3.5 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/12 text-accent">
               <Cloud size={16} />
             </span>
@@ -359,7 +359,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
             type="button"
             onClick={onClose}
             aria-label={t("common.close")}
-            className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
+            className="shrink-0 rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
           >
             <X size={16} />
           </button>
@@ -743,20 +743,20 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
         </div>
 
         {/* 底栏 */}
-        <div className="flex items-center justify-between gap-2 border-t border-border bg-surface/40 px-5 py-3 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-surface/40 px-5 py-3 shrink-0">
           {tab === "cloud" && isCloudEligible && cloudStatus?.exists ? (
             <button
               type="button"
               disabled={cloudClearing}
               onClick={() => void handleCloudClear()}
               className={clsx(
-                "inline-flex items-center gap-1 rounded-xl px-2.5 py-2 text-[11px] font-medium transition-colors disabled:opacity-50",
+                "inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-xl px-2.5 py-2 text-[11px] font-medium transition-colors disabled:opacity-50",
                 cloudClearArmed
                   ? "bg-red-500 text-white"
                   : "text-text-muted hover:text-red-500",
               )}
             >
-              <Trash2 size={12} />
+              <Trash2 size={12} className="shrink-0" />
               <span>
                 {cloudClearArmed ? t("backup.cloudClearConfirm") : t("backup.cloudClearBtn")}
               </span>
@@ -765,7 +765,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
             <div />
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2 ml-auto">
             {tab === "cloud" ? (
               isCloudEligible ? (
                 <>
@@ -779,9 +779,9 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                         cloudStatus.policyEnabled === false
                       }
                       onClick={() => void handleCloudPull()}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3.5 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-50"
+                      className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-50 transition-colors"
                     >
-                      <CloudDownload size={13} />
+                      <CloudDownload size={13} className="shrink-0" />
                       <span>
                         {cloudPulling ? t("backup.cloudPulling") : t("backup.cloudPullBtn")}
                       </span>
@@ -796,9 +796,9 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                       cloudStatus?.policyEnabled === false
                     }
                     onClick={() => void handleCloudPush()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                   >
-                    <CloudUpload size={13} />
+                    <CloudUpload size={13} className="shrink-0" />
                     <span>
                       {cloudPushing ? t("backup.cloudPushing") : t("backup.cloudPushBtn")}
                     </span>
@@ -808,7 +808,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text"
+                  className="shrink-0 whitespace-nowrap rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
                 >
                   {t("common.close")}
                 </button>
@@ -818,7 +818,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text"
+                  className="shrink-0 whitespace-nowrap rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
                 >
                   {t("common.cancel")}
                 </button>
@@ -826,9 +826,9 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                   type="button"
                   disabled={exporting || !anySectionSelected}
                   onClick={() => void handleExport()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                  className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                 >
-                  <Download size={13} />
+                  <Download size={13} className="shrink-0" />
                   <span>{exporting ? t("backup.exporting") : t("backup.exportBtn")}</span>
                 </button>
               </>
@@ -837,7 +837,7 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text"
+                  className="shrink-0 whitespace-nowrap rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
                 >
                   {t("common.cancel")}
                 </button>
@@ -845,9 +845,9 @@ export default function BackupMigrateModal({ open, onClose, onOpenActivate }: Pr
                   type="button"
                   disabled={!preview || importing || !anySectionSelected}
                   onClick={() => void handleImport()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                  className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                 >
-                  <Upload size={13} />
+                  <Upload size={13} className="shrink-0" />
                   <span>{importing ? t("backup.importing") : t("backup.importBtn")}</span>
                 </button>
               </>

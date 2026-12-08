@@ -472,7 +472,7 @@ export default function ManualNodeModal({
               void (tab === "form" ? handleSubmitForm() : handleSubmitPaste())
             }
             disabled={submitting}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#007AFF] px-4 py-3 text-[14px] font-bold text-white transition-colors hover:bg-[#0066DD] disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-accent px-4 py-3 text-[14px] font-bold text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
           >
             {submitting && <Spinner size={14} className="text-white" />}
             {submitting ? t("sub.manualSubmitting") : t("sub.manualSubmit")}

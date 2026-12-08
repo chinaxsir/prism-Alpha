@@ -99,4 +99,19 @@ describe("trafficWave 双轨对数波形与单调样条", () => {
     expect(seeded.peakDown).toBe(60 * 4096);
     expect(seeded.peakUp).toBe(60 * 512);
   });
+
+  it("1:1 真实像素自适应尺寸（PC 640×132 与 移动端 320×84）路径与面积均严格落于视口内", () => {
+    const sample = Array.from({ length: 60 }, (_, i) => (i % 7 === 0 ? 120_000 : i * 1024));
+    const dynMax = computeWaveDynamicMax(sample, []);
+    for (const [w, h, topPad, rightPad] of [
+      [640, 132, 12, 10],
+      [320, 84, 10, 8],
+    ]) {
+      const bottomY = h - 7;
+      const line = buildMonotoneWavePath(sample, dynMax, w, topPad, bottomY, rightPad);
+      const area = buildWaveAreaPath(line, sample, w, bottomY, rightPad);
+      expect(line.startsWith("M 0.00 ")).toBe(true);
+      expect(area.endsWith(`L ${(w - rightPad).toFixed(2)} ${bottomY} L 0 ${bottomY} Z`)).toBe(true);
+    }
+  });
 });

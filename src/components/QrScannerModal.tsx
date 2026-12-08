@@ -627,7 +627,7 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
               type="button"
               onClick={() => void handleCaptureScreen()}
               disabled={importing || capturing}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#007AFF] px-4 py-2.5 text-[13px] font-bold text-white transition-colors hover:bg-[#0066DD] disabled:opacity-50"
+              className="flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-accent px-4 py-2.5 text-[13px] font-bold text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
             >
               <ScanLine size={15} />
               {capturing ? t("sub.scanCapturingScreen") : t("sub.scanCaptureScreen")}
@@ -639,8 +639,8 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
             disabled={importing || capturing}
             className={
               desktop && mac
-                ? "flex w-full items-center justify-center gap-2 rounded-xl border border-border bg-surface-card px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:bg-surface-hover disabled:opacity-50"
-                : "flex w-full items-center justify-center gap-2 rounded-xl bg-[#007AFF] px-4 py-3 text-[14px] font-bold text-white transition-colors hover:bg-[#0066DD] disabled:opacity-50"
+                ? "flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-border bg-surface-card px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:bg-surface-hover disabled:opacity-50"
+                : "flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-accent px-4 py-3 text-[14px] font-bold text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
             }
           >
             <ImagePlus size={16} />

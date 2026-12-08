@@ -198,8 +198,8 @@ export default function NetworkDiagnosticsModal({
         className="flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
       >
         {/* 顶栏 */}
-        <div className="flex items-center justify-between border-b border-border px-5 py-3.5 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/12 text-accent">
               <Activity size={16} />
             </span>
@@ -212,7 +212,7 @@ export default function NetworkDiagnosticsModal({
             type="button"
             onClick={onClose}
             aria-label={t("common.close")}
-            className="rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
+            className="shrink-0 rounded-lg p-1.5 text-text-muted hover:bg-surface-hover hover:text-text transition-colors"
           >
             <X size={16} />
           </button>
@@ -225,27 +225,27 @@ export default function NetworkDiagnosticsModal({
               type="button"
               onClick={() => setTab("health")}
               className={clsx(
-                "flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors",
+                "flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 font-medium transition-colors",
                 tab === "health"
                   ? "bg-accent text-white shadow-sm"
                   : "text-text-muted hover:text-text",
               )}
             >
-              <Wifi size={13} />
-              <span>{t("diag.tabHealth")}</span>
+              <Wifi size={13} className="shrink-0" />
+              <span className="truncate">{t("diag.tabHealth")}</span>
             </button>
             <button
               type="button"
               onClick={() => setTab("route")}
               className={clsx(
-                "flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-colors",
+                "flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 font-medium transition-colors",
                 tab === "route"
                   ? "bg-accent text-white shadow-sm"
                   : "text-text-muted hover:text-text",
               )}
             >
-              <Route size={13} />
-              <span>{t("diag.tabRoute")}</span>
+              <Route size={13} className="shrink-0" />
+              <span className="truncate">{t("diag.tabRoute")}</span>
             </button>
           </div>
         </div>
@@ -359,7 +359,7 @@ export default function NetworkDiagnosticsModal({
                     type="button"
                     disabled={matching || !query.trim()}
                     onClick={() => void runRouteTest()}
-                    className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
+                    className="shrink-0 whitespace-nowrap rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 transition-colors"
                   >
                     {matching ? t("diag.testing") : t("diag.testBtn")}
                   </button>
@@ -435,35 +435,35 @@ export default function NetworkDiagnosticsModal({
         </div>
 
         {/* 底栏 */}
-        <div className="flex items-center justify-between gap-2 border-t border-border bg-surface/40 px-5 py-3 shrink-0">
+        <div className="flex items-center justify-between gap-3 border-t border-border bg-surface/40 px-5 py-3 shrink-0">
           {tab === "health" ? (
             <>
               <button
                 type="button"
                 disabled={!report}
                 onClick={() => void handleCopySummary()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-40 transition-colors"
+                className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs font-medium text-text hover:bg-surface-hover disabled:opacity-40 transition-colors"
               >
-                {copied ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
+                {copied ? <Check size={13} className="shrink-0 text-emerald-500" /> : <Copy size={13} className="shrink-0" />}
                 <span>{t("diag.copySummary")}</span>
               </button>
               <button
                 type="button"
                 disabled={running}
                 onClick={() => void runHealthCheck()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-60 transition-colors"
+                className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-60 transition-colors"
               >
-                <RefreshCw size={13} className={running ? "animate-spin" : ""} />
+                <RefreshCw size={13} className={clsx("shrink-0", running && "animate-spin")} />
                 <span>{running ? t("diag.running") : t("diag.retest")}</span>
               </button>
             </>
           ) : (
-            <div className="flex w-full items-center justify-between text-[11px] text-text-muted">
-              <span>{t("diag.routeFooterNote")}</span>
+            <div className="flex w-full items-center justify-between gap-3 text-[11px] text-text-muted">
+              <span className="min-w-0 flex-1 leading-relaxed">{t("diag.routeFooterNote")}</span>
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text hover:bg-surface-hover"
+                className="shrink-0 whitespace-nowrap rounded-xl border border-border bg-surface px-4 py-2 text-xs font-medium text-text hover:bg-surface-hover transition-colors"
               >
                 {t("common.done")}
               </button>

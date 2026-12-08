@@ -390,7 +390,7 @@ export default function LogViewerModal({
 
         {/* 【APP63 任务2.2】导出成功提示条（翠绿色，4 秒自动消失） */}
         {exportedTip && (
-          <div className="shrink-0 border-b border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-[12px] font-medium leading-relaxed text-emerald-300">
+          <div className="shrink-0 border-b border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-[12px] font-medium leading-relaxed text-emerald-700 dark:text-emerald-300">
             ✅ 诊断日志已导出（已同步复制到剪贴板，可直接粘贴或通过系统面板保存）
           </div>
         )}
@@ -549,10 +549,10 @@ export default function LogViewerModal({
                     className={clsx(
                       "w-full text-[11px] font-mono leading-relaxed break-all whitespace-pre-wrap select-text",
                       e.level === "ERROR"
-                        ? "text-red-300"
+                        ? "text-red-600 dark:text-red-300"
                         : e.level === "WARN"
-                          ? "text-amber-200"
-                          : "text-gray-300",
+                          ? "text-amber-600 dark:text-amber-200"
+                          : "text-text-secondary",
                     )}
                   >
                     {msg}
@@ -568,28 +568,28 @@ export default function LogViewerModal({
           <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-4 py-3">
             <button
               onClick={() => void load()}
-              className="flex items-center gap-1.5 rounded-lg bg-surface-hover px-3 py-1.5 text-xs text-gray-300 hover:text-white"
+              className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl border border-border bg-surface-hover px-3 py-1.5 text-xs font-medium text-text-muted hover:text-text transition-colors"
             >
-              <RefreshCw size={13} />
-              {t("logs.refresh")}
+              <RefreshCw size={13} className="shrink-0" />
+              <span>{t("logs.refresh")}</span>
             </button>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={() => void handleExport()}
                 className={clsx(
-                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs text-white hover:opacity-90",
+                  "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 transition-opacity",
                   exporting ? "bg-emerald-500/90" : "bg-accent",
                 )}
               >
-                <Download size={13} />
-                {exporting ? t("logs.exported") : t("logs.export")}
+                <Download size={13} className="shrink-0" />
+                <span>{exporting ? t("logs.exported") : t("logs.export")}</span>
               </button>
               <button
                 onClick={() => void handleClear()}
-                className="flex items-center gap-1.5 rounded-lg bg-red-500/90 px-3 py-1.5 text-xs text-white hover:opacity-90"
+                className="flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-red-500/90 px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 transition-opacity"
               >
-                <Eraser size={13} />
-                {t("logs.clear")}
+                <Eraser size={13} className="shrink-0" />
+                <span>{t("logs.clear")}</span>
               </button>
             </div>
           </div>
@@ -603,7 +603,7 @@ export default function LogViewerModal({
 
   const modalNode = (
     <div
-      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 backdrop-blur-sm p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
       onClick={closeModal}
     >
       {panelNode}

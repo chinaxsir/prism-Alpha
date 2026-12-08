@@ -289,6 +289,38 @@ pub fn verify(
     )
 }
 
+/// 离线持久化版本策略验签：执行与 `verify` 完全相同的严格 Ed25519 密码学验签
+/// 与身份绑定校验，但**不因 `token_expires_at` 过期而撤销已生效的版本阻断/日落宽限期**。
+/// （授予 Pro 权益必须严格卡 `token_expires_at`；但版本封禁/7 天日落一旦由官方私钥签发，
+/// 用户断网或用防火墙屏蔽官网绝不能借此绕过。）
+pub fn verify_signed_policy_offline(
+    envelope: &SignedEnvelope,
+    device_id: &str,
+    install_id: &str,
+    expected_kind: &str,
+) -> std::result::Result<TokenPayload, VerifyError> {
+    let Some(pubkey) = pubkey_prism_1() else {
+        return Err(VerifyError::PubKeyLength(0));
+    };
+    if pubkey.len() != 32 {
+        return Err(VerifyError::PubKeyLength(pubkey.len()));
+    }
+    let key_map = init_key_map();
+    let Some(key) = key_map.get(envelope.key_id.as_str()) else {
+        return Err(VerifyError::UnknownKeyId(envelope.key_id.clone()));
+    };
+    verify_with_key_opts(
+        key,
+        envelope,
+        device_id,
+        install_id,
+        None,
+        Some(expected_kind),
+        0,
+        false,
+    )
+}
+
 fn verify_with_key(
     key: &VerifyingKey,
     envelope: &SignedEnvelope,
@@ -297,6 +329,29 @@ fn verify_with_key(
     license_ref: Option<&str>,
     expected_kind: Option<&str>,
     now: i64,
+) -> std::result::Result<TokenPayload, VerifyError> {
+    verify_with_key_opts(
+        key,
+        envelope,
+        device_id,
+        install_id,
+        license_ref,
+        expected_kind,
+        now,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_with_key_opts(
+    key: &VerifyingKey,
+    envelope: &SignedEnvelope,
+    device_id: &str,
+    install_id: &str,
+    license_ref: Option<&str>,
+    expected_kind: Option<&str>,
+    now: i64,
+    check_time: bool,
 ) -> std::result::Result<TokenPayload, VerifyError> {
     // 方案 4 前置：algorithm 严格等于 "Ed25519"
     if envelope.algorithm != "Ed25519" {
@@ -308,13 +363,15 @@ fn verify_with_key(
     let payload_bytes =
         base64url_no_pad_decode(&envelope.payload).map_err(VerifyError::PayloadB64)?;
 
-    // 方案 6：防 DoS 长度边界校验（兼容 404B+ 生产 app_policy/status 与 5 条链接 sync_links）
-    let max_len =
-        if expected_kind == Some("sync_links") || envelope.kind.as_deref() == Some("sync_links") {
-            MAX_PAYLOAD_BYTES_SYNC
-        } else {
-            MAX_PAYLOAD_BYTES_DEFAULT
-        };
+    // 方案 6：防 DoS 长度边界校验（兼容 404B+ 生产 app_policy/status 与 16KB sync_links/version_manifest/geo_rules）
+    let is_large_kind = |k: Option<&str>| {
+        matches!(k, Some("sync_links" | "version_manifest" | "geo_rules"))
+    };
+    let max_len = if is_large_kind(expected_kind) || is_large_kind(envelope.kind.as_deref()) {
+        MAX_PAYLOAD_BYTES_SYNC
+    } else {
+        MAX_PAYLOAD_BYTES_DEFAULT
+    };
     if !(MIN_PAYLOAD_BYTES..=max_len).contains(&payload_bytes.len()) {
         return Err(VerifyError::PayloadLength(payload_bytes.len()));
     }
@@ -356,13 +413,15 @@ fn verify_with_key(
 
     // 后续 claims 校验：只用于业务判断，不参与验签
     let exp = claims.token_expires_at.unwrap_or(envelope.token_expires_at);
-    if now >= exp {
-        return Err(VerifyError::TokenExpired(exp, now));
-    }
-    if let Some(iat) = claims.issued_at
-        && now + 300 < iat
-    {
-        return Err(VerifyError::TokenNotYetValid(iat, now));
+    if check_time {
+        if now >= exp {
+            return Err(VerifyError::TokenExpired(exp, now));
+        }
+        if let Some(iat) = claims.issued_at
+            && now + 300 < iat
+        {
+            return Err(VerifyError::TokenNotYetValid(iat, now));
+        }
     }
     if let Some(d) = &claims.device_id
         && !device_id.is_empty()

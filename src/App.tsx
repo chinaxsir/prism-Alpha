@@ -228,7 +228,15 @@ export default function App() {
     const store = useCoreStore.getState();
     const unsubs: Array<() => void> = [];
     listen<UserSettings>("settings://updated", (e) => {
-      if (e.payload) store.setSettings(e.payload);
+      if (e.payload) {
+        store.setSettings(e.payload);
+        if (e.payload.outboundMode) store.setOutboundMode(e.payload.outboundMode);
+      }
+    }).then((fn) => unsubs.push(fn));
+    listen<OutboundMode>("outbound-mode://changed", (e) => {
+      if (e.payload === "rule" || e.payload === "global" || e.payload === "direct") {
+        store.setOutboundMode(e.payload);
+      }
     }).then((fn) => unsubs.push(fn));
     listen<GoLanSettings>("go-lan://updated", (e) => {
       // 【APP24 任务4.1】事件 payload 同样需规范化，防止后端字段缺失

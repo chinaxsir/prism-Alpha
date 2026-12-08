@@ -147,7 +147,7 @@ export function AppControlBanner() {
         <button
           type="button"
           onClick={() => setUpdateSheetOpen(true, "update")}
-          className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover transition-colors"
+          className="shrink-0 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover transition-colors"
         >
           {t("appControl.viewUpdate")}
         </button>
@@ -177,7 +177,7 @@ export function AppControlBanner() {
           <button
             type="button"
             onClick={() => setUpdateSheetOpen(true, "update")}
-            className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 transition-colors"
+            className="shrink-0 whitespace-nowrap rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-600 dark:text-amber-300 hover:bg-amber-500/30 transition-colors"
           >
             {t("appControl.viewUpdate")}
           </button>
@@ -737,12 +737,12 @@ function VersionCenterCard({
 
       {/* 真实版本与运行环境详情卡 */}
       <div className="mt-4 divide-y divide-border/70 rounded-xl border border-border bg-surface/80 text-xs">
-        <div className="flex items-center justify-between px-3.5 py-2.5">
-          <span className="text-text-muted">{t("appControl.currentVersionLabel")}</span>
-          <div className="flex items-center gap-1.5">
-            <span className="font-mono font-medium text-text">{currentTag}</span>
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+          <span className="shrink-0 text-text-muted">{t("appControl.currentVersionLabel")}</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="font-mono font-medium text-text truncate">{currentTag}</span>
             <span
-              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+              className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                 isAlpha
                   ? "bg-amber-500/15 text-amber-600 dark:text-amber-300"
                   : "bg-accent/12 text-accent"
@@ -754,23 +754,23 @@ function VersionCenterCard({
         </div>
 
         {!isFailed && latestTag && (
-          <div className="flex items-center justify-between px-3.5 py-2.5">
-            <span className="text-text-muted">{t("appControl.latestVersionLabel")}</span>
-            <span className="font-mono text-text">{latestTag}</span>
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <span className="shrink-0 text-text-muted">{t("appControl.latestVersionLabel")}</span>
+            <span className="font-mono text-text truncate">{latestTag}</span>
           </div>
         )}
 
         {kernelVersion && (
-          <div className="flex items-center justify-between px-3.5 py-2.5">
-            <span className="text-text-muted">{t("appControl.kernelLabel")}</span>
-            <span className="font-mono text-text">Prism Core v{kernelVersion}</span>
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <span className="shrink-0 text-text-muted">{t("appControl.kernelLabel")}</span>
+            <span className="font-mono text-text truncate">Prism Core v{kernelVersion}</span>
           </div>
         )}
 
         {/* 路由规则库版本信息归入软件版本中心，支持原地刷新 */}
         {geoStatus && (
-          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
-            <span className="text-text-muted">{t("appControl.geoDbLabel")}</span>
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <span className="shrink-0 text-text-muted">{t("appControl.geoDbLabel")}</span>
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="font-mono text-text truncate">
                 {geoStatus.source === "online"
@@ -788,7 +788,7 @@ function VersionCenterCard({
                 disabled={geoUpdating}
                 onClick={() => void handleUpdateGeo()}
                 title={t("settings.toolGeoDbUpdateBtn")}
-                className="rounded-md p-1 text-text-muted hover:bg-surface-hover hover:text-accent disabled:opacity-50 transition-colors"
+                className="shrink-0 rounded-md p-1 text-text-muted hover:bg-surface-hover hover:text-accent disabled:opacity-50 transition-colors"
               >
                 <RefreshCw size={11} className={geoUpdating ? "animate-spin text-accent" : ""} />
               </button>
@@ -796,9 +796,9 @@ function VersionCenterCard({
           </div>
         )}
 
-        <div className="flex items-center justify-between px-3.5 py-2.5">
-          <span className="text-text-muted">{t("appControl.checkedAtLabel")}</span>
-          <span className="font-mono text-text-muted">
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+          <span className="shrink-0 text-text-muted">{t("appControl.checkedAtLabel")}</span>
+          <span className="font-mono text-text-muted truncate">
             {rechecking ? t("appControl.rechecking") : formatCheckedTime(lastCheckedAt, t)}
           </span>
         </div>

@@ -204,7 +204,7 @@ export default function TitleBar() {
               disabled={modeBusy}
               onClick={() => void switchOutbound(key)}
               className={clsx(
-                "flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all",
+                "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all",
                 active
                   ? "bg-accent text-white shadow-sm"
                   : "text-text-muted hover:text-text",
@@ -224,7 +224,7 @@ export default function TitleBar() {
           onClick={() => navigate("/settings?focus=mode")}
           title={t("settings.mode")}
           className={clsx(
-            "flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
+            "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors",
             mode === "tun"
               ? "border-accent/30 bg-accent/10 text-accent hover:bg-accent/15"
               : "border-border bg-surface-hover/70 text-text-muted hover:text-text",
@@ -243,7 +243,7 @@ export default function TitleBar() {
           disabled={toggleBusy || starting}
           onClick={() => void handleToggleCore()}
           className={clsx(
-            "flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all disabled:opacity-60",
+            "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all disabled:opacity-60",
             running
               ? "bg-emerald-500/12 text-emerald-500 border border-emerald-500/25 hover:bg-red-500/12 hover:text-red-500 hover:border-red-500/25"
               : "bg-accent text-white hover:brightness-105 shadow-sm",
