@@ -1595,7 +1595,11 @@ pub fn build(
         json!({ "type": "dns", "tag": "dns-out" }),
     ];
 
+    // 拆分「用户自定义 + Go Cus 规则」与「机场订阅规则」：
+    // 严格遵守铁律 1.5（clash_mode: direct → 用户自定义 → clash_mode: global → 订阅规则 → 内置规则），
+    // 防止机场订阅中的 DIRECT 规则抢在 clash_mode: global 之前导致「全局模式」失效。
     let mut route_rules: Vec<Value> = Vec::new();
+    let mut sub_route_rules: Vec<Value> = Vec::new();
     let mut final_tag: Option<String> = None;
     let mut first_group_tag: Option<String> = None;
     let mut total_nodes = 0usize;
@@ -2102,7 +2106,7 @@ pub fn build(
                 final_tag = parsed.final_target;
             }
             if let Some(rule) = parsed.rule {
-                route_rules.push(rule);
+                sub_route_rules.push(rule);
             }
         }
     }
@@ -2273,7 +2277,7 @@ pub fn build(
             })
             .collect();
         let mut rewritten = 0usize;
-        for rule in route_rules.iter_mut() {
+        for rule in route_rules.iter_mut().chain(sub_route_rules.iter_mut()) {
             let Some(target) = rule.get("outbound").and_then(Value::as_str) else {
                 continue;
             };
@@ -2296,7 +2300,7 @@ pub fn build(
     // 置于主组定位之后、配置组装之前，保证占位符解析到真实组 tag
     let proxy_target = main_group_tag.clone().unwrap_or_else(|| final_tag.clone());
     if !proxy_target.is_empty() && proxy_target != "PROXY" {
-        for rule in route_rules.iter_mut() {
+        for rule in route_rules.iter_mut().chain(sub_route_rules.iter_mut()) {
             if rule.get("outbound").and_then(Value::as_str) == Some("PROXY") {
                 rule["outbound"] = json!(proxy_target);
             }
@@ -2322,7 +2326,7 @@ pub fn build(
             "interval": "1m",
             "tolerance": 50,
         }));
-        for rule in route_rules.iter_mut() {
+        for rule in route_rules.iter_mut().chain(sub_route_rules.iter_mut()) {
             if rule.get("outbound").and_then(Value::as_str)
                 == Some(crate::core::go_cus::SIDECAR_TAG)
             {
@@ -2561,11 +2565,14 @@ pub fn build(
             "server": "dns-direct"
         }));
     }
-    // 【APP70 任务2.2】dns.rules 严格顺序（1→4）：
-    // 1. outbound: any → dns-direct（节点自身域名解析直连）
+    // 【APP70 任务2.2 + 三模严格对齐】dns.rules 严格顺序：
+    // 1. outbound: any → dns-direct（节点自身域名解析直连，绝不自环）
     // 2. clash_mode: direct → dns-direct（直连模式下 100% 走国内 DNS）
-    // 3. 内置大陆域名后缀 → dns-direct（不依赖 geosite.db，iOS 剥离后仍生效）
-    // 4. clash_mode: global → dns-remote（全局模式走海外 DNS）
+    // 3. prism.sarl → dns-direct（控制面/授权直连）
+    // 4. 局域网 / 反向解析后缀（.local/.lan/.in-addr.arpa）→ dns-local
+    // 5. 用户自定义域名规则的 DNS 对齐
+    // 6. clash_mode: global → dns-remote（全局模式下所有公网域名均走远端 DoH，杜绝国内域名 DNS 泄漏）
+    // 7. 规则模式：热补丁 → 内置大陆后缀 → 海外核心域名 → geosite:cn
     dns_rules.push(json!({ "outbound": "any", "server": "dns-direct" }));
     dns_rules.push(json!({ "clash_mode": "direct", "server": "dns-direct" }));
     // 官网与授权/管控/Go Lan 控制面域名直连解析（与 route.rules 的 direct 规则严格对齐），
@@ -2574,13 +2581,26 @@ pub fn build(
         "domain_suffix": [crate::obf!("prism.sarl")],
         "server": "dns-direct"
     }));
-    // 用户自定义域名规则的 DNS 对齐：位于 clash_mode: direct 之后、内置大陆后缀之前，
-    // 确保直连模式全走国内 DNS，规则模式下用户自定义规则的 DNS 与路由判定完全一致。
+    // 【APP19 任务3】内网反向 DNS 与局域网后缀快速解析：iOS「文件」App
+    // 挂载 SMB、AirPrint 打印机发现、WebDAV 等系统组件会频繁查询
+    // *.in-addr.arpa / *.ip6.arpa / .local / .lan，始终走本地直连 DNS（dns-local）。
+    dns_rules.push(json!({
+        "domain_suffix": [
+            ".in-addr.arpa", ".ip6.arpa", ".lan", ".local",
+            ".home", ".internal", ".localdomain"
+        ],
+        "server": "dns-local"
+    }));
+    // 用户自定义域名规则的 DNS 对齐：位于 clash_mode: direct 之后、clash_mode: global 之前，
+    // 确保直连模式全走国内 DNS，用户自定义规则在规则/全局模式下 DNS 与路由判定一致。
     if !custom_dns_rules.is_empty() {
         dns_rules.extend(compact_adjacent_dns_rules(custom_dns_rules));
     }
+    // 全局模式 DNS 接管：必须早于大陆域名后缀与 geosite:cn，否则切到全局模式后
+    // 国内域名（baidu/qq/bilibili/ip.cn 等）仍走 223.5.5.5 造成 DNS 泄漏与分流错位。
+    dns_rules.push(json!({ "clash_mode": "global", "server": "dns-remote" }));
     // 运营手动录入热补丁规则（经 Ed25519 验签落盘于 work_dir/geo-overrides.json）：
-    // 严格位于用户自定义规则之后、内置大表之前，确保不覆盖用户规则又能即时纠偏误判域名。
+    // 严格位于用户自定义规则与 global 之后、内置大表之前，确保不覆盖用户规则又能即时纠偏误判域名。
     let remote_overrides = crate::core::geo_updater::load_remote_overrides(work_dir);
     if !remote_overrides.is_empty() {
         let mut ov_dns_direct_d: Vec<String> = Vec::new();
@@ -2623,18 +2643,6 @@ pub fn build(
         "domain_suffix": CN_DIRECT_DOMAIN_SUFFIXES,
         "server": "dns-direct"
     }));
-    // 【APP19 任务3】内网反向 DNS 与局域网后缀快速解析：iOS「文件」App
-    // 挂载 SMB、AirPrint 打印机发现、WebDAV 等系统组件会频繁查询
-    // *.in-addr.arpa / *.ip6.arpa / .local / .lan，若被送到海外
-    // dns-remote（tcp://8.8.8.8）会等待数秒超时，表现为共享文件夹打开
-    // 极慢或报错。统一走本地直连 DNS（dns-local，detour=direct）。
-    dns_rules.push(json!({
-        "domain_suffix": [
-            ".in-addr.arpa", ".ip6.arpa", ".lan", ".local",
-            ".home", ".internal", ".localdomain"
-        ],
-        "server": "dns-local"
-    }));
     // 【v0.4.26 / ACP10 任务2.3】恢复海外核心域名 DNS 走 dns-remote（DoH 443
     // 经主代理出境），避免国内 DNS 污染导致「域名正确但 IP 被投毒 → 直连失败」。
     // 大陆域名 / 局域网 / direct 模式规则在上方，命中优先级不受影响。
@@ -2650,9 +2658,6 @@ pub fn build(
         "geosite": ["cn", "microsoft@cn", "category-games@cn", "steam@cn"],
         "server": "dns-direct"
     }));
-    // 【APP70 任务2.1】SVCB/HTTPS 拦截已升级为无条件规则（见下方 index 1），
-    // 此处不再按 block_quic 追加重复规则。
-    dns_rules.push(json!({ "clash_mode": "global", "server": "dns-remote" }));
     // 【v0.4.26 / ACP10 任务2.3】普通域名默认走 dns-remote（DoH 443 经主代理），
     // 国内域名由上方显式规则命中 dns-direct；_dns.resolver.arpa 与 SVCB/HTTPS
     // 在 index 0/1 快速拦截。
@@ -2892,17 +2897,16 @@ pub fn build(
     if !node_tags.is_empty() {
         final_rules.push(json!({ "clash_mode": "direct", "outbound": "direct" }));
     }
-    // —— 6. 官网直连 + 用户自定义 / Go Cus / 订阅规则 ——
+    // —— 6. 官网直连 + 用户自定义 / Go Cus 规则 ——
     final_rules.push(json!({
         "domain_suffix": [crate::obf!("prism.sarl")],
         "outbound": "direct"
     }));
-    // 【转发效率优化】仅对用户自定义 / Go Cus / 订阅规则块做严格相邻同类型规则合并
-    // （O(L) 前缀/后缀树与 IP Radix Trie），绝不触碰头部黄金固定规则（如 DNS 旁路与
-    // WG 服务端豁免），保持所有固定边界与 iOS 扩展去重契约 100% 一致。
-    let mut compacted_route_rules = compact_adjacent_route_rules(route_rules);
-    final_rules.append(&mut compacted_route_rules);
-    // —— 7. 全局（Global）模式 ——
+    // 【转发效率优化】仅对用户自定义 / Go Cus 规则块做严格相邻同类型规则合并，
+    // 绝不触碰头部黄金固定规则（如 DNS 旁路与 WG 服务端豁免），保持与 iOS 扩展去重契约一致。
+    let mut compacted_custom_rules = compact_adjacent_route_rules(route_rules);
+    final_rules.append(&mut compacted_custom_rules);
+    // —— 7. 全局（Global）模式（严格位于机场订阅规则之前，确保全局模式下不被订阅 DIRECT 规则绕过） ——
     if !node_tags.is_empty() {
         if settings.block_quic {
             // 开启「阻止 QUIC」时，全局模式在此仅放行 TCP，让 UDP/443 继续落到下方
@@ -2915,6 +2919,11 @@ pub fn build(
         } else {
             final_rules.push(json!({ "clash_mode": "global", "outbound": "GLOBAL" }));
         }
+    }
+    // —— 7.5 机场订阅规则（仅在规则模式下命中；直连已由 Step 5 接管，全局已由 Step 7 接管） ——
+    if !sub_route_rules.is_empty() {
+        let mut compacted_sub_rules = compact_adjacent_route_rules(sub_route_rules);
+        final_rules.append(&mut compacted_sub_rules);
     }
     // —— 8. 大陆高速直连（Rule 模式，不依赖 geosite.db） ——
     // 广告域名拦截 → 局域网主机名 → 国内域名（geosite cn）→ 内置大陆域名
@@ -3030,6 +3039,16 @@ pub fn build(
     if main_proxy_target != "direct" {
         final_rules.push(json!({
             "ip_cidr": ["8.8.8.8/32", "8.8.4.4/32", "1.1.1.1/32", "1.0.0.1/32"],
+            "outbound": main_proxy_target.clone(),
+        }));
+    }
+    // —— 9.4 显式注册 clash_mode: "rule" 尾规则（与 route.final 同出口，零语义副作用） ——
+    // sing-box 仅从 default_mode 与 rules 中出现过的 clash_mode 收集 mode-list；
+    // 若缺少此规则，从「直连」或「全局」启动/重载后 mode-list 只有 ["direct","global"]，
+    // 切回「规则」时 PATCH /configs {"mode":"rule"} 会静默返回 HTTP 204 但内核仍卡在原模式！
+    if !node_tags.is_empty() {
+        final_rules.push(json!({
+            "clash_mode": "rule",
             "outbound": main_proxy_target.clone(),
         }));
     }
@@ -3204,12 +3223,9 @@ pub fn build(
     Ok(BuiltConfig {
         config,
         warnings,
-        // 【APP47 任务3.3】主选择器恒为 Proxy（规则模式）；全局/直连模式维持原值
-        final_group: if settings.outbound_mode == OutboundMode::Rule {
-            prism_proxy_tag.unwrap_or(final_tag)
-        } else {
-            final_tag
-        },
+        // 【APP47 任务3.3 + 三模对齐】无论初始处于规则/全局/直连模式，主选择器恒与 route.final
+        // 对齐为 Proxy（无归一化时回退 final_tag），避免从全局/直连启动后热切规则或选点组名错配。
+        final_group: prism_proxy_tag.unwrap_or(final_tag),
     })
 }
 
@@ -5065,23 +5081,26 @@ rules:
             find("builtin-geoip-private"),
             find("builtin-geoip-cn"),
         );
-        // 【APP70 任务2.2】黄金顺序：DNS 旁路 / go-lan / DNS 劫持 / 私网直连
-        // → clash_mode: direct → 自定义规则 → 域名类内置（广告/私网/cn）
-        // → 订阅规则 → clash_mode: global → 大陆直连 → geoip 兜底
+        // 【铁律 1.5】黄金顺序：DNS 旁路 / go-lan / DNS 劫持 / 私网直连
+        // → clash_mode: direct → 用户自定义规则 → clash_mode: global
+        // → 订阅规则 → 域名类内置（广告/私网/cn）→ geoip 兜底
         let direct_mode = find("clash_mode-direct");
         let global_mode = find("clash_mode-global");
         assert!(
             direct_mode < custom,
             "clash_mode: direct 必须早于自定义规则: {sigs:?}"
         );
-        assert!(custom < subrule, "自定义规则必须先于订阅规则: {sigs:?}");
         assert!(
-            subrule < global_mode,
-            "clash_mode: global 必须在订阅规则之后: {sigs:?}"
+            custom < global_mode,
+            "自定义规则必须先于 clash_mode: global: {sigs:?}"
         );
         assert!(
-            global_mode < ads && ads < gpriv && gpriv < cn,
-            "域名类内置规则必须在全局规则之后: {sigs:?}"
+            global_mode < subrule,
+            "clash_mode: global 必须早于机场订阅规则，防止订阅 DIRECT 规则绕过全局模式: {sigs:?}"
+        );
+        assert!(
+            subrule < ads && ads < gpriv && gpriv < cn,
+            "域名类内置规则必须在订阅与全局规则之后: {sigs:?}"
         );
         // IP 类内置规则：全局与大陆直连之后（污染改道回归）
         assert!(
@@ -7478,7 +7497,10 @@ rules:
                             })
                     })
                     .expect("dns.rules 缺少内置大陆域名后缀");
-                assert!(dirc < cn_dns && cn_dns < glob, "dns.rules 顺序错误");
+                assert!(
+                    dirc < glob && glob < cn_dns,
+                    "dns.rules 顺序错误：应为 direct → global → 大陆后缀"
+                );
 
                 // route.rules：大陆域名在 Rule/Direct 模式下命中 direct
                 let cn_route = rules
@@ -7893,8 +7915,8 @@ rules:
             "【v0.4.26 / ACP10】dns.rules 必须存在 PROXY_DOMAIN → dns-remote 的 domain_suffix 规则"
         );
         assert!(
-            dns_any < dns_cn && dns_cn < dns_global,
-            "DNS 分流顺序必须为：直连上游 → 大陆后缀 → global"
+            dns_any < dns_global && dns_global < dns_cn,
+            "DNS 分流顺序必须为：直连上游 → global → 大陆后缀"
         );
         assert_eq!(built.config["dns"]["final"].as_str(), Some("dns-remote"));
 
@@ -8697,8 +8719,9 @@ rules:
                 built.config["experimental"]["clash_api"]["default_mode"].as_str(),
                 Some(expected_default)
             );
-            // 任何初始模式下 route.final 都必须保持 Proxy，杜绝「直连启动后热切规则失效」
+            // 任何初始模式下 route.final 与 final_group 都必须保持 Proxy，杜绝「直连/全局启动后热切规则失效」
             assert_eq!(built.config["route"]["final"].as_str(), Some("Proxy"));
+            assert_eq!(built.final_group, "Proxy");
             assert_eq!(
                 built.config["experimental"]["cache_file"]["store_rdrc"].as_bool(),
                 Some(true)
@@ -8706,6 +8729,9 @@ rules:
             let rules = built.config["route"]["rules"].as_array().unwrap();
             assert!(rules.iter().any(|r| r["clash_mode"] == "direct" && r["outbound"] == "direct"));
             assert!(rules.iter().any(|r| r["clash_mode"] == "global" && r["outbound"] == "GLOBAL"));
+            // 必须显式注册 clash_mode: "rule"，确保无论以何种 default_mode 启动，
+            // 内核 mode-list 始终包含 ["rule","direct","global"]，PATCH /configs {"mode":"rule"} 永不静默忽略
+            assert!(rules.iter().any(|r| r["clash_mode"] == "rule" && r["outbound"] == "Proxy"));
             assert!(rules.iter().any(|r| {
                 r["outbound"] == "Proxy"
                     && r["ip_cidr"]

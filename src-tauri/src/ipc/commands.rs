@@ -849,6 +849,12 @@ async fn apply_prepared(
         // 【APP81 任务2】启动后统一双轨调度：非 Pro / 未开 AIM 走全量
         // 测速与最低延迟择优；Pro + AIM 保留现有两阶段七平台探测。
         spawn_post_start_node_optimization(bg_app.clone(), state);
+
+        // 【v0.4.45】若冷启动时直连官网版本检查尚未成功（例如未连接前官网不可达或离线启动），
+        // 在内核就绪后静默补跑一次启动检查（含已签名零 PII 清单兜底），避免等满 5 分钟心跳。
+        if crate::core::app_control::last_success_unix() == 0 {
+            crate::core::app_control::spawn_startup_check(bg_app.clone());
+        }
     });
 
     Ok(())
@@ -1741,16 +1747,125 @@ pub async fn url_test(
         .map_err(|e| sanitize_err(&e.to_string()))
 }
 
-/// 出站模式热切换（build 157 用户方案）：立即保存设置；内核运行中经
-/// Clash API PATCH /configs {"mode": ...} 生效（config 内 clash_mode
-/// 规则驱动路由），无需重启内核。移除旧「先停 VPN 再保存」限制
+/// 统一将出站模式变更实时应用到运行中的内核（由 `set_outbound_mode` 唯一入口调用）：
+/// 1. 桌面端 TUN 与 Android TUN 跨「排除大陆网段」边界（规则/直连 <-> 全局）时，
+///    由于 `route_exclude_address`（158 条 CN IPv4 网段）由操作系统路由表在建 TUN 时生效、
+///    `PATCH /configs` 无法修改 L3 路由表，必须重载 TUN 配置以保证 100% 真实生效；
+/// 2. iOS 由 `prism_outbound_mode.txt` 触发扩展原地热更新 `excludedRoutes`，无需重启内核；
+/// 3. 桌面系统代理 / iOS / `规则 <-> 直连` 全程零重启热切换：
+///    - 自动解析当前真实活跃节点（含未手动选点时的自动优选节点），同步 `GLOBAL` 与主策略组；
+///    - 调用 `PATCH /configs {"mode": ...}` 并回读 `GET /configs` 强校验；若内核未切换成功自动降级重载；
+///    - 清理非 `go-lan-*` 的旧长连接（HTTP/2、QUIC、keep-alive），确保浏览器/App 立即按新模式转发，
+///      同时保持回家内网隧道连接不断开。
+async fn apply_running_outbound_mode(
+    app: &AppHandle,
+    state: &AppState,
+    prev_mode: OutboundMode,
+    next_mode: OutboundMode,
+    selected_node: Option<&str>,
+) -> Result<(), String> {
+    let mode_str = match next_mode {
+        OutboundMode::Rule => "rule",
+        OutboundMode::Global => "global",
+        OutboundMode::Direct => "direct",
+    };
+
+    // 桌面 TUN / Android TUN 跨 L3 CN 排除路由边界（规则/直连 <-> 全局）→ 重建 TUN 路由表
+    let crossed_cn_exclude =
+        (prev_mode != OutboundMode::Global) != (next_mode != OutboundMode::Global);
+    let is_desktop_or_android_tun = if cfg!(target_os = "android") {
+        true
+    } else if cfg!(target_os = "ios") {
+        false
+    } else {
+        *state.mode.read() == RunMode::Tun
+    };
+    if crossed_cn_exclude && is_desktop_or_android_tun {
+        tracing::info!(
+            "TUN 模式跨 CN 排除路由边界（{prev_mode:?} -> {next_mode:?}），重建内核路由表以确保模式 100% 生效"
+        );
+        reload_running_core(app, state).await?;
+        sync_mobile_quick_state(state, true);
+        return Ok(());
+    }
+
+    let api = state.kernel_api();
+    let main_group = state
+        .main_selector
+        .read()
+        .clone()
+        .unwrap_or_else(|| "Proxy".to_string());
+
+    // 切至全局/规则前，对齐 GLOBAL / 主选择组 / Proxy 到同一真实有效节点（含自动优选场景）
+    if matches!(next_mode, OutboundMode::Global | OutboundMode::Rule) {
+        let mut active_node = selected_node
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if active_node.is_none()
+            && let Ok(proxies_map) = api.get_proxies().await
+            && let Some(map) = proxies_map.get("proxies").and_then(|v| v.as_object())
+        {
+            for cand_group in [main_group.as_str(), "Proxy", "GLOBAL"] {
+                if let Some(now) = map
+                    .get(cand_group)
+                    .and_then(|g| g.get("now"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !crate::core::config_builder::is_builtin_non_proxy_tag(s)
+                            && !crate::core::config_builder::is_info_or_ad_node_name(s)
+                    })
+                {
+                    active_node = Some(now.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(node) = active_node.as_deref() {
+            let _ = api.select_proxy("GLOBAL", node).await;
+            let _ = api.select_proxy(&main_group, node).await;
+            if main_group != "Proxy" {
+                let _ = api.select_proxy("Proxy", node).await;
+            }
+        }
+    }
+
+    // iOS 先写入 App Group 模式标记文件，让扩展 kqueue 并发热更新 L3 excludedRoutes
+    #[cfg(target_os = "ios")]
+    sync_mobile_quick_state(state, true);
+
+    if let Err(patch_err) = api.patch_mode(mode_str).await {
+        tracing::warn!(
+            "PATCH /configs mode={mode_str} 未生效（{patch_err}），自动降级重载内核配置"
+        );
+        crate::core::logger::warn(
+            crate::core::logger::MOD_RULE,
+            &format!("模式热切换回读不一致，正在重载配置应用「{mode_str}」"),
+        );
+        reload_running_core(app, state).await?;
+    } else {
+        // 强制清理非 Go Lan 旧长连接，防止浏览器 HTTP/2 / QUIC 复用旧模式隧道造成「切换无效」错觉
+        let _ = api.close_non_lan_connections().await;
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    sync_mobile_quick_state(state, true);
+    Ok(())
+}
+
+/// 出站模式切换：立即保存设置并强校验内核生效（系统代理 / iOS / 规则↔直连全程零重启热切；
+/// 桌面与 Android TUN 跨 CN 排除路由边界时自动重建 L3 路由表），失败自动回滚。
 #[tauri::command]
 pub async fn set_outbound_mode(
     mode: OutboundMode,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let mut snapshot = state.settings.read().clone();
+    let prev_snapshot = state.settings.read().clone();
+    let prev_mode = prev_snapshot.outbound_mode;
+    let mut snapshot = prev_snapshot.clone();
     snapshot.outbound_mode = mode;
     let selected_node = snapshot.selected_node.clone();
     state
@@ -1772,33 +1887,27 @@ pub async fn set_outbound_mode(
                 OutboundMode::Global => "全局",
                 OutboundMode::Direct => "直连",
             },
-            if is_running { "热切换" } else { "已保存" }
+            if is_running { "实时生效" } else { "已保存" }
         ),
     );
 
-    if is_running {
-        let api = state.kernel_api();
-        // 切换至全局/规则模式前先对齐 GLOBAL / Proxy 选择器到用户当前选中节点，
-        // 杜绝全局模式沿用陈旧首节点导致节点错配
-        if let Some(node) = selected_node.as_deref().filter(|s| !s.trim().is_empty()) {
-            match mode {
-                OutboundMode::Global => {
-                    let _ = api.select_proxy("GLOBAL", node).await;
-                }
-                OutboundMode::Rule => {
-                    let _ = api.select_proxy("Proxy", node).await;
-                }
-                OutboundMode::Direct => {}
-            }
-        }
-        api.patch_mode(mode_str)
-            .await
-            .map_err(|e| format!("热切换出站模式失败: {}", sanitize_err(&e.to_string())))?;
-        // 【APP49 任务1】仅在「切换策略时关闭连接」开启时清理旧连接；
-        // 内核始终保持运行（VPN 不断开、计时器不重置、Go Lan 不受影响）
-        if state.settings.read().close_connections_on_switch {
-            let _ = api.close_all_connections().await;
-        }
+    if is_running
+        && let Err(err) = apply_running_outbound_mode(
+            &app,
+            state.inner(),
+            prev_mode,
+            mode,
+            selected_node.as_deref(),
+        )
+        .await
+    {
+        // 切换失败立即回滚持久化与内存态，避免 UI / 磁盘 / 内核三方漂移
+        let _ = state.save_settings(prev_snapshot);
+        sync_mobile_quick_state(state.inner(), true);
+        return Err(format!("切换出站模式失败: {}", sanitize_err(&err)));
+    }
+    if !is_running {
+        sync_mobile_quick_state(state.inner(), false);
     }
     // 无论运行态或停止态均广播权威模式与设置，保证仪表盘 / 标题栏 / 节点页 / 系统磁贴实时一致
     use tauri::Emitter;
@@ -1807,7 +1916,6 @@ pub async fn set_outbound_mode(
         "settings://updated",
         serde_json::to_value(snapshot).unwrap_or_default(),
     );
-    sync_mobile_quick_state(state.inner(), is_running);
     Ok(())
 }
 
@@ -6455,6 +6563,11 @@ pub async fn save_settings(
     settings.go_aim_pinned_node = prev.go_aim_pinned_node.clone();
     settings.selected_node = prev.selected_node.clone();
     settings.user_manually_selected_node = prev.user_manually_selected_node;
+    // 【v0.4.45】出站模式、云端自动同步开关与每日订阅更新日期同样由专属命令/调度器管理，
+    // 防止设置页修改其他开关时把旧表单快照覆盖回 settings.json（如标题栏/托盘刚切换完模式）。
+    settings.outbound_mode = prev.outbound_mode;
+    settings.cloud_backup_auto_sync = prev.cloud_backup_auto_sync;
+    settings.last_auto_update_subs_date = prev.last_auto_update_subs_date.clone();
 
     // 自启动立即生效（仅在变更时调用系统注册表 / LaunchAgent，避免每次改其他项重复写）
     if prev.auto_start != settings.auto_start {
@@ -6518,19 +6631,7 @@ pub async fn save_settings(
             restart_core(&app, &state).await?;
         }
     }
-    // 出站模式变化时热切换（与 set_outbound_mode 一致：内核不重启，
-    // 仅按用户设置决定是否清理旧连接）
-    if prev.outbound_mode != next.outbound_mode && is_running {
-        let mode_str = match next.outbound_mode {
-            crate::core::state::OutboundMode::Rule => "rule",
-            crate::core::state::OutboundMode::Global => "global",
-            crate::core::state::OutboundMode::Direct => "direct",
-        };
-        let api = state.kernel_api();
-        if api.patch_mode(mode_str).await.is_ok() && next.close_connections_on_switch {
-            let _ = api.close_all_connections().await;
-        }
-    }
+    // 注：outbound_mode 已在上方锁定为 prev.outbound_mode，统一由 set_outbound_mode 命令热生效
     // 用户在运行期重新开启「每天自动更新订阅」时，若今日尚未执行则立即后台补跑一次
     if !prev.auto_update_subs_daily && next.auto_update_subs_daily {
         let auto_app = app.clone();

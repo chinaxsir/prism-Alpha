@@ -423,6 +423,32 @@ export default function Settings() {
   const formRef = useRef(form);
   formRef.current = form;
 
+  // 【v0.4.45】实时同步由标题栏/托盘/云端同步弹窗独立修改的权威字段，
+  // 防止设置页副标题滞后或保存其他偏好时携带过期快照。
+  const storeOutboundMode = useCoreStore((s) => s.outboundMode);
+  const storeCloudAutoSync = useCoreStore((s) => s.settings.cloudBackupAutoSync);
+  const storeRunMode = useCoreStore((s) => s.mode);
+  useEffect(() => {
+    setForm((prev) => {
+      if (
+        prev.outboundMode === storeOutboundMode &&
+        prev.cloudBackupAutoSync === storeCloudAutoSync &&
+        prev.mode === storeRunMode
+      ) {
+        return prev;
+      }
+      const next = {
+        ...prev,
+        outboundMode: storeOutboundMode,
+        cloudBackupAutoSync: storeCloudAutoSync,
+        mode: storeRunMode,
+      };
+      formRef.current = next;
+      return next;
+    });
+    setRunMode(storeRunMode);
+  }, [storeOutboundMode, storeCloudAutoSync, storeRunMode]);
+
   const flashAutoSaved = () => {
     setAutoSaved(true);
     if (autoSaveFlashTimer.current) clearTimeout(autoSaveFlashTimer.current);
@@ -462,14 +488,21 @@ export default function Settings() {
     }
   };
 
-  /// 语言 / 外观：立即生效 + 立即持久化（无需再点「保存」）
+  /// 语言 / 外观 / 通用开关：立即生效 + 立即持久化（无需再点「保存」）
   const patchPrefs = (p: Partial<UserSettings>) => {
-    const next = { ...formRef.current, ...p };
+    const prev = formRef.current;
+    const next = { ...prev, ...p };
     formRef.current = next;
     setForm(next);
+    useCoreStore.getState().setSettings(next);
     saveSettings(next)
       .then(flashAutoSaved)
-      .catch(() => undefined);
+      .catch((e) => {
+        formRef.current = prev;
+        setForm(prev);
+        useCoreStore.getState().setSettings(prev);
+        toast.error(sanitizeUiErrorText(e, lang));
+      });
   };
 
   const chooseLanguage = (l: Language) => {

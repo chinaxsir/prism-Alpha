@@ -1076,10 +1076,14 @@ impl KernelApi {
             .await?)
     }
 
-    /// 获取单个代理/策略组详情（含 all 成员列表）
+    /// 获取单个代理/策略组详情（含 all 成员列表；URL 编码防 emoji/中文/斜杠破损）
     pub async fn get_proxy(&self, name: &str) -> Result<serde_json::Value> {
         Ok(self
-            .authed(shared_client().get(format!("{}/proxies/{}", self.base, name)))
+            .authed(shared_client().get(format!(
+                "{}/proxies/{}",
+                self.base,
+                encode_path_segment(name)
+            )))
             .send()
             .await?
             .json::<serde_json::Value>()
@@ -1096,9 +1100,9 @@ impl KernelApi {
             .await?)
     }
 
-    /// 切换 Selector 策略组选择
+    /// 切换 Selector 策略组选择（URL 编码防 emoji/中文/斜杠破损）
     pub async fn select_proxy(&self, group: &str, name: &str) -> Result<()> {
-        let url = format!("{}/proxies/{}", self.base, group);
+        let url = format!("{}/proxies/{}", self.base, encode_path_segment(group));
         let resp = self
             .authed(shared_client().put(&url))
             .json(&serde_json::json!({ "name": name }))
@@ -1110,16 +1114,42 @@ impl KernelApi {
         Ok(())
     }
 
-    /// 热切换出站模式：PATCH /configs {"mode": ...}（build 157 用户方案）。
-    /// sing-box 侧路由行为由 config 内 clash_mode 规则驱动，切换无需重启
+    /// 读取内核当前真实激活的出站模式（GET /configs -> mode 小写）
+    pub async fn get_mode(&self) -> Result<String> {
+        let val = self
+            .authed(shared_client().get(format!("{}/configs", self.base)))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await?
+            .json::<serde_json::Value>()
+            .await?;
+        let mode = val
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        Ok(mode)
+    }
+
+    /// 热切换出站模式：PATCH /configs {"mode": ...} 并回读 GET /configs 强校验。
+    /// 若内核因 mode-list 缺失目标模式而静默返回 HTTP 204 但未真正变更，主动返回 Err
+    /// 供上层自动触发配置重载自愈，绝不假成功。
     pub async fn patch_mode(&self, mode: &str) -> Result<()> {
+        let target = mode.trim().to_ascii_lowercase();
         let resp = self
             .authed(shared_client().patch(format!("{}/configs", self.base)))
-            .json(&serde_json::json!({ "mode": mode }))
+            .json(&serde_json::json!({ "mode": target }))
             .send()
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("patch mode failed: HTTP {}", resp.status());
+        }
+        if let Ok(actual) = self.get_mode().await
+            && !actual.is_empty()
+            && actual != target
+        {
+            anyhow::bail!("kernel mode did not change (expected '{target}', got '{actual}')");
         }
         Ok(())
     }
@@ -1356,6 +1386,52 @@ impl KernelApi {
             .await?;
         if !resp.status().is_success() {
             anyhow::bail!("close all connections failed: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// 仅关闭非 Go Lan（公网代理/直连）活跃连接：
+    /// 切换 规则/全局/直连 时强制让浏览器与 App 的 HTTP/2、QUIC、长连接立即按新模式重建，
+    /// 同时完整保留正在传输的 `go-lan-*` 回家内网 SMB/SSH 隧道连接。
+    pub async fn close_non_lan_connections(&self) -> Result<()> {
+        let Ok(snap) = self.get_connections_with_timeout(600).await else {
+            return self.close_all_connections().await;
+        };
+        let Some(conns) = snap.get("connections").and_then(|v| v.as_array()) else {
+            return Ok(());
+        };
+        if conns.is_empty() {
+            return Ok(());
+        }
+        let has_go_lan = conns.iter().any(|c| {
+            c.get("chains")
+                .and_then(|ch| ch.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str()
+                            .is_some_and(|s| s.to_ascii_lowercase().starts_with("go-lan"))
+                    })
+                })
+        });
+        if !has_go_lan {
+            return self.close_all_connections().await;
+        }
+        for c in conns {
+            let is_lan = c
+                .get("chains")
+                .and_then(|ch| ch.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str()
+                            .is_some_and(|s| s.to_ascii_lowercase().starts_with("go-lan"))
+                    })
+                });
+            if !is_lan
+                && let Some(id) = c.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+            {
+                let _ = self.close_connection(id).await;
+            }
         }
         Ok(())
     }

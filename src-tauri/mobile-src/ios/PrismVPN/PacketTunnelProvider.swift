@@ -3232,45 +3232,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if !wgServerDomains.isEmpty {
             dnsRules.insert(["domain": wgServerDomains, "server": "dns-direct"], at: 2)
         }
-        // 【APP70 任务2.2】dns.rules 严格顺序（与 config_builder.rs 一致）：
+        // 【APP70 任务2.2 + 三模严格对齐】dns.rules 严格顺序（与 config_builder.rs 一致）：
         // 1. outbound:any → dns-direct（节点自身域名解析直连）
         // 2. clash_mode:direct → dns-direct（直连模式 100% 走国内 DNS）
-        // 3. 内置大陆域名后缀 → dns-direct（剥离 geosite 后仍生效）
-        // 4. 局域网 / 反向解析后缀 → dns-direct
-        // 5. clash_mode:global → dns-remote（全局模式走海外 DNS）
+        // 3. 局域网 / 反向解析后缀 → dns-direct（本地 mDNS/SMB 不受全局模式拖慢）
+        // 4. 用户自定义 DNS 规则
+        // 5. clash_mode:global → dns-remote（全局模式所有公网域名走远端 DoH，避免 DNS 泄漏）
+        // 6. 内置大陆域名后缀 → dns-direct（规则模式生效）
         dnsRules.append(contentsOf: [
             [
                 // 【APP14 任务4】节点域名解析（内核出站侧发起）直接走 dns-direct
-                // （223.5.5.5，UDP/TCP 53 + direct 出站）。dns-remote 是
-                // tcp://8.8.8.8 且 detour=主代理，一旦主代理抖动/未锁定，
-                // 就会出现文本(1) 里 `->8.8.8.8:53 read: connection reset by peer`
-                // 的刷屏；改走国内直连 DNS 后与「解析节点域名」这一用途完全匹配。
+                // （223.5.5.5，UDP/TCP 53 + direct 出站）。
                 "outbound": "any",
                 "server": "dns-direct"
             ],
             [
                 "clash_mode": "direct",
                 "server": "dns-direct"
-            ]
-        ])
-        if !preservedCustomDnsRules.isEmpty {
-            dnsRules.append(contentsOf: preservedCustomDnsRules)
-        }
-        dnsRules.append(contentsOf: [
+            ],
             [
-                // 【APP70 任务2.2】内置大陆核心域名后缀：iOS 扩展剥离
-                // geosite: cn 后，国内域名（淘宝/微信/B站/百度…）仍由本地
-                // dns-direct 毫秒级解析，绝不再掉进 dns-remote 报
-                // `gw.alicdn.com -> dial tcp 172.64.229.88:443 network is unreachable`
-                "domain_suffix": cnDirectDomainSuffixes,
+                "domain_suffix": ["prism.sarl"],
                 "server": "dns-direct"
             ],
             [
-                // 【APP19 任务3】内网反向 / 局域网后缀 DNS 直连解析：
-                // 「文件」App 挂载 SMB、AirPrint 打印机发现、WebDAV 等系统
-                // 组件会频繁查询 *.in-addr.arpa / *.ip6.arpa / .lan / .local，
-                // 若被送往 dns-remote（tcp://8.8.8.8）会等待数秒超时，
-                // 表现为共享文件夹打开极慢或直接报错。
+                // 【APP19 任务3】内网反向 / 局域网后缀 DNS 直连解析
                 "domain_suffix": [
                     ".in-addr.arpa", ".ip6.arpa", ".lan", ".local",
                     ".home", ".internal", ".localdomain"
@@ -3278,11 +3263,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "server": "dns-direct"
             ]
         ])
+        if !preservedCustomDnsRules.isEmpty {
+            dnsRules.append(contentsOf: preservedCustomDnsRules)
+        }
         // SVCB/HTTPS 查询已在 index 1 无条件拦截（与 Rust config_builder 同序），此处不再重复追加
         _ = incomingQuicBlocked
         dnsRules.append([
             "clash_mode": "global",
             "server": "dns-remote"
+        ])
+        dnsRules.append([
+            // 【APP70 任务2.2】内置大陆核心域名后缀：iOS 扩展剥离
+            // geosite: cn 后，规则模式下国内域名仍由本地 dns-direct 毫秒级解析
+            "domain_suffix": cnDirectDomainSuffixes,
+            "server": "dns-direct"
         ])
         // 【v0.4.26 / ACP10 任务2.3】恢复海外核心域名 DNS 走 dns-remote：
         // dns-remote 统一为 https://8.8.8.8/dns-query（DoH 443 经主代理），
@@ -3604,6 +3598,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     ["domain_suffix": proxyDomainSuffixes, "outbound": mainProxyTag],
                     ["domain_keyword": proxyDomainKeywords, "outbound": mainProxyTag]
                 ], at: insertAt)
+            }
+        }
+        // 【三模无缝热切换】确保 route.rules 末尾始终注册 clash_mode: "rule"（兼容旧缓存配置），
+        // 避免从直连/全局模式启动后 sing-box mode-list 缺失 "rule" 导致热切回规则模式被静默忽略。
+        if !allRealProxyTags.isEmpty {
+            let hasRuleMode = rules.contains { ($0["clash_mode"] as? String) == "rule" }
+            if !hasRuleMode {
+                rules.append(["clash_mode": "rule", "outbound": mainProxyTag])
             }
         }
         route["rules"] = rules
