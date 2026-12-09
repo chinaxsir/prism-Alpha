@@ -70,6 +70,7 @@ async function apiJson(apiBase, token, path, payload, retries = 3) {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          'User-Agent': 'Prism-CI-Uploader/1.0',
         },
         body: JSON.stringify(payload),
       });
