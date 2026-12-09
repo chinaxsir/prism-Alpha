@@ -102,24 +102,32 @@ async function apiJson(apiBase, token, path, payload, retries = 3) {
   throw lastErr;
 }
 
-async function uploadToPresignedUrl(uploadUrl, filePath, fileSize, contentType, filename, retries = 3) {
+async function uploadToPresignedUrl(uploadUrl, filePath, fileSize, contentType, retries = 3) {
   let lastErr;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const body = readFileSync(filePath);
+      // 严禁附带未列入 X-Amz-SignedHeaders 的 x-amz-* 头（否则 R2 SigV4 返回 403 SignatureDoesNotMatch）；
+      // 服务端 /download/:slug/:platform 已直接从 releases/v{version}/{platform}/{filename} 提取下载文件名。
       const res = await fetch(uploadUrl, {
         method: 'PUT',
         headers: {
           'Content-Type': contentType || 'application/octet-stream',
           'Content-Length': String(fileSize),
-          'x-amz-meta-filename': encodeURIComponent(filename),
         },
         body,
       });
       if (res.ok) return;
       const errText = await res.text().catch(() => '');
-      lastErr = new Error(`R2 PUT failed with HTTP ${res.status}: ${errText.slice(0, 300)}`);
+      const msg = `R2 PUT failed with HTTP ${res.status}: ${errText.slice(0, 300)}`;
+      if (res.status >= 400 && res.status < 500) {
+        throw new Error(msg);
+      }
+      lastErr = new Error(msg);
     } catch (err) {
+      if (err instanceof Error && /^R2 PUT failed with HTTP 4\d\d\b/.test(err.message)) {
+        throw err;
+      }
       lastErr = err;
     }
     if (attempt < retries) {
@@ -212,7 +220,6 @@ async function runArtifact(opts, apiBase, token) {
       filePath,
       st.size,
       presign.content_type,
-      presign.filename || filename,
     );
     console.log(`[staging] R2 PUT completed in ${((Date.now() - t0) / 1000).toFixed(1)}s.`);
   }
