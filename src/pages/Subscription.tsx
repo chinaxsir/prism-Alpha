@@ -329,7 +329,7 @@ export default function Subscription() {
       )}
 
       {/* 添加订阅 */}
-      <div className="bg-surface-card rounded-xl p-5">
+      <div className="prism-card card-sheen rounded-2xl p-5">
         <h2 className="text-[16px] font-bold text-text mb-4">{t("sub.addTitle")}</h2>
         {/* 【ACP7 任务1】双入口：扫码 / 手动节点（移动端纵向堆叠，桌面端同行） */}
         {desktop && (
@@ -346,7 +346,7 @@ export default function Subscription() {
             type="button"
             disabled={decodingQr}
             onClick={() => openImport("scan")}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent disabled:opacity-60"
+            className="pressable flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-elevated/80 px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent disabled:opacity-60"
           >
             {decodingQr ? <Spinner size={14} /> : <ScanLine size={15} />}
             {decodingQr
@@ -358,7 +358,7 @@ export default function Subscription() {
           <button
             type="button"
             onClick={() => openImport("manual")}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-hover px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/60 hover:text-accent"
+            className="pressable flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-elevated/80 px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent"
           >
             <Plus size={15} />
             {t("sub.manualNode")}
@@ -371,20 +371,20 @@ export default function Subscription() {
             onChange={(e) => setName(e.target.value)}
             placeholder={t("sub.namePlaceholder")}
             maxLength={40}
-            className="w-full md:w-48 px-4 py-2 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm"
+            className="w-full md:w-48 h-11 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
           />
           <input
             type="text"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder={t("sub.urlPlaceholder")}
-            className="flex-1 px-4 py-2 rounded-lg bg-surface-hover border border-border focus:border-accent outline-none text-sm"
+            className="flex-1 h-11 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
           />
           {/* 【APP47 任务2.2】实心高亮皇家蓝主按钮（杜绝发灰浅蓝底配暗字） */}
           <button
             onClick={handleAdd}
             disabled={adding || !url.trim()}
-            className="flex shrink-0 whitespace-nowrap items-center justify-center gap-2 px-6 py-3 rounded-xl bg-accent hover:bg-accent-hover transition-colors text-[15px] font-bold text-white shadow-sm disabled:opacity-50"
+            className="pressable flex h-11 shrink-0 whitespace-nowrap items-center justify-center gap-2 px-5 rounded-xl bg-accent hover:bg-accent-hover transition-colors text-[14px] font-semibold text-white shadow-sm disabled:opacity-45"
           >
             {adding && <Spinner size={14} className="text-white" />}
             {adding ? t("sub.adding") : t("sub.addAndUpdate")}
@@ -393,7 +393,7 @@ export default function Subscription() {
       </div>
 
       {/* 订阅列表 */}
-      <div className="bg-surface-card rounded-xl p-5">
+      <div className="prism-card rounded-2xl p-5">
         <div className="mb-4 flex items-center justify-between gap-3">
           <h2 className="text-[16px] font-bold text-text">
             {t("sub.myList", { count: subs.length })}
@@ -403,7 +403,7 @@ export default function Subscription() {
             <button
               onClick={handleUpdateAll}
               disabled={updatingAll}
-              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-surface-hover px-3 py-1.5 text-[13px] font-semibold text-text transition-colors hover:bg-accent/10 hover:text-accent disabled:opacity-50"
+              className="pressable flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-surface-elevated px-3 py-1.5 text-xs font-semibold text-text transition-colors hover:bg-accent/12 hover:text-accent disabled:opacity-50"
             >
               {updatingAll ? (
                 <Spinner size={12} />
@@ -474,7 +474,7 @@ export default function Subscription() {
             {visibleSubs.map((record) => (
               <div
                 key={record.url}
-                className="flex flex-col gap-3 rounded-lg bg-surface-hover p-4 md:flex-row md:items-center"
+                className="flex flex-col gap-3 rounded-xl border border-border/75 bg-surface-elevated/60 p-4 transition-colors hover:border-accent/35 md:flex-row md:items-center"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -525,7 +525,7 @@ export default function Subscription() {
                       </>
                     )}
                     {record.enabled && (
-                      <span className="shrink-0 rounded bg-accent/20 px-1.5 py-0.5 text-[11px] text-accent">
+                      <span className="shrink-0 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400">
                         {t("sub.badgeEnabled")}
                       </span>
                     )}

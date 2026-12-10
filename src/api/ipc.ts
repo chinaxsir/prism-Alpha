@@ -289,6 +289,8 @@ export interface Entitlement {
   alpha: boolean;
   /** 买断锁定的大版本号（plan=team 时有效） */
   includedMajor?: number | null;
+  /** 买断购买当时的稳定版本号快照（仅展示用，plan=team 时有效） */
+  purchasedVersion?: string | null;
   /** 服务端判定的当前版本是否在买断范围内 */
   versionInScope?: boolean | null;
   /** 买断超出版本范围：基础 VPN 继续可用，Pro 功能受限 */
@@ -298,6 +300,16 @@ export interface Entitlement {
 export type VersionPolicyStatus = "ok" | "optional" | "warn" | "force";
 export type VersionEnforceMode = "graceful" | "immediate";
 export type VersionChannel = "stable" | "alpha";
+
+export interface BuyoutUpgradeNotice {
+  available: boolean;
+  includedMajor: number;
+  latestMajor: number;
+  latestVersion: string;
+  inScopeLatestVersion?: string | null;
+  inScopeDownloadUrl?: string | null;
+  upgradeUrl: string;
+}
 
 export interface VersionPolicy {
   status: VersionPolicyStatus;
@@ -319,6 +331,8 @@ export interface VersionPolicy {
   sha256?: string | null;
   /** 安装包字节大小（用于下载进度显示） */
   fileSize?: number | null;
+  /** 买断版跨大版本可选升级与授权内末代兜底包信息 */
+  buyoutUpgrade?: BuyoutUpgradeNotice | null;
 }
 
 export interface ControlBlock {

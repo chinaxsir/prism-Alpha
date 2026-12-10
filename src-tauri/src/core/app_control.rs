@@ -70,6 +70,9 @@ pub struct RuntimePerception {
     /// 官网授权可覆盖的最新主版本号（如 4 表示买断 1~4 都有效）
     #[serde(default)]
     pub included_major: Option<u32>,
+    /// 买断购买当时的稳定版本号快照（仅作界面展示，不参与授权放行判定）
+    #[serde(default)]
+    pub purchased_version: Option<String>,
     /// 服务端当前最新大版本号
     #[serde(default)]
     pub current_major: Option<u32>,
@@ -176,6 +179,30 @@ pub struct VersionPolicy {
     /// 安装包预期字节大小（用于下载进度估算）
     #[serde(default, alias = "file_size", alias = "size")]
     pub file_size: Option<u64>,
+    /// 买断跨大版本提示（仅当主线存在高于 included_major 的大版本时由服务端下发；
+    /// 此时 latest_version / download_url 已自动封顶在授权覆盖范围内）
+    #[serde(default, alias = "buyout_upgrade", skip_serializing_if = "Option::is_none")]
+    pub buyout_upgrade: Option<BuyoutUpgradeNotice>,
+}
+
+/// 买断版跨大版本可选升级与授权内兜底下载元数据
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuyoutUpgradeNotice {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, alias = "included_major")]
+    pub included_major: u32,
+    #[serde(default, alias = "latest_major")]
+    pub latest_major: u32,
+    #[serde(default, alias = "latest_version")]
+    pub latest_version: String,
+    #[serde(default, alias = "in_scope_latest_version")]
+    pub in_scope_latest_version: Option<String>,
+    #[serde(default, alias = "in_scope_download_url")]
+    pub in_scope_download_url: Option<String>,
+    #[serde(default, alias = "upgrade_url")]
+    pub upgrade_url: String,
 }
 
 /// check/heartbeat 响应
@@ -225,6 +252,11 @@ fn policy_runtime(
         used_seats: payload.used_seats.or(p_used),
         device_bound: payload.device_bound,
         included_major: payload.included_major,
+        purchased_version: unsigned
+            .and_then(|u| u.purchased_version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         current_major: payload.current_major,
         version_in_scope: payload.version_in_scope,
         alpha: payload.alpha.unwrap_or(false),
@@ -643,6 +675,7 @@ fn sync_entitlement_from_runtime(
         ent.status = "inactive".into();
         ent.sync_available = false;
         ent.included_major = None;
+        ent.purchased_version = None;
         ent.version_in_scope = None;
         ent.buyout_out_of_scope = false;
         ent.last_verified_at = license::now_secs();
@@ -655,6 +688,15 @@ fn sync_entitlement_from_runtime(
     ent.kind = Some(if is_team { "lifetime" } else { "subscription" }.into());
     ent.included_major = if is_team {
         runtime.included_major.or(ent.included_major)
+    } else {
+        None
+    };
+    ent.purchased_version = if is_team {
+        runtime
+            .purchased_version
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(ent.purchased_version)
     } else {
         None
     };
@@ -1218,6 +1260,7 @@ pub(crate) fn evaluate_version_manifest_claims(
             release_notes_url: Some(notes_url),
             sha256: None,
             file_size: None,
+            buyout_upgrade: None,
         });
     }
 
@@ -1337,6 +1380,7 @@ pub(crate) fn evaluate_version_manifest_claims(
         release_notes_url: Some(notes_url),
         sha256: None,
         file_size: None,
+        buyout_upgrade: None,
     })
 }
 
@@ -1397,6 +1441,7 @@ pub(crate) fn evaluate_build_sunset_policy(
         release_notes_url: Some(format!("{base_clean}/changelog")),
         sha256: None,
         file_size: None,
+        buyout_upgrade: None,
     })
 }
 
@@ -2025,6 +2070,14 @@ fn resolve_effective_version_policy(
         if srv.sha256.as_deref().is_none_or(|s| s.trim().is_empty()) {
             srv.sha256 = fallback_sha256.clone();
         }
+        if let Some(ref mut notice) = srv.buyout_upgrade {
+            notice.in_scope_download_url = notice
+                .in_scope_download_url
+                .as_deref()
+                .and_then(|u| resolve_prism_url(base_clean, u));
+            notice.upgrade_url = resolve_prism_url(base_clean, &notice.upgrade_url)
+                .unwrap_or_else(|| format!("{base_clean}/dashboard/subscribe?upgrade=major"));
+        }
         if srv.file_size.is_none() {
             srv.file_size = fallback_file_size;
         }
@@ -2064,6 +2117,7 @@ fn resolve_effective_version_policy(
             release_notes_url: Some(default_notes),
             sha256: fallback_sha256,
             file_size: fallback_file_size,
+            buyout_upgrade: None,
         }
     };
 
@@ -3545,6 +3599,7 @@ mod tests {
             release_notes_url: None,
             sha256: None,
             file_size: None,
+            buyout_upgrade: None,
         };
         let escalated = resolve_effective_version_policy(
             "https://prism.sarl",

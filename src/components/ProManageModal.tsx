@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  ArrowUpCircle,
   Check,
   Copy,
+  Download,
   ExternalLink,
   Fingerprint,
   RefreshCw,
   ShieldAlert,
   Smartphone,
   Sparkles,
+  Tag,
   X,
 } from "lucide-react";
 import clsx from "clsx";
 
 import { getDeviceId, openExternalUrl, type EntitlementState } from "@/api/ipc";
 import { useAppVisible } from "@/hooks/useAppVisible";
+import { useAppControlStore } from "@/stores/appControl";
 import { useProStore } from "@/stores/pro";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
@@ -272,15 +276,18 @@ export default function ProManageModal({ open, onClose }: Props) {
           </div>
         )}
 
-        {/* 买断超出版本范围：基础功能继续可用，Pro 功能受限 */}
+        {/* 买断超出版本范围：基础功能继续可用，Pro 功能受限，提供升级与授权内回退下载双入口 */}
         {entitlement.buyoutOutOfScope && (
-          <div className="flex items-start gap-2 border-y border-border bg-yellow-500/5 px-5 py-2.5 text-xs text-yellow-400">
-            <ShieldAlert size={14} className="mt-0.5 shrink-0" />
-            <span>
-              {t("pro.buyoutOutOfScopeBanner", {
-                included: entitlement.includedMajor ?? 1,
-              })}
-            </span>
+          <div className="space-y-2 border-y border-border bg-amber-500/8 px-5 py-3 text-xs text-amber-700 dark:text-amber-300">
+            <div className="flex items-start gap-2">
+              <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+              <span>
+                {t("pro.buyoutOutOfScopeBanner", {
+                  included: entitlement.includedMajor ?? 1,
+                })}
+              </span>
+            </div>
+            <BuyoutActionButtons includedMajor={entitlement.includedMajor ?? 1} />
           </div>
         )}
 
@@ -356,6 +363,27 @@ export default function ProManageModal({ open, onClose }: Props) {
               </span>
             }
           />
+          {!entitlement.alpha &&
+            entitlement.plan === "team" &&
+            entitlement.includedMajor != null && (
+              <DetailRow
+                icon={<Tag size={15} className="text-surge-blue" />}
+                iconBg="bg-surge-blue/10"
+                title={t("pro.buyoutVersionScope")}
+                subtitle={
+                  entitlement.purchasedVersion
+                    ? t("pro.buyoutPurchasedAt", {
+                        ver: entitlement.purchasedVersion.startsWith("v")
+                          ? entitlement.purchasedVersion
+                          : `v${entitlement.purchasedVersion}`,
+                      })
+                    : undefined
+                }
+                value={t("pro.buyoutMajorSeries", {
+                  major: entitlement.includedMajor,
+                })}
+              />
+            )}
           {entitlement.maxSeats != null && (
             <DetailRow
               icon={<Smartphone size={16} className="text-gray-400" />}
@@ -423,16 +451,53 @@ export default function ProManageModal({ open, onClose }: Props) {
     : modalNode;
 }
 
-/// 授权详情行：图标 + 标题 + 右侧值
+/// 买断跨大版本双操作入口：前往官网升级大版本 / 下载当前授权末代安装包
+function BuyoutActionButtons({ includedMajor }: { includedMajor: number }) {
+  const { t } = useTranslation();
+  const buyoutUpgrade = useAppControlStore((s) => s.versionPolicy?.buyoutUpgrade);
+  const upgradeUrl =
+    buyoutUpgrade?.upgradeUrl || "https://prism.sarl/dashboard/subscribe?upgrade=major";
+  const fallbackUrl = buyoutUpgrade?.inScopeDownloadUrl;
+  return (
+    <div className="flex flex-wrap gap-2 pl-5">
+      <button
+        type="button"
+        onClick={() => {
+          openExternalUrl(upgradeUrl).catch(() => void navigator.clipboard?.writeText(upgradeUrl));
+        }}
+        className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-white hover:bg-accent-hover transition-colors"
+      >
+        <ArrowUpCircle size={12} />
+        <span>{t("appControl.buyoutUpgradeBtn")}</span>
+      </button>
+      {fallbackUrl && (
+        <button
+          type="button"
+          onClick={() => {
+            openExternalUrl(fallbackUrl).catch(() => void navigator.clipboard?.writeText(fallbackUrl));
+          }}
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-card px-2.5 py-1 text-[11px] font-medium text-text hover:bg-surface-hover transition-colors"
+        >
+          <Download size={12} />
+          <span>{t("appControl.buyoutFallbackBtn", { major: includedMajor })}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/// 授权详情行：图标 + 标题（可选副标题）+ 右侧值
 function DetailRow({
   icon,
   iconBg = "bg-glass",
   title,
+  subtitle,
   value,
 }: {
   icon: React.ReactNode;
   iconBg?: string;
   title: string;
+  subtitle?: string;
   value: React.ReactNode;
 }) {
   return (
@@ -446,9 +511,14 @@ function DetailRow({
         >
           {icon}
         </span>
-        <span className="text-sm">{title}</span>
+        <span className="min-w-0">
+          <span className="block text-sm">{title}</span>
+          {subtitle && (
+            <span className="block truncate text-[11px] text-gray-500">{subtitle}</span>
+          )}
+        </span>
       </span>
-      <span className="min-w-0 text-right text-xs text-gray-400">{value}</span>
+      <span className="min-w-0 shrink-0 text-right text-xs text-gray-400">{value}</span>
     </div>
   );
 }

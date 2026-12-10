@@ -212,10 +212,10 @@ export default function Sidebar() {
                   to={to}
                   className={({ isActive }) =>
                     clsx(
-                      "group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] font-medium transition-colors",
+                      "group flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-all",
                       isActive
-                        ? "bg-accent/15 text-accent"
-                        : "text-text-muted hover:bg-surface-hover hover:text-text",
+                        ? "bg-accent/14 text-accent font-semibold"
+                        : "text-text-muted hover:bg-surface-hover/80 hover:text-text",
                     )
                   }
                 >
@@ -247,11 +247,11 @@ export default function Sidebar() {
       {/* 底部常驻实时状态坞（速率 + 当前节点 + 内存） */}
       <div className="shrink-0 border-t border-border/80 bg-surface/50 px-3 py-2.5 space-y-2">
         <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
-          <div className="flex items-center gap-1 text-emerald-500 font-medium truncate">
+          <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold font-mono truncate">
             <ArrowDown size={11} className="shrink-0" />
             <span className="truncate">{formatSpeed(running ? downSpeed : 0)}</span>
           </div>
-          <div className="flex items-center gap-1 text-accent font-medium truncate justify-end">
+          <div className="flex items-center gap-1 text-accent font-semibold font-mono truncate justify-end">
             <ArrowUp size={11} className="shrink-0" />
             <span className="truncate">{formatSpeed(running ? upSpeed : 0)}</span>
           </div>
@@ -259,7 +259,7 @@ export default function Sidebar() {
         <button
           type="button"
           onClick={() => navigate("/proxies")}
-          className="w-full flex items-center justify-between gap-2 rounded-lg bg-surface-card border border-border/70 px-2.5 py-1.5 text-left hover:border-accent/40 transition-colors"
+          className="pressable w-full flex items-center justify-between gap-2 rounded-xl bg-surface-card border border-border/80 px-2.5 py-1.5 text-left shadow-sm hover:border-accent/40 transition-colors"
         >
           <span className="text-[11px] text-text font-medium truncate">
             {selectedNode || t("dashboard.noSelection")}

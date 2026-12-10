@@ -336,6 +336,13 @@ pub fn run() {
             // 若用户开启了开机自启动，启动时静默刷新一次可执行文件路径，防止覆盖安装或移动目录后失效。
             #[cfg(desktop)]
             {
+                // macOS 通过 tauri.conf.json 启用 decorations + titleBarStyle=Overlay，
+                // 直接获得系统原生连续圆角、阴影、缩放边缘与 App Store 兼容的交通灯按钮；
+                // 其他桌面端仍关闭系统边框，交由自定义 TitleBar 绘制窗口控制按钮。
+                #[cfg(not(target_os = "macos"))]
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_decorations(false);
+                }
                 let auto_start_enabled = app
                     .state::<core::state::AppState>()
                     .settings

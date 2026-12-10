@@ -325,6 +325,28 @@ fn log_rule_hit_dedupe(rule: &str, payload: &str) {
     );
 }
 
+/// 提取脱敏后的连接发起进程基名（去除目录分隔符、用户名路径与可执行后缀，限制 48 字符）。
+fn sanitize_process_name(raw_process: &str, raw_path: &str) -> String {
+    let candidate = if !raw_process.trim().is_empty() {
+        raw_process.trim()
+    } else {
+        raw_path.trim()
+    };
+    if candidate.is_empty() {
+        return String::new();
+    }
+    let base = candidate
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let stripped = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stripped.chars().take(48).collect()
+}
+
 /// 【APP66 任务4.1】`get_runtime_snapshot` 每 450ms 主动同步一次当前
 /// `/connections` 快照，实时刷新分析页的分流占比与 Top 主机流量排行。
 pub(crate) fn apply_connections_update(
@@ -414,6 +436,7 @@ pub(crate) fn apply_connections_update(
             {
                 continue;
             }
+            let process = sanitize_process_name(&meta_str("process"), &meta_str("processPath"));
             incoming.insert(
                 id.clone(),
                 ConnSnapshot {
@@ -437,6 +460,7 @@ pub(crate) fn apply_connections_update(
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string(),
+                    process,
                     start: c
                         .get("start")
                         .and_then(|v| v.as_str())

@@ -42,17 +42,18 @@ export default function OutboundModeSwitch() {
   };
 
   return (
-    <div className="flex rounded-lg border border-border bg-surface-hover p-1">
+    <div className="flex rounded-[13px] border border-border/80 bg-surface-elevated p-1 shadow-inner">
       {MODES.map(({ key, labelKey, Icon }) => (
         <button
           key={key}
+          type="button"
           onClick={() => choose(key)}
           disabled={busy && key !== mode}
           className={clsx(
-            "flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-60",
+            "pressable flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] px-3 py-1.5 text-xs font-semibold transition-all disabled:opacity-60",
             mode === key
               ? "bg-accent text-white shadow-sm"
-              : "text-text-muted hover:bg-glass hover:text-text"
+              : "text-text-muted hover:text-text"
           )}
         >
           <Icon size={13} className="shrink-0" />

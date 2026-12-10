@@ -1379,30 +1379,35 @@ export default function GoCus() {
     <ProGate feature={Feature.GoCus}>
       <div className="space-y-4">
         {/* 引擎总控 */}
-        <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+        <div className="prism-card card-sheen w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
           <div className="flex w-full min-w-0 items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 items-center gap-3 pr-2">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/15">
-                <Wand2 size={17} className="text-accent" />
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white shadow-sm ring-1 ring-inset ring-white/20">
+                <Wand2 size={18} />
               </span>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-semibold text-gray-100">
+                  <h3 className="text-[15px] font-bold tracking-tight text-gray-100">
                     {t("proxies.goCus.engineTitle")}
                   </h3>
                   <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                       settings.enabled
-                        ? "bg-latency-good/15 text-latency-good"
-                        : "bg-glass text-gray-500"
+                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                        : "bg-surface-elevated text-gray-500"
                     }`}
                   >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        settings.enabled ? "bg-emerald-500" : "bg-zinc-400"
+                      }`}
+                    />
                     {settings.enabled
                       ? t("proxies.goCus.statusActive")
                       : t("proxies.goCus.statusStandby")}
                   </span>
                 </div>
-                <p className="mt-0.5 text-[13px] leading-snug text-gray-500 break-words">
+                <p className="mt-0.5 text-[12.5px] leading-snug text-gray-500 break-words">
                   {t("proxies.goCus.engineDesc")}
                 </p>
               </div>
@@ -1414,19 +1419,17 @@ export default function GoCus() {
             />
           </div>
 
-          <div className="mt-3 flex w-full min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500">
-              <span className="tabular-nums">
+          <div className="mt-3.5 flex w-full min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="rounded-lg bg-surface-elevated px-2.5 py-1 font-medium text-text-secondary tabular-nums">
                 {t("proxies.goCus.metric.enabledModules", {
                   count: enabledModules.length,
                 })}
               </span>
-              <span className="text-gray-600">·</span>
-              <span className="tabular-nums">
+              <span className="rounded-lg bg-surface-elevated px-2.5 py-1 font-medium text-text-secondary tabular-nums">
                 {t("proxies.goCus.metric.activeRules", { count: activeRules })}
               </span>
-              <span className="text-gray-600">·</span>
-              <span className="tabular-nums">
+              <span className="rounded-lg bg-accent/10 px-2.5 py-1 font-semibold text-accent tabular-nums">
                 {t("proxies.goCus.metric.hitsToday", { count: todayHits })}
               </span>
             </div>
@@ -1436,7 +1439,7 @@ export default function GoCus() {
                 onClick={() => void reload()}
                 disabled={refreshingStats}
                 title={t("proxies.goCus.refreshStats")}
-                className="flex items-center gap-1 rounded-md bg-surface-hover px-2 py-1 text-[11px] text-gray-400 transition-colors hover:text-gray-100 disabled:opacity-50"
+                className="pressable flex items-center gap-1 whitespace-nowrap rounded-lg bg-surface-elevated px-2.5 py-1 text-[11px] font-medium text-gray-400 transition-colors hover:bg-surface-hover hover:text-gray-100 disabled:opacity-50"
               >
                 <RefreshCw
                   size={11}
@@ -1449,7 +1452,7 @@ export default function GoCus() {
                   type="button"
                   onClick={() => void handleResetHits()}
                   title={t("proxies.goCus.resetHits")}
-                  className="flex items-center gap-1 rounded-md bg-surface-hover px-2 py-1 text-[11px] text-gray-400 transition-colors hover:text-latency-bad"
+                  className="pressable flex items-center gap-1 whitespace-nowrap rounded-lg bg-surface-elevated px-2.5 py-1 text-[11px] font-medium text-gray-400 transition-colors hover:bg-rose-500/12 hover:text-rose-600 dark:hover:text-rose-400"
                 >
                   <RotateCcw size={11} />
                   {t("proxies.goCus.resetHits")}
@@ -1479,8 +1482,8 @@ export default function GoCus() {
           )}
         </div>
 
-        {/* 子标签栏（带数量胶囊，自动换行防溢出） */}
-        <div className="flex w-full max-w-full flex-wrap gap-1.5 rounded-xl border border-border bg-surface-hover p-1 box-border">
+        {/* 子标签栏（带数量胶囊，平滑横滑防拥挤） */}
+        <div className="no-scrollbar flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border/80 bg-surface-elevated p-1 box-border">
           {SUB_TABS.map((tabItem) => {
             const cnt = tabCount(tabItem.key);
             const active = subTab === tabItem.key;
@@ -1489,18 +1492,18 @@ export default function GoCus() {
                 key={tabItem.key}
                 type="button"
                 onClick={() => setSubTab(tabItem.key)}
-                className={`flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[13px] font-semibold transition-colors ${
+                className={`pressable flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-[12.5px] font-semibold transition-all ${
                   active
-                    ? "bg-accent text-white shadow-sm"
+                    ? "bg-surface-card text-text shadow-sm ring-1 ring-border/70 dark:bg-accent dark:text-white dark:ring-0"
                     : "text-gray-400 hover:text-gray-200"
                 }`}
               >
                 <span>{t(tabItem.labelKey)}</span>
                 {cnt !== null && cnt > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] leading-none tabular-nums ${
                       active
-                        ? "bg-white/20 text-white"
+                        ? "bg-accent/12 text-accent dark:bg-white/20 dark:text-white"
                         : "bg-glass-strong text-gray-400"
                     }`}
                   >
@@ -1516,7 +1519,7 @@ export default function GoCus() {
         {(subTab === "all" || subTab === "modules") && (
           <div className="space-y-4">
             {/* 导入模块（URL / 多行粘贴 / 本地文件） */}
-            <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+            <div className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
               <div className="mb-3 flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <h3 className="text-sm font-semibold text-gray-100">
@@ -1664,24 +1667,26 @@ export default function GoCus() {
             </div>
 
             {/* 官方精选一键模板库 */}
-            <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
-              <div className="mb-1 flex items-center gap-1.5">
-                <Sparkles size={15} className="shrink-0 text-accent" />
-                <h3 className="text-sm font-semibold text-gray-100">
+            <div className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
+              <div className="mb-1 flex items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/12 text-accent">
+                  <Sparkles size={13} />
+                </span>
+                <h3 className="text-[14.5px] font-bold tracking-tight text-gray-100">
                   {t("proxies.goCus.templateLibTitle")}
                 </h3>
               </div>
-              <p className="mb-3 text-xs leading-snug text-gray-500 break-words">
+              <p className="mb-3.5 text-xs leading-snug text-gray-500 break-words">
                 {t("proxies.goCus.templateLibDesc")}
               </p>
-              <div className="grid w-full min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="grid w-full min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {CUS_TEMPLATES.map((tpl) => {
                   const installed = installedTemplateKeys.has(tpl.key);
                   const busy = importingTpl === tpl.key;
                   return (
                     <div
                       key={tpl.key}
-                      className="flex w-full min-w-0 items-start justify-between gap-2.5 overflow-hidden rounded-xl border border-border bg-surface-hover px-3.5 py-2.5 box-border"
+                      className="flex w-full min-w-0 items-start justify-between gap-2.5 overflow-hidden rounded-xl border border-border/80 bg-surface-elevated/60 px-3.5 py-3 transition-colors hover:border-accent/35 hover:bg-surface-elevated box-border"
                     >
                       <div className="min-w-0 flex-1">
                         <p className="text-[13px] font-bold leading-snug text-gray-100 break-words">
@@ -1695,10 +1700,10 @@ export default function GoCus() {
                         type="button"
                         onClick={() => void importTemplate(tpl)}
                         disabled={busy}
-                        className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12px] font-bold transition-colors disabled:opacity-50 ${
+                        className={`pressable flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-3 py-1.5 text-[11.5px] font-semibold transition-colors disabled:opacity-50 ${
                           installed
-                            ? "border border-latency-good/30 bg-latency-good/15 text-latency-good hover:bg-latency-good/25"
-                            : "bg-accent text-white hover:bg-accent-hover"
+                            ? "border border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20"
+                            : "bg-accent text-white shadow-sm hover:bg-accent-hover"
                         }`}
                       >
                         {busy ? (
@@ -1734,7 +1739,7 @@ export default function GoCus() {
                   return (
                     <div
                       key={m.id}
-                      className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border"
+                      className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 transition-colors hover:border-accent/35 box-border"
                     >
                       <div className="flex w-full min-w-0 items-start justify-between gap-2.5">
                         <div className="min-w-0 flex-1">
@@ -2125,15 +2130,15 @@ export default function GoCus() {
 
         {/* ============================== URL 改写 ============================== */}
         {(subTab === "all" || subTab === "rewrites") && (
-          <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+          <div className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
             <div className="mb-3 flex w-full min-w-0 flex-wrap items-center justify-between gap-1.5">
-              <h3 className="text-sm font-semibold text-gray-100">
+              <h3 className="text-[14.5px] font-bold tracking-tight text-gray-100">
                 {t("proxies.goCus.rewritesTitle", { count: rewrites.length })}
               </h3>
               <button
                 type="button"
                 onClick={openNewRewrite}
-                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1.5 text-[12px] font-bold text-white transition-colors hover:bg-accent-hover"
+                className="pressable flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-accent px-3 py-1.5 text-[12px] font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover"
               >
                 <Plus size={13} />
                 {t("proxies.goCus.addNew")}
@@ -2330,15 +2335,15 @@ export default function GoCus() {
 
         {/* ============================== 脚本 ============================== */}
         {(subTab === "all" || subTab === "scripts") && (
-          <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+          <div className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
             <div className="mb-3 flex w-full min-w-0 flex-wrap items-center justify-between gap-1.5">
-              <h3 className="text-sm font-semibold text-gray-100">
+              <h3 className="text-[14.5px] font-bold tracking-tight text-gray-100">
                 {t("proxies.goCus.scriptsTitle", { count: scripts.length })}
               </h3>
               <button
                 type="button"
                 onClick={openNewScript}
-                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1.5 text-[12px] font-bold text-white transition-colors hover:bg-accent-hover"
+                className="pressable flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-accent px-3 py-1.5 text-[12px] font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover"
               >
                 <Plus size={13} />
                 {t("proxies.goCus.addNew")}
@@ -2718,12 +2723,12 @@ export default function GoCus() {
         {/* ============================== MitM ============================== */}
         {(subTab === "all" || subTab === "mitm") && (
           <div className="space-y-4">
-            <div className="flex w-full max-w-full items-center justify-between overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+            <div className="prism-card flex w-full max-w-full items-center justify-between overflow-hidden rounded-2xl p-5 box-border">
               <div className="min-w-0 flex-1 pr-2">
-                <h3 className="text-sm font-semibold text-gray-100">
+                <h3 className="text-[14.5px] font-bold tracking-tight text-gray-100">
                   {t("proxies.goCus.tab.mitm")}
                 </h3>
-                <p className="mt-0.5 text-[13px] leading-snug text-gray-500 break-words">
+                <p className="mt-0.5 text-[12.5px] leading-snug text-gray-500 break-words">
                   {t("proxies.goCus.mitmDesc")}
                 </p>
               </div>
@@ -2735,11 +2740,13 @@ export default function GoCus() {
             </div>
 
             {/* MitM 主机名列表 */}
-            <div className="w-full max-w-full overflow-hidden rounded-2xl border border-border bg-surface-card p-5 box-border">
+            <div className="prism-card w-full max-w-full overflow-hidden rounded-2xl p-5 box-border">
               <div className="mb-3 flex w-full min-w-0 flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-2">
-                  <Globe size={15} className="shrink-0 text-accent" />
-                  <h3 className="text-sm font-semibold text-gray-100">
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/12 text-accent">
+                    <Globe size={13} />
+                  </span>
+                  <h3 className="text-[14.5px] font-bold tracking-tight text-gray-100">
                     {t("proxies.goCus.mitmHostsTitle", {
                       count: mitmHosts.length,
                     })}
@@ -2750,7 +2757,7 @@ export default function GoCus() {
                   onClick={() =>
                     setCreateOpen((cur) => (cur === "mitm" ? null : "mitm"))
                   }
-                  className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1.5 text-[12px] font-bold text-white transition-colors hover:bg-accent-hover"
+                  className="pressable flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-accent px-3 py-1.5 text-[12px] font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover"
                 >
                   <Plus size={13} />
                   {t("proxies.goCus.addNew")}

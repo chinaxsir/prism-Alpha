@@ -28,9 +28,10 @@ const OUTBOUND_MODES: Array<{ key: OutboundMode; labelKey: string; icon: typeof 
 ];
 
 /// 桌面端融合式商业标题栏（44px，移动端 / iPadOS 恒返回 null，零影响）：
-/// - macOS：左侧红/黄/绿原生交通灯（支持最大化缩放 + 双击缩放）、中央全局出站模式切换、
+/// - macOS：启用原生 decorations + titleBarStyle=Overlay（自带系统连续圆角、阴影与原生交通灯，
+///   左侧预留交通灯占位避免重叠，支持拖拽与双击缩放），中央全局出站模式切换、
 ///   右侧接入模式状态胶囊与全局一键启停按钮（任意页面 1 秒操作，不必切回仪表盘）
-/// - Windows / Linux：同步融合工具栏 + 右侧窗口控制按钮
+/// - 其他桌面端：无边框融合工具栏 + 右侧窗口控制按钮
 export default function TitleBar() {
   const { t, resolved: lang } = useTranslation();
   const navigate = useNavigate();
@@ -134,66 +135,30 @@ export default function TitleBar() {
       onDoubleClick={onDoubleClickDrag}
       className="flex h-11 shrink-0 items-center justify-between gap-3 bg-surface-card/95 backdrop-blur-md px-3.5 border-b border-border select-none"
     >
-      {/* 左侧：macOS 红/黄/绿交通灯 或 非 macOS 品牌名 */}
-      <div className="flex items-center gap-3 min-w-[140px]" data-tauri-drag-region>
-        {mac ? (
-          <div className="group/lights flex items-center gap-2" onMouseDown={stopProp}>
-            <button
-              type="button"
-              onClick={() => ctrl("close")}
-              title={t("titlebar.closeToTray")}
-              aria-label={t("titlebar.closeToTray")}
-              className="flex h-3 w-3 items-center justify-center rounded-full bg-[#FF5F56] ring-1 ring-black/15 transition-all hover:brightness-95 active:brightness-90"
-            >
-              <span className="text-[9px] font-bold leading-none text-black/70 opacity-0 transition-opacity group-hover/lights:opacity-100">
-                ×
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => ctrl("minimize")}
-              title={t("titlebar.minimize")}
-              aria-label={t("titlebar.minimize")}
-              className="flex h-3 w-3 items-center justify-center rounded-full bg-[#FFBD2E] ring-1 ring-black/15 transition-all hover:brightness-95 active:brightness-90"
-            >
-              <span className="text-[9px] font-bold leading-none text-black/70 opacity-0 transition-opacity group-hover/lights:opacity-100">
-                −
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => ctrl("toggle_maximize")}
-              title={t("titlebar.zoom")}
-              aria-label={t("titlebar.zoom")}
-              className="flex h-3 w-3 items-center justify-center rounded-full bg-[#27C93F] ring-1 ring-black/15 transition-all hover:brightness-95 active:brightness-90"
-            >
-              <span className="text-[9px] font-bold leading-none text-black/70 opacity-0 transition-opacity group-hover/lights:opacity-100">
-                +
-              </span>
-            </button>
-          </div>
-        ) : (
-          <span
-            data-tauri-drag-region
-            className="pointer-events-none text-xs font-semibold tracking-wide text-text-muted"
-          >
-            Prism
-          </span>
-        )}
+      {/* 左侧：macOS 原生交通灯安全占位（避免与 Overlay 交通灯重叠）+ 品牌名 */}
+      <div
+        className="flex items-center gap-2 min-w-[148px]"
+        data-tauri-drag-region
+        onMouseDown={onDragMouseDown}
+      >
         {mac && (
           <span
-            data-tauri-drag-region
-            className="pointer-events-none text-[12px] font-semibold tracking-wide text-text-muted"
-          >
-            Prism
-          </span>
+            aria-hidden="true"
+            className="pointer-events-none block h-4 w-[66px] shrink-0"
+          />
         )}
+        <span
+          data-tauri-drag-region
+          className="pointer-events-none text-[12px] font-semibold tracking-wide text-text-muted"
+        >
+          Prism
+        </span>
       </div>
 
       {/* 中央：全局紧凑出站模式分段器（规则 / 全局 / 直连，任意页面 1 秒切换） */}
       <div
         onMouseDown={stopProp}
-        className="flex items-center rounded-lg border border-border bg-surface-hover/80 p-0.5"
+        className="flex items-center rounded-xl border border-border/80 bg-surface-elevated p-0.5 shadow-inner"
       >
         {OUTBOUND_MODES.map(({ key, labelKey, icon: Icon }) => {
           const active = outboundMode === key;
@@ -204,7 +169,7 @@ export default function TitleBar() {
               disabled={modeBusy}
               onClick={() => void switchOutbound(key)}
               className={clsx(
-                "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-all",
+                "pressable flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[9px] px-3 py-1 text-xs font-semibold transition-all",
                 active
                   ? "bg-accent text-white shadow-sm"
                   : "text-text-muted hover:text-text",
@@ -243,10 +208,10 @@ export default function TitleBar() {
           disabled={toggleBusy || starting}
           onClick={() => void handleToggleCore()}
           className={clsx(
-            "flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-all disabled:opacity-60",
+            "pressable flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl px-3 py-1 text-xs font-semibold transition-all disabled:opacity-60",
             running
-              ? "bg-emerald-500/12 text-emerald-500 border border-emerald-500/25 hover:bg-red-500/12 hover:text-red-500 hover:border-red-500/25"
-              : "bg-accent text-white hover:brightness-105 shadow-sm",
+              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 hover:bg-rose-500/12 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/25"
+              : "bg-accent text-white hover:bg-accent-hover shadow-sm",
           )}
         >
           {starting || toggleBusy ? (

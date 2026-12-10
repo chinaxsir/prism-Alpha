@@ -786,7 +786,7 @@ export default function Proxies() {
     <div className="space-y-4">
       {/* 【APP56 任务1.1】红框分类胶囊行已删除：搜索框 + 🎯 AIM检测 + ⚡ 测速 单行布局 */}
       <div className="flex w-full items-center gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border bg-surface-card px-3 py-2">
+        <div className="prism-card flex min-w-0 flex-1 items-center gap-2 rounded-xl px-3 py-2 focus-within:border-accent transition-colors">
           <Search size={14} className="shrink-0 text-gray-500" />
           <input
             ref={searchInputRef}
@@ -1186,7 +1186,7 @@ export default function Proxies() {
               }
             };
             return (
-              <aside className="hidden xl:flex w-[300px] shrink-0 sticky top-0 flex-col rounded-2xl border border-border bg-surface-card p-4 gap-3">
+              <aside className="prism-card hidden xl:flex w-[300px] shrink-0 sticky top-0 flex-col rounded-2xl p-4 gap-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
@@ -1265,7 +1265,7 @@ export default function Proxies() {
           })()}
         </div>
       ) : (
-      <div className="rounded-2xl bg-surface-card overflow-hidden border border-border">
+      <div className="prism-card rounded-2xl overflow-hidden">
         {sorted.map((node, idx) => {
           const delay = lastDelay(node);
           const selected = current === node.name;

@@ -169,6 +169,18 @@ body,
     );
   }
 
+  /* 商业级卡片层次：浅色轻盈柔和投影 + 发丝边框，深色 OLED 精细内高光边 */
+  .prism-card {
+    background-color: rgb(var(--surface-card));
+    border: 1px solid rgb(var(--border) / 0.08);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px -12px rgba(15, 23, 42, 0.08);
+  }
+  [data-theme="dark"] .prism-card,
+  .dark .prism-card {
+    border-color: rgb(255 255 255 / 0.09);
+    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px -16px rgba(0, 0, 0, 0.65);
+  }
+
   /* 按压反馈：移动端点击有轻微缩放，避免“点了没反应”的错觉 */
   .pressable {
     transition: transform 0.12s ease, opacity 0.12s ease;

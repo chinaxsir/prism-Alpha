@@ -319,6 +319,9 @@ pub struct ConnSnapshot {
     pub chains: Vec<String>,
     pub rule: String,
     pub rule_payload: String,
+    /// 脱敏后的发起进程基名（不含目录路径与用户名，仅用于本地图标与来源识别）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process: String,
     pub start: String,
     /// 是否活跃（本帧仍在内核连接表）；false 表示近期已关闭但仍保留展示
     pub active: bool,
@@ -958,6 +961,7 @@ impl AppState {
                     "chains": c.chains,
                     "rule": c.rule,
                     "rulePayload": c.rule_payload,
+                    "process": c.process,
                     "start": c.start,
                     "active": c.active,
                 })

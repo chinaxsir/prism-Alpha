@@ -253,6 +253,7 @@ export const useProStore = create<ProState>((set, get) => ({
           syncAvailable: e.syncAvailable,
           alpha: e.alpha,
           includedMajor: e.includedMajor ?? cur.includedMajor,
+          purchasedVersion: e.purchasedVersion ?? cur.purchasedVersion,
           lastVerifiedAt: e.lastVerifiedAt || cur.lastVerifiedAt,
         },
       });

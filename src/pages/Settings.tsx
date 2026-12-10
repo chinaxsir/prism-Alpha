@@ -1311,15 +1311,16 @@ function Segmented({
   options: Array<{ value: string; label: string }>;
 }) {
   return (
-    <div className="flex items-center gap-1 rounded-lg bg-surface-hover p-0.5 text-xs">
+    <div className="flex items-center gap-0.5 rounded-xl border border-border/70 bg-surface-elevated p-0.5 text-xs">
       {options.map((o) => (
         <button
           key={o.value}
+          type="button"
           onClick={() => onChange(o.value)}
           className={clsx(
-            "rounded-md px-2.5 py-1 whitespace-nowrap transition-colors",
+            "pressable rounded-[9px] px-2.5 py-1 font-medium whitespace-nowrap transition-all",
             value === o.value
-              ? "bg-accent text-white"
+              ? "bg-accent text-white shadow-sm"
               : "text-gray-400 hover:text-gray-200"
           )}
         >
@@ -1367,7 +1368,7 @@ function SettingsGroup({
           {desc}
         </p>
       )}
-      <div className="card-sheen rounded-xl bg-surface-card border border-border overflow-hidden">
+      <div className="prism-card card-sheen rounded-2xl overflow-hidden">
         {children}
       </div>
     </section>
@@ -1376,7 +1377,7 @@ function SettingsGroup({
 
 function RowIcon({ children }: { children: React.ReactNode }) {
   return (
-    <span className="flex h-7 w-7 items-center justify-center rounded-md bg-glass">
+    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-surface-elevated">
       {children}
     </span>
   );

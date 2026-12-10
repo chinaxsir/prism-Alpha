@@ -157,6 +157,8 @@ export interface ConnItem {
   chains: string[];
   rule: string;
   rulePayload: string;
+  /** 脱敏后的发起进程基名（不含目录路径） */
+  process?: string;
   start?: string;
   /** 是否活跃：false 表示近期已关闭但仍保留展示 */
   active: boolean;

@@ -909,7 +909,7 @@ export default function Dashboard() {
         {/* 第一层：12 栅格核心指标 Bento 行（当前节点 5 + 接入与入站 4 + 会话与分流 3） */}
         <div className="grid grid-cols-12 gap-3.5 shrink-0">
           {/* 当前节点与解锁快览卡 */}
-          <div className="col-span-5 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-3">
+          <div className="prism-card card-sheen col-span-5 rounded-2xl p-4 flex flex-col justify-between gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
                 <Globe size={14} className="text-accent" />
@@ -966,7 +966,7 @@ export default function Dashboard() {
           </div>
 
           {/* 接入与本地入站卡 */}
-          <div className="col-span-4 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen col-span-4 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
                 {runMode === "tun" ? (
@@ -1037,7 +1037,7 @@ export default function Dashboard() {
           </div>
 
           {/* 会话流量与三色分流卡 */}
-          <div className="col-span-3 rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen col-span-3 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-text-muted">
               <span className="flex items-center gap-1.5">
                 <Activity size={14} className="text-[#00C7BE]" />
@@ -1104,7 +1104,7 @@ export default function Dashboard() {
         {/* 第三层：Pro 三大商业引擎宽敞卡片（完整徽章、绝不截断、直达桌面独立工作区） */}
         <div className="grid grid-cols-3 gap-3.5 shrink-0">
           {/* Go Aim */}
-          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-emerald-500/12 text-surge-green shrink-0">
@@ -1153,7 +1153,7 @@ export default function Dashboard() {
           </div>
 
           {/* Go Lan */}
-          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-orange-500/12 text-surge-orange shrink-0">
@@ -1235,7 +1235,7 @@ export default function Dashboard() {
           </div>
 
           {/* Go Cus */}
-          <div className="rounded-2xl bg-surface-card border border-border p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-purple-500/12 text-surge-purple shrink-0">
@@ -1354,7 +1354,7 @@ export default function Dashboard() {
       </div>
 
       {/* 【v0.4.18 任务3】卡片 A：移动端紧凑内边距 p-3，桌面端 md:p-4 */}
-      <div className="rounded-2xl p-3 md:p-4 border bg-surface-card border-border shrink-0">
+      <div className="prism-card card-sheen rounded-2xl p-3.5 md:p-4 shrink-0">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs text-gray-400">
@@ -1408,7 +1408,7 @@ export default function Dashboard() {
           onClick={nodes.length > 0 ? () => setPickerOpen(true) : undefined}
           disabled={nodes.length === 0}
           className={clsx(
-            "col-span-7 md:col-span-8 min-w-0 rounded-2xl bg-surface-card border border-border p-3 md:p-4 text-left flex flex-col justify-between transition-colors",
+            "prism-card col-span-7 md:col-span-8 min-w-0 rounded-2xl p-3 md:p-4 text-left flex flex-col justify-between transition-all",
             nodes.length > 0
               ? "cursor-pointer hover:border-accent/30 active:opacity-80"
               : "cursor-default"
@@ -1447,7 +1447,7 @@ export default function Dashboard() {
           </div>
         </button>
 
-        <div className="col-span-5 md:col-span-4 min-w-0 rounded-2xl bg-surface-card border border-border p-3 md:p-4 flex flex-col justify-between">
+        <div className="prism-card col-span-5 md:col-span-4 min-w-0 rounded-2xl p-3 md:p-4 flex flex-col justify-between">
           <div className="flex items-center gap-1.5 min-w-0">
             <Activity size={14} className="shrink-0 text-[#00C7BE]" />
             <span className="text-xs font-medium text-text-muted whitespace-nowrap">
@@ -1670,8 +1670,8 @@ function EngineCard({
 }) {
   return (
     <div
-      className={`card-sheen flex flex-col gap-1.5 py-2.5 px-3.5 md:p-4 rounded-xl bg-surface-card border border-border transition-colors ${
-        locked ? "select-none cursor-not-allowed" : "hover:border-accent/30"
+      className={`prism-card card-sheen flex flex-col gap-1.5 py-2.5 px-3.5 md:p-4 rounded-2xl transition-all ${
+        locked ? "select-none cursor-not-allowed" : "hover:border-accent/35"
       }`}
     >
       {/* 顶行：图标 + 标题（永不压缩消失） + 短状态胶囊（超宽时平滑截断） | 操作按钮 + 开关 */}
@@ -1692,8 +1692,8 @@ function EngineCard({
           className={clsx(
             "inline-flex min-w-0 items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap overflow-hidden",
             enabled
-              ? "bg-emerald-500/15 text-emerald-400"
-              : "bg-gray-500/15 text-gray-400"
+              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+              : "bg-surface-elevated text-gray-500"
           )}
           title={status}
         >
@@ -1811,7 +1811,7 @@ function TrafficWaveformCard({
   const strokeWidth = desktop ? 2.15 : 2;
 
   return (
-    <div className="card-sheen flex-1 flex flex-col justify-between rounded-2xl p-2.5 md:p-4 border border-border bg-surface-card">
+    <div className="prism-card card-sheen flex-1 flex flex-col justify-between rounded-2xl p-3 md:p-4">
       {/* 顶部：左右严格对称 2 等分网格，中间细分隔线 */}
       <div className="grid grid-cols-2 gap-3 pb-2 md:pb-3 border-b border-border shrink-0">
         {/* 左栏：下载 */}

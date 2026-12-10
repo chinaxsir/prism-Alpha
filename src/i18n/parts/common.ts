@@ -285,6 +285,9 @@ const zh: Record<string, string> = {
   "pro.buyoutOutOfScopeBadge": "版本超限",
   "pro.buyoutOutOfScopeBanner":
     "您的买断授权覆盖至主版本 v{included}，当前版本 Pro 高级功能受限，基础 VPN 继续可用；如需解锁新版本请前往官网升级。",
+  "pro.buyoutVersionScope": "版本覆盖范围",
+  "pro.buyoutPurchasedAt": "购于 {ver} · 同大版本小更新免费",
+  "pro.buyoutMajorSeries": "v{major}.x 全系列",
   "pro.licenseLabel": "License Key（必填）",
   "pro.licensePlaceholder": "你获取到的许可密钥",
   "pro.emailLabel": "注册邮箱（必填）",
@@ -436,6 +439,11 @@ const zh: Record<string, string> = {
   "appControl.latestVersionLabel": "官方最新",
   "appControl.kernelLabel": "代理内核",
   "appControl.checkedAtLabel": "最近检查",
+  "appControl.buyoutMajorTitle": "新大版本 {ver} 已发布",
+  "appControl.buyoutMajorDesc":
+    "当前买断授权永久包含 v{included}.x 全系列免费更新，已为您自动锁定在授权范围内；升级至 v{latest}.x 需单独解锁大版本授权。",
+  "appControl.buyoutUpgradeBtn": "升级大版本",
+  "appControl.buyoutFallbackBtn": "下载 v{major}.x 最新版",
   "appControl.justNow": "刚刚",
   "appControl.notCheckedYet": "尚未检查",
   "appControl.checkNow": "检查更新",
@@ -861,6 +869,9 @@ const en: Record<string, string> = {
   "pro.buyoutOutOfScopeBadge": "Upgrade Needed",
   "pro.buyoutOutOfScopeBanner":
     "Your buyout covers up to v{included}. Pro features are limited on this version while core VPN remains available. Visit our site to upgrade.",
+  "pro.buyoutVersionScope": "Version Coverage",
+  "pro.buyoutPurchasedAt": "Purchased at {ver} · Free minor updates",
+  "pro.buyoutMajorSeries": "v{major}.x Series",
   "pro.licenseLabel": "License Key (required)",
   "pro.licensePlaceholder": "The license key you received",
   "pro.emailLabel": "Account Email (required)",
@@ -1022,6 +1033,11 @@ const en: Record<string, string> = {
   "appControl.latestVersionLabel": "Latest Release",
   "appControl.kernelLabel": "Core Kernel",
   "appControl.checkedAtLabel": "Last Checked",
+  "appControl.buyoutMajorTitle": "Major Release {ver} Available",
+  "appControl.buyoutMajorDesc":
+    "Your buyout includes all v{included}.x minor updates for life, so auto-updates stay within scope. Upgrading to v{latest}.x requires a major upgrade.",
+  "appControl.buyoutUpgradeBtn": "Upgrade Major",
+  "appControl.buyoutFallbackBtn": "Download Latest v{major}.x",
   "appControl.justNow": "Just now",
   "appControl.notCheckedYet": "Not checked yet",
   "appControl.checkNow": "Check Again",

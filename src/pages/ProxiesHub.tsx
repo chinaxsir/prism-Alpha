@@ -58,7 +58,7 @@ export default function ProxiesHub() {
       {/* 【APP58 任务4】4 栏分段导航：整行 flex 布局、取消 truncate，
           Go Cus 标签完整显示不省略；Pro 专属项未激活时置灰 + 锁图标 +
           disabled 静默禁用 */}
-      <div className="grid w-full grid-cols-4 gap-1 rounded-[12px] border border-border bg-surface-hover p-1">
+      <div className="grid w-full grid-cols-4 gap-1 rounded-[14px] border border-border/80 bg-surface-elevated p-1 shadow-inner">
         {TABS.map((tabItem) => {
           const locked = !!tabItem.pro && !proUnlocked;
           return (
@@ -72,11 +72,11 @@ export default function ProxiesHub() {
                   : setParams(tabItem.key === "nodes" ? {} : { tab: tabItem.key })
               }
               className={clsx(
-                "flex h-9 items-center justify-center gap-1 whitespace-nowrap rounded-[10px] px-2 py-1.5 text-[13px] font-bold transition-colors",
+                "pressable flex h-9 items-center justify-center gap-1 whitespace-nowrap rounded-[11px] px-2 py-1.5 text-[13px] font-semibold transition-all",
                 locked
                   ? "text-gray-500 opacity-50 cursor-not-allowed"
                   : tab === tabItem.key
-                    ? "bg-accent text-white"
+                    ? "bg-surface-card text-text shadow-sm ring-1 ring-border/70 dark:bg-accent dark:text-white dark:ring-0"
                     : "text-gray-400 hover:text-gray-200"
               )}
             >

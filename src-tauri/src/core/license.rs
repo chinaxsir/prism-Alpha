@@ -74,6 +74,9 @@ pub struct EntitlementStatus {
     /// 买断锁定的大版本号（plan=team 时有效；其余为 None）
     #[serde(default)]
     pub included_major: Option<u32>,
+    /// 买断购买当时的稳定版本号快照（仅作界面展示，plan=team 时有效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchased_version: Option<String>,
     /// 服务端判定的当前 APP 主版本是否在买断覆盖范围内
     #[serde(default)]
     pub version_in_scope: Option<bool>,
@@ -96,6 +99,7 @@ impl EntitlementStatus {
             sync_available: false,
             alpha: false,
             included_major: None,
+            purchased_version: None,
             version_in_scope: None,
             buyout_out_of_scope: false,
         }
@@ -997,6 +1001,9 @@ struct StatusResponse {
     /// 买断锁定的大版本号（非买断为 null）
     #[serde(default)]
     included_major: Option<u32>,
+    /// 买断购买当时的稳定版本号快照（非买断为 null）
+    #[serde(default)]
+    purchased_version: Option<String>,
     /// 该时间之前签发的令牌全部作废（Unix 秒；0 = 从未吊销）
     #[serde(default)]
     revoked_before: Option<i64>,
@@ -1539,6 +1546,7 @@ fn map_entitlement(
         sync_available: sync_available && !alpha && !is_free,
         alpha,
         included_major: if is_team { included_major } else { None },
+        purchased_version: None,
         version_in_scope: None,
         buyout_out_of_scope: false,
     }
@@ -1759,6 +1767,11 @@ pub async fn activate(
                 s.alpha,
                 s.included_major.or(data.included_major),
             );
+            ent.purchased_version = if ent.plan.as_deref() == Some("team") && !ent.alpha {
+                s.purchased_version.clone().filter(|v| !v.trim().is_empty())
+            } else {
+                None
+            };
             // 【APC6 任务1.1】关键对齐：把 issued_at 对齐为 max(server_time, revoked_before)，
             // 再把 status.revoked_before 记为本机的 baseline_revoked_before。
             // 这样下次 is_new_revocation 只有在 revoked_before 严格大于基线时
@@ -1912,6 +1925,14 @@ pub async fn verify_remote(
                 s.included_major.or(cache.entitlement.included_major),
             );
             // 保留 app_control 下发的买断版本范围判定，避免 /license/status 覆盖清空
+            ent.purchased_version = if ent.plan.as_deref() == Some("team") && !ent.alpha {
+                s.purchased_version
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| cache.entitlement.purchased_version.clone())
+            } else {
+                None
+            };
             ent.version_in_scope = cache.entitlement.version_in_scope;
             ent.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
             let mut new_baseline = cache.baseline_revoked_before;
@@ -2203,6 +2224,11 @@ pub async fn refresh_token(
                 .or(data.included_major)
                 .or(cache.entitlement.included_major),
         );
+        mapped.purchased_version = if mapped.plan.as_deref() == Some("team") && !mapped.alpha {
+            cache.entitlement.purchased_version.clone()
+        } else {
+            None
+        };
         mapped.version_in_scope = cache.entitlement.version_in_scope;
         mapped.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
         mapped
@@ -2282,6 +2308,11 @@ pub async fn refresh_seats_only(
         ent.sync_available = s.sync_available && !is_alpha && !is_free;
         if is_team {
             ent.included_major = s.included_major.or(ent.included_major);
+            ent.purchased_version = s
+                .purchased_version
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .or(ent.purchased_version);
             ent.expires_at = None;
         } else if let Some(exp) = s.resolved_expires_at() {
             ent.expires_at = Some(exp);
@@ -2312,6 +2343,7 @@ pub(crate) fn sync_cache_from_runtime(data_dir: &Path, ent: &EntitlementStatus) 
     cache.entitlement.sync_available = ent.sync_available;
     cache.entitlement.alpha = ent.alpha;
     cache.entitlement.included_major = ent.included_major;
+    cache.entitlement.purchased_version = ent.purchased_version.clone();
     cache.entitlement.version_in_scope = ent.version_in_scope;
     cache.entitlement.buyout_out_of_scope = ent.buyout_out_of_scope;
     cache.entitlement.last_verified_at = ent.last_verified_at;
@@ -2723,6 +2755,14 @@ async fn recheck_online_inner(
         s.alpha,
         s.included_major.or(cache.entitlement.included_major),
     );
+    ent.purchased_version = if ent.plan.as_deref() == Some("team") && !ent.alpha {
+        s.purchased_version
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| cache.entitlement.purchased_version.clone())
+    } else {
+        None
+    };
     ent.version_in_scope = cache.entitlement.version_in_scope;
     ent.buyout_out_of_scope = cache.entitlement.buyout_out_of_scope;
     let mut new_baseline = cache.baseline_revoked_before;
@@ -2784,6 +2824,7 @@ mod tests {
             sync_available: false,
             alpha: false,
             included_major: None,
+            purchased_version: None,
             version_in_scope: None,
             buyout_out_of_scope: false,
         }

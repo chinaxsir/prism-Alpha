@@ -804,6 +804,59 @@ function VersionCenterCard({
         </div>
       </div>
 
+      {/* 买断版跨大版本提示：小版本更新自动封顶在授权范围内，新大版本透明告知不诱导覆盖 */}
+      {policy?.buyoutUpgrade?.available && (
+        <div className="mt-3 rounded-xl border border-amber-500/25 bg-amber-500/8 p-3 text-left text-xs">
+          <div className="flex items-center justify-between gap-2 font-medium text-amber-700 dark:text-amber-300">
+            <span>
+              {t("appControl.buyoutMajorTitle", {
+                ver: formatVersionTag(policy.buyoutUpgrade.latestVersion),
+              })}
+            </span>
+            <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-mono">
+              {policy.buyoutUpgrade.includedMajor}.x
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-text-secondary">
+            {t("appControl.buyoutMajorDesc", {
+              included: policy.buyoutUpgrade.includedMajor,
+              latest: policy.buyoutUpgrade.latestMajor,
+            })}
+          </p>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const url = policy.buyoutUpgrade?.upgradeUrl || "https://prism.sarl/dashboard/subscribe?upgrade=major";
+                openExternalUrl(url).catch(() => void navigator.clipboard?.writeText(url));
+              }}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-accent px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-accent-hover transition-colors"
+            >
+              <ArrowUpCircle size={12} />
+              <span>{t("appControl.buyoutUpgradeBtn")}</span>
+            </button>
+            {policy.buyoutUpgrade.inScopeDownloadUrl && (
+              <button
+                type="button"
+                onClick={() => {
+                  const url = policy.buyoutUpgrade?.inScopeDownloadUrl;
+                  if (!url) return;
+                  openExternalUrl(url).catch(() => void navigator.clipboard?.writeText(url));
+                }}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-card px-2.5 py-1.5 text-[11px] font-medium text-text hover:bg-surface-hover transition-colors"
+              >
+                <Download size={12} />
+                <span>
+                  {t("appControl.buyoutFallbackBtn", {
+                    major: policy.buyoutUpgrade.includedMajor,
+                  })}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* 操作区 */}
       <div className="mt-5 grid grid-cols-2 gap-2">
         <button

@@ -13,10 +13,12 @@ import {
   getRuntimeSnapshot,
   saveCustomRules,
 } from "@/api/ipc";
+import AppBrandAvatar from "@/components/AppBrandAvatar";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
 import { isIpLiteral, useCoreStore } from "@/stores/core";
 import { useProStore } from "@/stores/pro";
+import { resolveAppBrand } from "@/utils/appBrand";
 import { extractRootDomain, isIpHost } from "@/utils/domain";
 import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatBytes } from "@/utils/format";
@@ -223,7 +225,7 @@ export default function Analytics() {
       </div>
 
       {/* 【APP51 任务3】分流占比堆叠条（唯一的分流视图，三色三行） */}
-      <div className="bg-surface-card rounded-xl p-5 shadow-md">
+      <div className="prism-card card-sheen rounded-2xl p-5">
         <h2 className="text-[17px] font-bold tracking-tight mb-4 flex items-center gap-2">
           <PieChart size={17} className="text-surge-green" />
           {t("analytics.shareTitle")}
@@ -270,17 +272,18 @@ export default function Analytics() {
           rows={filteredHostTop}
           empty={t("analytics.emptyConnections")}
           mapLabel={mapKey}
+          showBrandIcons
           toolbar={
             <input
               value={hostQuery}
               onChange={(e) => setHostQuery(e.target.value)}
               placeholder={t("analytics.searchPlaceholder")}
-              className="w-full rounded-lg bg-background border border-border px-2.5 py-1.5 text-xs text-text placeholder:text-text-muted focus:border-accent focus:outline-none"
+              className="w-full rounded-xl bg-surface-elevated/80 border border-border px-3 py-2 text-xs text-text placeholder:text-gray-500 focus:border-accent focus:outline-none transition-colors"
             />
           }
           onAddRule={proUnlocked ? (k) => setRuleHost(k) : undefined}
           headerExtra={
-            <div className="inline-flex rounded-lg bg-background p-0.5 border border-border text-[11px]">
+            <div className="inline-flex rounded-xl bg-surface-elevated p-0.5 border border-border text-[11px]">
               <button
                 type="button"
                 onClick={() => setHostDisplayMode("domain")}
@@ -310,7 +313,7 @@ export default function Analytics() {
 
       {/* 规则统计 */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        <div className="bg-surface-card rounded-xl p-5 shadow-md">
+        <div className="prism-card card-sheen rounded-2xl p-5">
           <h2 className="text-[17px] font-bold tracking-tight mb-4 flex items-center gap-2">
             <ListFilter size={17} className="text-surge-blue" />
             {t("analytics.ruleTypesTitle")}
@@ -407,6 +410,7 @@ function AggCard({
   headerExtra,
   toolbar,
   mapLabel,
+  showBrandIcons,
   onAddRule,
 }: {
   icon: React.ReactNode;
@@ -416,12 +420,13 @@ function AggCard({
   headerExtra?: React.ReactNode;
   toolbar?: React.ReactNode;
   mapLabel?: (key: string) => string;
+  showBrandIcons?: boolean;
   onAddRule?: (host: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, resolved } = useTranslation();
   const max = rows.reduce((m, [, a]) => Math.max(m, a.down + a.up), 1);
   return (
-    <div className="card-sheen bg-surface-card rounded-xl p-5 shadow-md">
+    <div className="prism-card card-sheen rounded-2xl p-5">
       <div className="mb-4 flex items-center justify-between gap-3">
         <h2 className="text-[17px] font-bold tracking-tight flex items-center gap-2">
           {icon}
@@ -429,46 +434,63 @@ function AggCard({
         </h2>
         {headerExtra}
       </div>
-      {toolbar ? <div className="mb-3">{toolbar}</div> : null}
+      {toolbar ? <div className="mb-3.5">{toolbar}</div> : null}
       {rows.length === 0 ? (
         <div className="py-6 text-center text-sm text-gray-500">{empty}</div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {rows.map(([key, a, sub]) => {
             const total = a.down + a.up;
             const pct = Math.max((total / max) * 100, 2);
             const label = mapLabel ? mapLabel(key) : key;
+            const brand = showBrandIcons
+              ? resolveAppBrand({
+                  host: isIpLiteral(key) && sub ? sub : key,
+                  destinationIP: isIpLiteral(key) ? key : sub,
+                })
+              : null;
             return (
-              <div key={key}>
-                <div className="mb-1 flex items-center justify-between gap-2 text-xs">
-                  <span className="min-w-0 truncate text-gray-300" title={label}>
-                    {label}
-                    {sub ? (
-                      <span className="ml-2 text-[11px] text-gray-500">{sub}</span>
-                    ) : null}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="pl-1 text-gray-500 font-mono tabular-nums">
-                      {t("analytics.hitsCount", { count: a.count })} · {formatBytes(total)}
+              <div key={key} className="flex items-center gap-2.5">
+                {brand && <AppBrandAvatar brand={brand} size="sm" />}
+                <div className="min-w-0 flex-1">
+                  <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+                    <span className="min-w-0 truncate text-gray-200 font-medium" title={label}>
+                      {brand?.recognized
+                        ? `${resolved === "zh" ? brand.nameZh : brand.nameEn}`
+                        : label}
+                      {brand?.recognized && label !== brand.nameEn && label !== brand.nameZh ? (
+                        <span className="ml-1.5 font-mono text-[11px] font-normal text-gray-500">
+                          {label}
+                        </span>
+                      ) : sub ? (
+                        <span className="ml-1.5 font-mono text-[11px] font-normal text-gray-500">
+                          {sub}
+                        </span>
+                      ) : null}
                     </span>
-                    {onAddRule ? (
-                      <button
-                        type="button"
-                        onClick={() => onAddRule(key)}
-                        title={t("analytics.addRule")}
-                        className="flex items-center gap-0.5 rounded-md border border-border px-1.5 py-0.5 text-[10px] text-text-muted transition-colors hover:border-accent hover:text-accent"
-                      >
-                        <Plus size={10} />
-                        {t("analytics.addRule")}
-                      </button>
-                    ) : null}
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="pl-1 text-gray-500 font-mono text-[11px] tabular-nums">
+                        {t("analytics.hitsCount", { count: a.count })} · {formatBytes(total)}
+                      </span>
+                      {onAddRule ? (
+                        <button
+                          type="button"
+                          onClick={() => onAddRule(key)}
+                          title={t("analytics.addRule")}
+                          className="pressable inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-border bg-surface-elevated/60 px-2 py-0.5 text-[10px] font-medium text-text-muted transition-colors hover:border-accent hover:text-accent"
+                        >
+                          <Plus size={10} />
+                          {t("analytics.addRule")}
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-                <div className="relative h-1.5 rounded-full bg-glass overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-accent/55 via-accent/80 to-accent transition-[width] duration-500 ease-out"
-                    style={{ width: `${pct}%` }}
-                  />
+                  <div className="relative h-1.5 rounded-full bg-surface-elevated overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-accent/60 via-accent/85 to-accent transition-[width] duration-500 ease-out"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
                 </div>
               </div>
             );
