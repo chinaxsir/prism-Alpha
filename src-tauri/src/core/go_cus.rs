@@ -1729,7 +1729,9 @@ async fn handle_sidecar_conn(
             .map_err(|e| format!("边车上游连接失败 {host}:{port}: {e}"))?;
         let _ = upstream.set_nodelay(true);
         let _ = write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        let _ =
+            tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut upstream, 65_536, 65_536)
+                .await;
         return Ok(());
     }
 
@@ -1925,7 +1927,8 @@ async fn raw_forward<S: AsyncRead + AsyncWrite + Unpin + Send>(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
+    let _ =
+        tokio::io::copy_bidirectional_with_sizes(stream, &mut upstream, 65_536, 65_536).await;
     Ok(())
 }
 

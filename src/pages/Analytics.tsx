@@ -214,7 +214,7 @@ export default function Analytics() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 max-w-full space-y-6">
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-[22px] font-bold tracking-tight">{t("analytics.title")}</h1>
         <div className="flex items-center gap-3">
@@ -283,13 +283,21 @@ export default function Analytics() {
           }
           onAddRule={proUnlocked ? (k) => setRuleHost(k) : undefined}
           headerExtra={
-            <div className="inline-flex rounded-xl bg-surface-elevated p-0.5 border border-border text-[11px]">
+            <div className="relative grid shrink-0 grid-cols-2 rounded-xl bg-surface-elevated p-0.5 border border-border text-[11px] select-none">
+              <span
+                aria-hidden="true"
+                className="seg-thumb pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 rounded-lg bg-accent shadow-sm"
+                style={{
+                  width: "calc((100% - 4px) / 2)",
+                  transform: `translate3d(${hostDisplayMode === "ip" ? "100%" : "0%"}, 0, 0)`,
+                }}
+              />
               <button
                 type="button"
                 onClick={() => setHostDisplayMode("domain")}
-                className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
+                className={`relative z-10 whitespace-nowrap px-2.5 py-0.5 rounded-lg font-medium transition-colors duration-200 ${
                   hostDisplayMode === "domain"
-                    ? "bg-accent text-white"
+                    ? "text-white"
                     : "text-text-muted hover:text-text"
                 }`}
               >
@@ -298,9 +306,9 @@ export default function Analytics() {
               <button
                 type="button"
                 onClick={() => setHostDisplayMode("ip")}
-                className={`px-2 py-0.5 rounded-md font-medium transition-colors ${
+                className={`relative z-10 whitespace-nowrap px-2.5 py-0.5 rounded-lg font-medium transition-colors duration-200 ${
                   hostDisplayMode === "ip"
-                    ? "bg-accent text-white"
+                    ? "text-white"
                     : "text-text-muted hover:text-text"
                 }`}
               >
@@ -349,11 +357,11 @@ export default function Analytics() {
         proUnlocked &&
         createPortal(
           <div
-            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4"
+            className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center bg-black/50 backdrop-blur-sm"
             onClick={() => setRuleHost(null)}
           >
             <div
-              className="w-full max-w-xs rounded-xl border border-border bg-surface-card p-4 shadow-xl"
+              className="animate-modal-in max-h-full w-full max-w-xs overflow-y-auto scroll-touch rounded-2xl border border-border bg-surface-card p-4 shadow-xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-3 text-sm font-medium">

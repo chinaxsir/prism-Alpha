@@ -6212,6 +6212,15 @@ pub async fn get_runtime_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    // WS `/traffic` 与 `/connections` 均新鲜且状态已在 Running 时，直接复用内存快照，
+    // 跳过重复的回环 HTTP GET `/connections` 拉取与二次 JSON 反序列化；断流/iOS NE 自动走下方 HTTP 兜底。
+    if *state.status.read() == CoreStatus::Running
+        && state.has_fresh_ws_traffic(std::time::Duration::from_secs(2))
+        && state.has_fresh_ws_connections(std::time::Duration::from_millis(1800))
+    {
+        return Ok(state.runtime_snapshot());
+    }
+
     let due_speed =
         now_ms.saturating_sub(LAST_FETCH_MS.load(std::sync::atomic::Ordering::Relaxed)) >= 1000;
     let due_analytics =

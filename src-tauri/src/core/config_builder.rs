@@ -2404,6 +2404,7 @@ pub fn build(
         "tag": MIXED_TAG,
         "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
         "listen_port": settings.mixed_port,
+        "reuse_addr": true,
         // 【APP39 任务3】mixed-in 开启非改写式被动嗅探：让经本地混合端口
         // 进入的连接也能在 metadata.host 中得到真实域名（分析页
         // 「域名/IP」切换所需）；sniff_override_destination=false

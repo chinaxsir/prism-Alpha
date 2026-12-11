@@ -854,7 +854,7 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
       <div
         className={clsx(
           "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
-          inline ? "w-full flex-1 min-h-0" : "max-h-[82vh] w-full max-w-md",
+          inline ? "w-full flex-1 min-h-0" : "animate-modal-in max-h-[min(84dvh,100%)] w-full max-w-md shadow-2xl",
         )}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1520,7 +1520,7 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
 
   const modalNode = (
     <div
-      className="pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
+      className="modal-overlay pointer-events-auto fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={handleForceClose}
     >
       {panelNode}

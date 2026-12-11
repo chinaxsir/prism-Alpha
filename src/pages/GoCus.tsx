@@ -1483,7 +1483,7 @@ export default function GoCus() {
         </div>
 
         {/* 子标签栏（带数量胶囊，平滑横滑防拥挤） */}
-        <div className="no-scrollbar flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border/80 bg-surface-elevated p-1 box-border">
+        <div className="no-scrollbar scroll-x-strip flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border/80 bg-surface-elevated p-1 box-border">
           {SUB_TABS.map((tabItem) => {
             const cnt = tabCount(tabItem.key);
             const active = subTab === tabItem.key;
@@ -2093,7 +2093,7 @@ export default function GoCus() {
                     {t("proxies.goCus.noHosts")}
                   </p>
                 ) : (
-                  <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                  <div className="scroll-touch max-h-56 space-y-1.5 overflow-y-auto pr-1">
                     {hostEntries.map((h, idx) => (
                       <div
                         key={`${h.moduleId}-${h.domain}-${idx}`}
@@ -2269,7 +2269,7 @@ export default function GoCus() {
                 {t("proxies.goCus.noSearchMatch")}
               </p>
             ) : (
-              <div className="mt-2 max-h-[28rem] w-full min-w-0 space-y-1.5 overflow-y-auto pr-1">
+              <div className="scroll-touch mt-2 max-h-[28rem] w-full min-w-0 space-y-1.5 overflow-y-auto pr-1">
                 {filteredRewrites.map((r, i) => (
                   <div
                     key={`${r.moduleId}-${r.ruleIndex}-${i}`}
@@ -2631,7 +2631,7 @@ export default function GoCus() {
                 {t("proxies.goCus.noSearchMatch")}
               </p>
             ) : (
-              <div className="mt-2 max-h-[28rem] w-full min-w-0 space-y-1.5 overflow-y-auto pr-1">
+              <div className="scroll-touch mt-2 max-h-[28rem] w-full min-w-0 space-y-1.5 overflow-y-auto pr-1">
                 {filteredScripts.map((s, i) => (
                   <div
                     key={`${s.moduleId}-${s.scriptPath}-${i}`}

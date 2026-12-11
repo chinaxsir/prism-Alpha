@@ -304,7 +304,8 @@ pub fn session_bytes(data_dir: &Path) -> u64 {
 /// 增量 >= 256 KiB / 间隔 >= 15s」节流，将每秒 2 次闪存读写压缩 ~98%，
 /// 停止/归档会话仍由 archive_session 立即落盘，绝不丢数据。
 pub fn set_current_session(data_dir: &Path, bytes: u64) -> anyhow::Result<()> {
-    const FLUSH_DELTA_BYTES: u64 = 256 * 1024;
+    const FLUSH_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+    const MIN_FLUSH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
     const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
     const MIN_SOFT_RESTART_PREV: u64 = 4096;
 
@@ -368,9 +369,10 @@ pub fn set_current_session(data_dir: &Path, bytes: u64) -> anyhow::Result<()> {
         }
         let cur = entry.stats.current_session_bytes;
         let delta = cur.abs_diff(entry.last_flushed_bytes);
+        let elapsed = entry.last_flush_at.elapsed();
         if force_flush
-            || delta >= FLUSH_DELTA_BYTES
-            || entry.last_flush_at.elapsed() >= FLUSH_INTERVAL
+            || (delta >= FLUSH_DELTA_BYTES && elapsed >= MIN_FLUSH_COOLDOWN)
+            || elapsed >= FLUSH_INTERVAL
         {
             entry.last_flush_at = std::time::Instant::now();
             entry.last_flushed_bytes = cur;

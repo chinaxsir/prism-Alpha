@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation, useNavigate } from "react-router-dom";
 import {
   AppControlBanner,
   AppControlModal,
@@ -68,7 +68,14 @@ import { shouldAutoPromptOnLaunch } from "@/utils/versionPolicy";
 export default function App() {
   const { t, resolved: lang } = useTranslation();
   const navigate = useNavigate();
+  const location = useLocation();
+  const mainRef = useRef<HTMLElement | null>(null);
   const desktop = isDesktop();
+
+  // 切页重置主滚动区顶部位置，避免从长列表页切到新页时停在中段
+  useEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [location.pathname]);
   const initPro = useProStore((s) => s.init);
 
   // 窗口尺寸变化监听（移动端安全区适配）
@@ -413,7 +420,6 @@ export default function App() {
           const next = act.split(":")[1] as OutboundMode;
           await setOutboundMode(next);
           store.setOutboundMode(next);
-          toast.success(t("toast.outboundSwitched"));
         }
       } catch (e) {
         toast.error(sanitizeUiErrorText(e, lang));
@@ -707,7 +713,10 @@ export default function App() {
   }, [desktop, navigate, lang]);
 
   return (
-    <div className="flex flex-col h-screen bg-surface text-gray-200 overflow-hidden">
+    <div
+      className="flex flex-col h-screen w-full max-w-full bg-surface text-gray-200 overflow-hidden"
+      style={{ height: "100dvh" }}
+    >
       <TitleBar />
       {/* 移动端顶部状态栏独立安全区（ipa-8）：占位条固定不滚动，页面标题
           不会与系统时间/信号栏重叠，滚动时内容也不会穿透到状态栏下方 */}
@@ -717,19 +726,31 @@ export default function App() {
           style={{ height: "max(env(safe-area-inset-top, 0px), 48px)" }}
         />
       )}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
         <Sidebar />
         <main
+          ref={mainRef}
           className={
             isDesktop()
-              ? "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
-              : "w-full max-w-full flex-1 flex flex-col min-h-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+              ? "scroll-touch w-full max-w-full flex-1 flex flex-col min-h-0 min-w-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
+              : "scroll-touch w-full max-w-full flex-1 flex flex-col min-h-0 min-w-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4.25rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
           }
         >
           {/* APP-5 任务1：全局常驻横幅已移除。到期/解绑提示仅在激活 Pro 弹窗
               与设置 → PRISM PRO 激活区内展示，平时界面保持清爽；仅在命中版本宽限期
               或优雅退场待升级时展示单行非阻塞商业提示条。 */}
           <AppControlBanner />
+          <div
+            key={location.pathname}
+            className={`animate-view-in flex flex-1 flex-col min-w-0 max-w-full ${
+              location.pathname === "/settings" ||
+              location.pathname === "/go-lan" ||
+              location.pathname === "/logs" ||
+              location.pathname === "/go-aim"
+                ? "min-h-0"
+                : ""
+            }`}
+          >
           <Suspense fallback={<div className="flex-1" />}>
             <Routes>
               <Route path="/" element={<Navigate to="/dashboard" replace />} />
@@ -788,6 +809,7 @@ export default function App() {
               <Route path="/settings" element={<Settings />} />
             </Routes>
           </Suspense>
+          </div>
         </main>
       </div>
       <BottomNav />

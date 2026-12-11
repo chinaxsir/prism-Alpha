@@ -277,11 +277,11 @@ export function ActivateProModal({
 
   const modal = (
     <div
-      className="fixed inset-0 z-[999] flex items-center justify-center bg-black/60 p-4"
+      className="modal-overlay fixed inset-0 z-[999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={dismiss}
     >
       <div
-        className="max-h-[90vh] w-full max-w-sm space-y-5 overflow-y-auto rounded-xl bg-surface-card p-6"
+        className="animate-modal-in scroll-touch max-h-full w-full max-w-sm space-y-5 overflow-y-auto rounded-2xl border border-border bg-surface-card p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {activated ? (

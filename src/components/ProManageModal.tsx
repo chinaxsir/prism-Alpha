@@ -234,11 +234,11 @@ export default function ProManageModal({ open, onClose }: Props) {
 
   const modalNode = (
     <div
-      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 p-4"
+      className="modal-overlay fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-surface-card"
+        className="animate-modal-in scroll-touch max-h-full w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-surface-card shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 标题栏：左侧标题，右侧状态点 + 关闭 */}

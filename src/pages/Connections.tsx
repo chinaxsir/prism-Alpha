@@ -121,7 +121,8 @@ export default function Connections() {
   const hiddenRef = useRef<Set<string>>(new Set());
   const terminatedRef = useRef<Set<string>>(new Set());
   const snapBusyRef = useRef(false);
-  const [tick, forceTick] = useState(0);
+  const [listRev, bumpListRev] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const appVisible = useAppVisible();
 
@@ -138,16 +139,16 @@ export default function Connections() {
       });
   }, [appVisible, coreStatus, paused, proUnlocked]);
 
-  // 前台每秒刷新持续时长；后台完全静止零功耗
+  // 前台每秒仅更新时钟读数，绝不触发全量品牌识别与连接筛选重算（滑动更跟手）
   useEffect(() => {
     if (!appVisible || paused) return;
-    forceTick((n) => n + 1);
-    const timer = setInterval(() => forceTick((n) => n + 1), 1000);
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [appVisible, paused]);
 
   const enriched = useMemo(() => {
-    void tick;
+    void listRev;
     const source = paused ? frozenRef.current : connections;
     return source
       .filter((c) => !hiddenRef.current.has(c.id))
@@ -168,7 +169,7 @@ export default function Connections() {
         const bytes = (conn.upload || 0) + (conn.download || 0);
         return { conn, state, procLabel, brand, displayName, category, chain, network, bytes };
       });
-  }, [connections, paused, isZh, tick]);
+  }, [connections, paused, isZh, listRev]);
 
   const counts = useMemo(() => {
     const c = { all: 0, active: 0, connecting: 0, rejected: 0, closed: 0, tcp: 0, udp: 0 };
@@ -230,7 +231,7 @@ export default function Connections() {
 
   const fmtDuration = (start?: string) => {
     if (!start) return "—";
-    const ms = Date.now() - new Date(start).getTime();
+    const ms = nowMs - new Date(start).getTime();
     if (!Number.isFinite(ms) || ms < 0) return "0:00";
     const s = Math.floor(ms / 1000);
     const h = Math.floor(s / 3600);
@@ -260,7 +261,7 @@ export default function Connections() {
     frozenRef.current = [];
     setExpandedId(null);
     setPaused(false);
-    forceTick((n) => n + 1);
+    bumpListRev((n) => n + 1);
   };
 
   const handleClose = async (id: string) => {
@@ -269,7 +270,7 @@ export default function Connections() {
       // 保留在列表中并即时切换为「已终止」，用户可直观确认已断开
       terminatedRef.current.add(id);
       toast.success(t("proxies.conn.closedOne"));
-      forceTick((n) => n + 1);
+      bumpListRev((n) => n + 1);
     } catch (e) {
       console.error("close connection failed:", e);
       toast.error(sanitizeUiErrorText(e, resolved));
@@ -283,7 +284,7 @@ export default function Connections() {
       }
       await closeAllConnections();
       toast.success(t("proxies.conn.allClosed"));
-      forceTick((n) => n + 1);
+      bumpListRev((n) => n + 1);
     } catch (e) {
       console.error("close all connections failed:", e);
       toast.error(sanitizeUiErrorText(e, resolved));
@@ -334,7 +335,7 @@ export default function Connections() {
     : null;
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 max-w-full space-y-4">
       {/* 顶部实时遥测卡片 */}
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <TelemetryCard
@@ -457,7 +458,7 @@ export default function Connections() {
         </div>
 
         {/* 状态与协议胶囊筛选条 */}
-        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+        <div className="no-scrollbar scroll-x-strip flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {filterChips.map((chip) => {
             const selected = filter === chip.key;
             return (
@@ -742,11 +743,11 @@ export default function Connections() {
         ruleBrand &&
         createPortal(
           <div
-            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+            className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center bg-black/50 backdrop-blur-sm"
             onClick={() => setRuleTarget(null)}
           >
             <div
-              className="w-full max-w-sm rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
+              className="animate-modal-in max-h-full w-full max-w-sm overflow-y-auto scroll-touch rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-4 flex items-center gap-3">
@@ -873,7 +874,7 @@ function MetaCell({
   return (
     <div className="min-w-0">
       <div className="text-[10px] font-medium text-gray-500">{label}</div>
-      <div className={clsx("mt-0.5 truncate text-text", mono && "font-mono")} title={value}>
+      <div className={clsx("mt-0.5 break-all text-text leading-snug", mono && "font-mono")} title={value}>
         {value}
       </div>
     </div>

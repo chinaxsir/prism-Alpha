@@ -277,6 +277,10 @@ impl KernelHandle {
                     .arg(&config_path)
                     .env("ENABLE_DEPRECATED_GEOIP", "true")
                     .env("ENABLE_DEPRECATED_GEOSITE", "true")
+                    // 桌面端高吞吐转发 GC 调优（不作用于 iOS 50MB Jetsam / Android 移动端）：
+                    // 适度放宽触发比例降低大带宽场景下 GC 停顿与 CPU 抢占，同时锁定 512MiB 软上限。
+                    .env("GOGC", "200")
+                    .env("GOMEMLIMIT", "512MiB")
                     // 固定工作目录：sing-box 在此读写 geoip.db / geosite.db / cache.db
                     .current_dir(&config.work_dir)
                     .stdout(std::process::Stdio::piped())

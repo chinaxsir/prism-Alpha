@@ -342,7 +342,7 @@ export default function LogViewerModal({
       <div
         className={clsx(
           "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
-          inline ? "flex-1 min-h-0 w-full" : "max-h-[82vh] w-full max-w-2xl",
+          inline ? "flex-1 min-h-0 w-full" : "animate-modal-in max-h-[min(84dvh,100%)] w-full max-w-2xl shadow-2xl",
         )}
         onClick={(e) => e.stopPropagation()}
       >
@@ -603,7 +603,7 @@ export default function LogViewerModal({
 
   const modalNode = (
     <div
-      className="fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 backdrop-blur-sm p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
+      className="modal-overlay fixed inset-0 z-[999] flex touch-manipulation items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={closeModal}
     >
       {panelNode}

@@ -87,7 +87,9 @@ export default function Sidebar() {
   const upSpeed = useCoreStore((s) => s.upSpeed);
   const memoryBytes = useCoreStore((s) => s.memoryUsage);
   const selectedNode = useCoreStore((s) => s.settings.selectedNode ?? s.goAimStatus?.lockedNode ?? null);
-  const connections = useCoreStore((s) => s.connections);
+  const rawActiveConnCount = useCoreStore((s) =>
+    s.connections.reduce((n, c) => n + (c.active ? 1 : 0), 0),
+  );
   const goAimEnabled = useCoreStore((s) => Boolean(s.goAimStatus?.enabled));
   const goLanEnabled = useCoreStore((s) => Boolean(s.goLanSettings?.enabled));
   const goCusEnabled = useCoreStore((s) => Boolean(s.goCusSettings?.enabled));
@@ -139,7 +141,7 @@ export default function Sidebar() {
     );
   }
 
-  const activeConnCount = running ? connections.filter((c) => c.active).length : 0;
+  const activeConnCount = running ? rawActiveConnCount : 0;
   const tierLabel = isAlpha
     ? "Alpha"
     : proUnlocked
@@ -197,7 +199,7 @@ export default function Sidebar() {
       </div>
 
       {/* 4 组一级导航 */}
-      <nav className="flex-1 min-h-0 overflow-y-auto px-2.5 py-2.5 space-y-3.5">
+      <nav className="scroll-touch flex-1 min-h-0 overflow-y-auto px-2.5 py-2.5 space-y-3.5">
         {DESKTOP_GROUPS.map((group) => (
           <div key={group.titleKey} className="space-y-0.5">
             <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-text-muted/80">

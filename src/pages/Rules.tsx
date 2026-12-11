@@ -106,6 +106,7 @@ export default function Rules() {
   const [effectiveQuery, setEffectiveQuery] = useState("");
   const [effectiveBucket, setEffectiveBucket] = useState<PolicyBucket>("all");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_STEP);
+  const [expandedRuleIdx, setExpandedRuleIdx] = useState<number | null>(null);
 
   const payloadRef = useRef<HTMLInputElement>(null);
   const loadingRef = useRef(false);
@@ -268,7 +269,7 @@ export default function Rules() {
   const remainingCount = filteredEffectiveRules.length - displayedEffective.length;
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 max-w-full space-y-4">
       <ProGate feature={Feature.Rules}>
         {/* 规则概览指标条 */}
         <div className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
@@ -414,7 +415,7 @@ export default function Rules() {
               </div>
             )
           ) : (
-            <div className="mt-4 max-h-80 space-y-2 overflow-y-auto pr-0.5">
+            <div className="scroll-touch mt-4 max-h-80 space-y-2 overflow-y-auto pr-0.5">
               {custom.map((line, index) => {
                 const parts = line.split(",").map((s) => s.trim());
                 const rType = parts[0] ?? "";
@@ -549,7 +550,7 @@ export default function Rules() {
                   </button>
                 )}
               </div>
-              <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+              <div className="no-scrollbar scroll-x-strip flex items-center gap-1.5 overflow-x-auto">
                 {(
                   [
                     ["all", "proxies.rules.filterAll", bucketCounts.all],
@@ -596,16 +597,26 @@ export default function Rules() {
             </p>
           ) : (
             <>
-              <div className="mt-3.5 max-h-[28rem] space-y-1.5 overflow-y-auto pr-0.5">
+              <div className="scroll-touch mt-3.5 max-h-[28rem] space-y-1.5 overflow-y-auto pr-0.5">
                 {displayedEffective.map((rule, index) => {
                   const target = rule.proxy ?? rule.outbound ?? "—";
                   const brand = shouldShowBrandAvatar(rule.type, rule.payload)
                     ? resolveAppBrand({ host: cleanBrandPayload(rule.type, rule.payload) })
                     : null;
+                  const isExpanded = expandedRuleIdx === index;
                   return (
                     <div
                       key={`${rule.type}-${rule.payload}-${index}`}
-                      className="flex items-center justify-between gap-2.5 rounded-xl bg-surface-elevated/55 px-3 py-2 transition-colors hover:bg-surface-elevated"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setExpandedRuleIdx(isExpanded ? null : index)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setExpandedRuleIdx(isExpanded ? null : index);
+                        }
+                      }}
+                      className="flex cursor-pointer items-center justify-between gap-2.5 rounded-xl bg-surface-elevated/55 px-3 py-2 transition-colors hover:bg-surface-elevated"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2.5">
                         <span className="w-7 shrink-0 text-right font-mono text-[10px] text-gray-500 tabular-nums">
@@ -621,14 +632,21 @@ export default function Rules() {
                           >
                             {rule.type}
                           </span>
-                          <span className="block min-w-0 flex-1 truncate font-mono text-xs text-text" title={rule.payload}>
+                          <span
+                            className={clsx(
+                              "block min-w-0 flex-1 font-mono text-xs text-text",
+                              isExpanded ? "break-all whitespace-normal" : "truncate",
+                            )}
+                            title={rule.payload}
+                          >
                             {rule.payload || "*"}
                           </span>
                         </div>
                       </div>
                       <span
                         className={clsx(
-                          "max-w-[36%] shrink-0 truncate whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px] font-semibold",
+                          "max-w-[36%] shrink-0 whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px] font-semibold",
+                          isExpanded ? "max-w-[48%] break-all whitespace-normal text-right" : "truncate",
                           policyPillClass(target),
                         )}
                         title={target}
@@ -658,14 +676,14 @@ export default function Rules() {
       {pickerIndex != null &&
         createPortal(
           <div
-            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+            className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center bg-black/55 backdrop-blur-sm"
             onClick={() => {
               setPickerIndex(null);
               setPickerQuery("");
             }}
           >
             <div
-              className="flex max-h-[72vh] w-full max-w-sm flex-col rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
+              className="animate-modal-in flex max-h-[min(72dvh,100%)] w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-3.5 flex items-center gap-2.5">

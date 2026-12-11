@@ -364,12 +364,12 @@ export default function BackupMigrateModal({ open, onClose }: Props) {
 
   const modal = (
     <div
-      className="fixed inset-0 z-[95] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 pb-[calc(env(safe-area-inset-bottom,16px)+16px)]"
+      className="modal-overlay fixed inset-0 z-[95] flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
+        className="animate-modal-in flex max-h-[min(86dvh,100%)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
       >
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">

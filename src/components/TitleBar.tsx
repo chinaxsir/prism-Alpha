@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Globe,
@@ -43,9 +43,27 @@ export default function TitleBar() {
   const startedAtMs = useCoreStore((s) => s.startedAtMs);
   const uptimeSecs = useCoreStore((s) => s.uptimeSecs);
 
-  const [modeBusy, setModeBusy] = useState(false);
+  const modeSeqRef = useRef(0);
+  const settledModeRef = useRef<OutboundMode>(outboundMode);
+  const [animReady, setAnimReady] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
   const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setAnimReady(true));
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  useEffect(() => {
+    if (modeSeqRef.current === 0) {
+      settledModeRef.current = outboundMode;
+    }
+  }, [outboundMode]);
+
+  const activeModeIdx = Math.max(
+    0,
+    OUTBOUND_MODES.findIndex((m) => m.key === outboundMode),
+  );
 
   const running = status === "running";
   const starting = status === "starting" || status === "stopping";
@@ -83,21 +101,24 @@ export default function TitleBar() {
       : uptimeSecs;
 
   const switchOutbound = async (next: OutboundMode) => {
-    if (modeBusy || next === outboundMode) return;
-    const prev = outboundMode;
+    if (next === outboundMode) return;
+    const seq = ++modeSeqRef.current;
+    const rollbackTo = settledModeRef.current;
     useCoreStore.getState().setOutboundMode(next);
-    setModeBusy(true);
     try {
       await setOutboundMode(next);
+      if (seq === modeSeqRef.current) {
+        settledModeRef.current = next;
+      }
     } catch (e) {
-      useCoreStore.getState().setOutboundMode(prev);
-      toast.error(
-        t("toast.outboundFailed", {
-          error: translateBackendMessage(String(e), lang),
-        }),
-      );
-    } finally {
-      setModeBusy(false);
+      if (seq === modeSeqRef.current) {
+        useCoreStore.getState().setOutboundMode(rollbackTo);
+        toast.error(
+          t("toast.outboundFailed", {
+            error: translateBackendMessage(String(e), lang),
+          }),
+        );
+      }
     }
   };
 
@@ -155,27 +176,41 @@ export default function TitleBar() {
         </span>
       </div>
 
-      {/* 中央：全局紧凑出站模式分段器（规则 / 全局 / 直连，任意页面 1 秒切换） */}
+      {/* 中央：全局紧凑出站模式分段器（静默切换 + GPU 弹簧滑块，支持连续快切） */}
       <div
+        role="tablist"
+        aria-label="Outbound mode"
         onMouseDown={stopProp}
-        className="flex items-center rounded-xl border border-border/80 bg-surface-elevated p-0.5 shadow-inner"
+        className="relative grid grid-cols-3 rounded-xl border border-border/80 bg-surface-elevated p-0.5 shadow-inner"
       >
+        <span
+          aria-hidden="true"
+          className={clsx(
+            "pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 rounded-[9px] bg-accent shadow-sm",
+            animReady && "seg-thumb",
+          )}
+          style={{
+            width: "calc((100% - 4px) / 3)",
+            transform: `translate3d(${activeModeIdx * 100}%, 0, 0)`,
+          }}
+        />
         {OUTBOUND_MODES.map(({ key, labelKey, icon: Icon }) => {
           const active = outboundMode === key;
           return (
             <button
               key={key}
               type="button"
-              disabled={modeBusy}
+              role="tab"
+              aria-selected={active}
               onClick={() => void switchOutbound(key)}
               className={clsx(
-                "pressable flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[9px] px-3 py-1 text-xs font-semibold transition-all",
+                "relative z-10 flex min-w-[70px] shrink-0 whitespace-nowrap items-center justify-center gap-1.5 rounded-[9px] px-3 py-1 text-xs font-semibold transition-colors duration-200 active:scale-[0.97]",
                 active
-                  ? "bg-accent text-white shadow-sm"
+                  ? "text-white"
                   : "text-text-muted hover:text-text",
               )}
             >
-              <Icon size={12} />
+              <Icon size={12} className="shrink-0" />
               <span>{t(labelKey)}</span>
             </button>
           );

@@ -40,6 +40,16 @@ struct RawTrafficTick {
     down: u64,
 }
 
+/// 后台 `/connections` 轻量反序列化结构体：仅读取顶层累计字节，跳过整组连接数组零分配。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawConnectionsTotals {
+    #[serde(default)]
+    download_total: u64,
+    #[serde(default)]
+    upload_total: u64,
+}
+
 /// 活跃 / 近期连接池容量（超出时优先淘汰最旧的已关闭连接）
 const CONN_POOL_CAP: usize = 300;
 
@@ -191,6 +201,29 @@ fn spawn_stream(
                                 continue;
                             }
                             if !foreground && path != "/connections" {
+                                continue;
+                            }
+                            if path == "/connections" {
+                                if !foreground {
+                                    if let Ok(totals) =
+                                        serde_json::from_str::<RawConnectionsTotals>(&text)
+                                    {
+                                        apply_connections_background_totals(
+                                            &state,
+                                            totals.download_total,
+                                            totals.upload_total,
+                                        );
+                                        state.mark_ws_connections_fresh();
+                                    }
+                                } else if let Ok(value) =
+                                    serde_json::from_str::<serde_json::Value>(&text)
+                                {
+                                    apply_connections_update(&state, &value, true);
+                                    state.mark_ws_connections_fresh();
+                                }
+                                // 前端统一经节流后的 `get_runtime_snapshot` 拉取封顶快照，
+                                // 不再每秒把完整原始 `/connections` 大 JSON 广播进 WebView eval，
+                                // 彻底消除高并发转发期的前端 IPC 风暴与滑动掉帧。
                                 continue;
                             }
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -345,6 +378,25 @@ fn sanitize_process_name(raw_process: &str, raw_path: &str) -> String {
         .or_else(|| base.strip_suffix(".EXE"))
         .unwrap_or(base);
     stripped.chars().take(48).collect()
+}
+
+/// 后台 `/connections` 零连接数组解析路径：仅单调更新今日累计流量并校准软重启基线。
+fn apply_connections_background_totals(state: &AppState, download_total: u64, upload_total: u64) {
+    let session_total = download_total.saturating_add(upload_total);
+    if let Err(e) = super::store::set_current_session(&state.data_dir, session_total) {
+        tracing::debug!("更新当前会话流量失败: {e}");
+    }
+    *state.today_bytes_cache.write() = super::store::today_total_bytes(&state.data_dir);
+    let mut agg = state.analytics.write();
+    let prev_total = agg.last_total_down.saturating_add(agg.last_total_up);
+    if session_total > 0 && session_total < prev_total / 2 {
+        agg.last_total_down = download_total;
+        agg.last_total_up = upload_total;
+        agg.last_seen.clear();
+    } else if session_total >= prev_total {
+        agg.last_total_down = download_total;
+        agg.last_total_up = upload_total;
+    }
 }
 
 /// 【APP66 任务4.1】`get_runtime_snapshot` 每 450ms 主动同步一次当前

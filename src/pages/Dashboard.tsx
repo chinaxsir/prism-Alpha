@@ -265,7 +265,9 @@ export default function Dashboard() {
   const runMode = useCoreStore((s) => s.mode);
   const settings = useCoreStore((s) => s.settings);
   const memoryBytes = useCoreStore((s) => s.memoryUsage);
-  const connections = useCoreStore((s) => s.connections);
+  const rawActiveConns = useCoreStore((s) =>
+    s.connections.reduce((n, c) => n + (c.active ? 1 : 0), 0),
+  );
   const analytics = useCoreStore((s) => s.analytics);
 
   const [tunHelper, setTunHelper] = useState<MacOsTunHelperStatus | null>(null);
@@ -737,7 +739,7 @@ export default function Dashboard() {
 
   // ---- 桌面端（macOS）专属 12 栅格 Bento 指挥舱 ----
   if (desktop) {
-    const activeConnsCount = running ? connections.filter((c) => c.active).length : 0;
+    const activeConnsCount = running ? rawActiveConns : 0;
     const proxyBytes = analytics.proxyBytes ?? 0;
     const directBytes = analytics.directBytes ?? 0;
     const lanBytes = analytics.lanBytes ?? 0;
@@ -816,7 +818,7 @@ export default function Dashboard() {
     const helperReady = Boolean(tunHelper?.elevated || (tunHelper?.installed && tunHelper?.upToDate));
 
     return (
-      <div className="flex-1 flex flex-col gap-3.5 min-h-full pb-2">
+      <div className="flex-1 flex flex-col gap-3.5 min-h-full min-w-0 max-w-full pb-2">
         {/* 顶部轻量标题与快捷操作行（启停与出站模式已融合至顶部 TitleBar） */}
         <div className="flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -909,7 +911,7 @@ export default function Dashboard() {
         {/* 第一层：12 栅格核心指标 Bento 行（当前节点 5 + 接入与入站 4 + 会话与分流 3） */}
         <div className="grid grid-cols-12 gap-3.5 shrink-0">
           {/* 当前节点与解锁快览卡 */}
-          <div className="prism-card card-sheen col-span-5 rounded-2xl p-4 flex flex-col justify-between gap-3">
+          <div className="prism-card card-sheen col-span-5 min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
                 <Globe size={14} className="text-accent" />
@@ -966,7 +968,7 @@ export default function Dashboard() {
           </div>
 
           {/* 接入与本地入站卡 */}
-          <div className="prism-card card-sheen col-span-4 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen col-span-4 min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
                 {runMode === "tun" ? (
@@ -1037,7 +1039,7 @@ export default function Dashboard() {
           </div>
 
           {/* 会话流量与三色分流卡 */}
-          <div className="prism-card card-sheen col-span-3 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
+          <div className="prism-card card-sheen col-span-3 min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-2.5">
             <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-text-muted">
               <span className="flex items-center gap-1.5">
                 <Activity size={14} className="text-[#00C7BE]" />
@@ -1104,7 +1106,7 @@ export default function Dashboard() {
         {/* 第三层：Pro 三大商业引擎宽敞卡片（完整徽章、绝不截断、直达桌面独立工作区） */}
         <div className="grid grid-cols-3 gap-3.5 shrink-0">
           {/* Go Aim */}
-          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
+          <div className="prism-card card-sheen min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-emerald-500/12 text-surge-green shrink-0">
@@ -1153,7 +1155,7 @@ export default function Dashboard() {
           </div>
 
           {/* Go Lan */}
-          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
+          <div className="prism-card card-sheen min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-orange-500/12 text-surge-orange shrink-0">
@@ -1235,7 +1237,7 @@ export default function Dashboard() {
           </div>
 
           {/* Go Cus */}
-          <div className="prism-card card-sheen rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
+          <div className="prism-card card-sheen min-w-0 rounded-2xl p-4 flex flex-col justify-between gap-2.5 transition-colors hover:border-accent/30">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="p-1.5 rounded-lg bg-purple-500/12 text-surge-purple shrink-0">
@@ -1277,12 +1279,12 @@ export default function Dashboard() {
         {pickerOpen &&
           createPortal(
             <div
-              className="fixed inset-0 z-[90] flex items-center justify-center p-4"
+              className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center"
               onClick={() => setPickerOpen(false)}
             >
               <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
               <div
-                className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+                className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[min(70dvh,100%)] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="flex items-center justify-between px-5 py-3.5 border-b border-border">
@@ -1298,7 +1300,7 @@ export default function Dashboard() {
                     <X size={16} />
                   </button>
                 </div>
-                <div className="flex-1 overflow-y-auto p-2">
+                <div className="scroll-touch min-h-0 flex-1 overflow-y-auto p-2">
                   {sortedNodes.map((n) => {
                     const d = nodeDelay(n);
                     const selected = (currentNode || persistedNode) === n.name;
@@ -1346,7 +1348,7 @@ export default function Dashboard() {
     // 顶部标题/模式栏/A卡/B卡 shrink-0，波形卡 flex-1 吸收剩余高度，
     // 底部三联卡由 justify-between 推到底部导航栏上沿。
     // 移动端 gap-2.5 释放 10px 纵向余量，确保 6.1" iPhone/Android 单屏完整呈现双轨波形零裁剪。
-    <div className="flex-1 flex flex-col justify-between gap-2.5 md:gap-4 min-h-full pb-2 md:pb-3">
+    <div className="flex-1 flex flex-col justify-between gap-2.5 md:gap-4 min-h-full min-w-0 max-w-full pb-2 md:pb-3">
       {/* 第一层：标题 + 出站模式分段控制器 */}
       <h1 className="text-[22px] font-bold tracking-tight shrink-0 pt-1">{t("dashboard.title")}</h1>
       <div className="shrink-0">
@@ -1570,12 +1572,12 @@ export default function Dashboard() {
       {pickerOpen &&
         createPortal(
           <div
-            className="fixed inset-0 z-[90] flex items-center justify-center p-4"
+            className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center"
             onClick={() => setPickerOpen(false)}
           >
             <div className="absolute inset-0 bg-black/60" />
             <div
-              className="relative w-full max-w-md flex flex-col max-h-[70vh] rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+              className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[min(70dvh,100%)] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between px-5 py-4 border-b border-border">
@@ -1590,7 +1592,7 @@ export default function Dashboard() {
                   <X size={16} />
                 </button>
               </div>
-              <div className="flex-1 overflow-y-auto p-2">
+              <div className="scroll-touch min-h-0 flex-1 overflow-y-auto p-2">
                 {sortedNodes.map((n) => {
                   const d = nodeDelay(n);
                   const selected = (currentNode || persistedNode) === n.name;

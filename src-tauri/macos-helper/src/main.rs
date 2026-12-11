@@ -636,6 +636,9 @@ mod daemon {
             .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .env("ENABLE_DEPRECATED_GEOIP", "true")
             .env("ENABLE_DEPRECATED_GEOSITE", "true")
+            // 与桌面非特权模式对齐：降低 macOS TUN 高带宽转发期 GC 频率并约束内存软上限
+            .env("GOGC", "200")
+            .env("GOMEMLIMIT", "512MiB")
             .current_dir(&work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

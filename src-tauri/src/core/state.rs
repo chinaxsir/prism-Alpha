@@ -647,6 +647,10 @@ pub struct AppState {
     /// iOS 锁屏挂起期间 `Instant`（mach_absolute_time）会暂停推进，单独依赖 `Instant::elapsed()`
     /// 会在亮屏瞬间把早已断开的旧 WS 误判为「仍新鲜」，导致 HTTP 兜底跳过且波形卡死 0 B/s。
     pub last_ws_traffic_unix_ms: std::sync::atomic::AtomicU64,
+    /// 最近一次收到内核 WS `/connections` 帧的单调/墙钟时间：新鲜时 `get_runtime_snapshot`
+    /// 直接复用 WS 已写入的聚合与连接快照，避免每 1 秒重复发起 HTTP GET `/connections` 与二次解析。
+    pub last_ws_connections_at: Mutex<Option<Instant>>,
+    pub last_ws_connections_unix_ms: std::sync::atomic::AtomicU64,
     /// 【APP46 任务4.1 / APP51 任务2】/connections 顶层 downloadTotal/uploadTotal
     /// 差分基准：(采样时刻, 上次下行总量, 上次上行总量, 上次下行速率, 上次上行速率)。
     /// 每次前端拉 runtime_snapshot 时主动 GET /connections（1500ms 超时），
@@ -747,6 +751,8 @@ impl AppState {
             traffic_history: RwLock::new(VecDeque::new()),
             last_ws_traffic_at: Mutex::new(None),
             last_ws_traffic_unix_ms: std::sync::atomic::AtomicU64::new(0),
+            last_ws_connections_at: Mutex::new(None),
+            last_ws_connections_unix_ms: std::sync::atomic::AtomicU64::new(0),
             last_traffic_sample: Mutex::new(None),
             connections_live: RwLock::new(HashMap::new()),
             analytics: RwLock::new(AnalyticsAgg::default()),
@@ -860,6 +866,9 @@ impl AppState {
         *self.last_ws_traffic_at.lock() = None;
         self.last_ws_traffic_unix_ms
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        *self.last_ws_connections_at.lock() = None;
+        self.last_ws_connections_unix_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         *self.last_traffic_sample.lock() = None;
         self.connections_live.write().clear();
         let mut agg = self.analytics.write();
@@ -881,6 +890,32 @@ impl AppState {
         }
         let last_ms = self
             .last_ws_traffic_unix_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_ms == 0 {
+            return false;
+        }
+        unix_now_ms().saturating_sub(last_ms) <= max_age.as_millis() as u64
+    }
+
+    /// 标记 WS `/connections` 刚刚写入有效帧（单调时钟 + 墙钟双记）
+    pub fn mark_ws_connections_fresh(&self) {
+        *self.last_ws_connections_at.lock() = Some(Instant::now());
+        self.last_ws_connections_unix_ms
+            .store(unix_now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 内核 WS `/connections` 流在 `max_age` 内是否持续产出（双时钟校验，防 iOS 休眠冻结）
+    pub fn has_fresh_ws_connections(&self, max_age: std::time::Duration) -> bool {
+        let mono_ok = self
+            .last_ws_connections_at
+            .lock()
+            .map(|t| t.elapsed() <= max_age)
+            .unwrap_or(false);
+        if !mono_ok {
+            return false;
+        }
+        let last_ms = self
+            .last_ws_connections_unix_ms
             .load(std::sync::atomic::Ordering::Relaxed);
         if last_ms == 0 {
             return false;
@@ -941,12 +976,13 @@ impl AppState {
             .collect();
         drop(history);
 
-        // 活跃/近期连接快照：按保留序号降序（新连接在前），含已关闭项
+        // 活跃/近期连接快照：按保留序号降序（新连接在前），封顶 200 条避免高并发连接风暴拖慢 IPC 序列化
         let conns = self.connections_live.read();
         let mut conn_list: Vec<&ConnSnapshot> = conns.values().collect();
-        conn_list.sort_by(|a, b| b.seq.cmp(&a.seq));
+        conn_list.sort_unstable_by(|a, b| b.seq.cmp(&a.seq));
         let connections: Vec<serde_json::Value> = conn_list
-            .iter()
+            .into_iter()
+            .take(200)
             .map(|c| {
                 serde_json::json!({
                     "id": c.id,

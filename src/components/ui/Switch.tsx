@@ -37,7 +37,7 @@ export default function Switch({
     ? "fill 180ms ease, stroke 180ms ease"
     : "none";
   const thumbTransition = animReady
-    ? "x 180ms cubic-bezier(0.4, 0, 0.2, 1)"
+    ? "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)"
     : "none";
 
   return (
@@ -73,34 +73,40 @@ export default function Switch({
           strokeWidth="1"
           style={{ transition: trackTransition }}
         />
-        {/* 内部滑块：开启 x=23（23+18=41 <= 43），关闭 x=3 */}
-        <rect
-          x={checked ? 23 : 3}
-          y="3"
-          width="18"
-          height="18"
-          rx="5"
-          fill="#FFFFFF"
-          style={{ transition: thumbTransition }}
-        />
-        {/* 滑块中心状态图标：开启 ✓，关闭 − */}
-        {checked ? (
-          <path
-            d="M28.5 12.2L31 14.7L35.8 9.5"
-            stroke="#4F46E5"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        {/* 内部滑块与中心状态图标整体经 GPU translateX 联动平滑滑动 */}
+        <g
+          style={{
+            transform: checked ? "translateX(20px)" : "translateX(0px)",
+            transition: thumbTransition,
+            willChange: "transform",
+          }}
+        >
+          <rect
+            x="3"
+            y="3"
+            width="18"
+            height="18"
+            rx="5"
+            fill="#FFFFFF"
           />
-        ) : (
-          <path
-            d="M9 12H15"
-            stroke="#94A3B8"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        )}
+          {checked ? (
+            <path
+              d="M8.5 12.2L11 14.7L15.8 9.5"
+              stroke="#4F46E5"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : (
+            <path
+              d="M9 12H15"
+              stroke="#94A3B8"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+        </g>
       </svg>
     </button>
   );

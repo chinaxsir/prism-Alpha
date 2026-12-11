@@ -272,37 +272,81 @@ export default function Settings() {
       mainEl.scrollTop = 0;
     }
 
-    let lastTouchX: number | null = null;
+    let startX: number | null = null;
+    let startY: number | null = null;
     let lastTouchY: number | null = null;
+    let lockedAxis: "x" | "y" | null = null;
+    let isTouching = false;
+    let clampRaf: number | null = null;
 
-    const clampNow = () => {
-      const clamped = clampScrollTop(el.scrollTop, el.scrollHeight, el.clientHeight);
-      if (el.scrollTop !== clamped) {
-        el.scrollTop = clamped;
+    // 命中嵌套独立可滚动子容器（或输入控件）且其在当前方向仍有滚动余量时一律放行，避免卡死手势
+    const canNestedScroll = (target: EventTarget | null, deltaY: number): boolean => {
+      let node = target instanceof HTMLElement ? target : null;
+      while (node && node !== el) {
+        const tag = node.tagName;
+        if (tag === "TEXTAREA" || tag === "SELECT") return true;
+        if (tag === "INPUT" && (node as HTMLInputElement).type === "range") return true;
+        const style = window.getComputedStyle(node);
+        const oy = style.overflowY;
+        if ((oy === "auto" || oy === "scroll") && node.scrollHeight > node.clientHeight + 1) {
+          const atTop = node.scrollTop <= 0;
+          const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+          if ((deltaY > 0 && !atTop) || (deltaY < 0 && !atBottom)) {
+            return true;
+          }
+        }
+        node = node.parentElement;
       }
+      return false;
+    };
+
+    const scheduleClamp = () => {
+      // 触控拖拽期间绝不同步回写 scrollTop，避免打断 iOS WKWebView 合成器惯性滚动造成发僵
+      if (isTouching || clampRaf !== null) return;
+      clampRaf = requestAnimationFrame(() => {
+        clampRaf = null;
+        if (isTouching) return;
+        const clamped = clampScrollTop(el.scrollTop, el.scrollHeight, el.clientHeight);
+        if (Math.abs(el.scrollTop - clamped) > 0.5) {
+          el.scrollTop = clamped;
+        }
+      });
     };
 
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 1) {
-        lastTouchX = e.touches[0].clientX;
-        lastTouchY = e.touches[0].clientY;
+        isTouching = true;
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+        lastTouchY = startY;
+        lockedAxis = null;
       } else {
-        lastTouchX = null;
+        isTouching = false;
+        startX = null;
+        startY = null;
         lastTouchY = null;
+        lockedAxis = null;
       }
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || lastTouchX === null || lastTouchY === null) return;
+      if (e.touches.length !== 1 || startX === null || startY === null || lastTouchY === null) {
+        return;
+      }
       const curX = e.touches[0].clientX;
       const curY = e.touches[0].clientY;
-      const dx = curX - lastTouchX;
       const dy = curY - lastTouchY;
-      lastTouchX = curX;
       lastTouchY = curY;
 
-      // 水平手势（如系统边缘返回）一律放行，绝不干扰日常操作逻辑
-      if (Math.abs(dx) > Math.abs(dy)) return;
+      // 累计位移达到 6px 后再锁定主手势轴，防止单帧抖动误拦水平滑条或边缘返回手势
+      if (lockedAxis === null) {
+        const totalDx = Math.abs(curX - startX);
+        const totalDy = Math.abs(curY - startY);
+        if (totalDx < 6 && totalDy < 6) return;
+        lockedAxis = totalDx > totalDy ? "x" : "y";
+      }
+      if (lockedAxis === "x") return;
+      if (canNestedScroll(e.target, dy)) return;
 
       if (shouldPreventTouchOverscroll(el.scrollTop, el.scrollHeight, el.clientHeight, dy)) {
         if (e.cancelable) e.preventDefault();
@@ -310,18 +354,24 @@ export default function Settings() {
     };
 
     const onTouchEnd = () => {
-      lastTouchX = null;
+      isTouching = false;
+      startX = null;
+      startY = null;
       lastTouchY = null;
-      clampNow();
+      lockedAxis = null;
+      scheduleClamp();
     };
 
     const onWheel = (e: WheelEvent) => {
+      // 水平滚轮 / 触控板双指左右滑动一律放行
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (canNestedScroll(e.target, -e.deltaY)) return;
       if (shouldPreventWheelOverscroll(el.scrollTop, el.scrollHeight, el.clientHeight, e.deltaY)) {
         if (e.cancelable) e.preventDefault();
       }
     };
 
-    el.addEventListener("scroll", clampNow, { passive: true });
+    el.addEventListener("scroll", scheduleClamp, { passive: true });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd, { passive: true });
@@ -329,7 +379,8 @@ export default function Settings() {
     el.addEventListener("wheel", onWheel, { passive: false });
 
     return () => {
-      el.removeEventListener("scroll", clampNow);
+      if (clampRaf !== null) cancelAnimationFrame(clampRaf);
+      el.removeEventListener("scroll", scheduleClamp);
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
@@ -586,7 +637,7 @@ export default function Settings() {
     <>
       <div
         ref={scrollRef}
-        className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-none"
+        className="scroll-touch flex-1 min-h-0 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden overscroll-y-none"
       >
         <div className={clsx("space-y-5", desktop ? "max-w-4xl" : "max-w-3xl")}>
       <div className="flex items-center justify-between">
@@ -1310,23 +1361,48 @@ function Segmented({
   onChange: (v: string) => void;
   options: Array<{ value: string; label: string }>;
 }) {
+  const activeIdx = Math.max(
+    0,
+    options.findIndex((o) => o.value === value),
+  );
+  const count = Math.max(1, options.length);
+  const [animReady, setAnimReady] = useState(false);
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setAnimReady(true));
+    return () => cancelAnimationFrame(raf);
+  }, []);
   return (
-    <div className="flex items-center gap-0.5 rounded-xl border border-border/70 bg-surface-elevated p-0.5 text-xs">
-      {options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          onClick={() => onChange(o.value)}
-          className={clsx(
-            "pressable rounded-[9px] px-2.5 py-1 font-medium whitespace-nowrap transition-all",
-            value === o.value
-              ? "bg-accent text-white shadow-sm"
-              : "text-gray-400 hover:text-gray-200"
-          )}
-        >
-          {o.label}
-        </button>
-      ))}
+    <div
+      className="relative grid shrink-0 max-w-full rounded-xl border border-border/70 bg-surface-elevated p-0.5 text-xs select-none"
+      style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
+    >
+      <span
+        aria-hidden="true"
+        className={clsx(
+          "pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 rounded-[9px] bg-accent shadow-sm",
+          animReady && "seg-thumb",
+        )}
+        style={{
+          width: `calc((100% - 4px) / ${count})`,
+          transform: `translate3d(${activeIdx * 100}%, 0, 0)`,
+        }}
+      />
+      {options.map((o) => {
+        const active = value === o.value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            onClick={() => onChange(o.value)}
+            className={clsx(
+              "relative z-10 rounded-[9px] px-2.5 py-1 text-center font-medium whitespace-nowrap transition-colors duration-200",
+              active ? "text-white" : "text-gray-400 hover:text-gray-200",
+            )}
+          >
+            {o.label}
+          </button>
+        );
+      })}
     </div>
   );
 }

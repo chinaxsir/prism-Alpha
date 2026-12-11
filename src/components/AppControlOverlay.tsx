@@ -359,7 +359,7 @@ function UpdateCard({ policy, fallbackMessage, required, onClose }: UpdateCardPr
   };
 
   return (
-    <div className="relative w-full max-w-sm rounded-2xl border border-border bg-surface-card p-6 shadow-2xl">
+    <div className="animate-modal-in scroll-touch relative max-h-full w-full max-w-sm overflow-y-auto rounded-2xl border border-border bg-surface-card p-6 shadow-2xl">
       {!required && onClose && (
         <button
           type="button"
@@ -693,7 +693,7 @@ function VersionCenterCard({
   const isFailed = !rechecking && Boolean(recheckError);
 
   return (
-    <div className="relative w-full max-w-sm rounded-2xl border border-border bg-surface-card p-6 shadow-2xl">
+    <div className="animate-modal-in scroll-touch relative max-h-full w-full max-w-sm overflow-y-auto rounded-2xl border border-border bg-surface-card p-6 shadow-2xl">
       <button
         type="button"
         onClick={onClose}
@@ -971,7 +971,7 @@ export function AppControlModal() {
 
   return createPortal(
     <div
-      className={`fixed inset-x-0 bottom-0 ${desktopOffset} z-[100] flex items-center justify-center overflow-y-auto overscroll-contain bg-black/65 backdrop-blur-sm p-5`}
+      className={`modal-overlay fixed inset-x-0 bottom-0 ${desktopOffset} z-[100] flex items-center justify-center overflow-y-auto bg-black/65 backdrop-blur-sm`}
     >
       {controlBlock.reason === "version_blocked" ? (
         <UpdateCard
@@ -1069,7 +1069,7 @@ export function UpdateSheetModal() {
       onClick={(e) => {
         if (e.target === e.currentTarget) handleClose();
       }}
-      className={`fixed inset-x-0 bottom-0 ${desktopOffset} z-[95] flex items-center justify-center overflow-y-auto overscroll-contain bg-black/55 backdrop-blur-sm p-5`}
+      className={`modal-overlay fixed inset-x-0 bottom-0 ${desktopOffset} z-[95] flex items-center justify-center overflow-y-auto bg-black/55 backdrop-blur-sm`}
     >
       {showStatusCenter ? (
         <VersionCenterCard policy={effectivePolicy} onClose={handleClose} />

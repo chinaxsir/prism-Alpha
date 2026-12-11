@@ -140,11 +140,11 @@ function AimNodeDetailModal({
 
   const modal = (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4"
+      className="modal-overlay fixed inset-0 z-[90] flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-lg flex-col gap-2 overflow-y-auto rounded-2xl border border-border bg-surface-card p-4"
+        className="animate-modal-in scroll-touch flex max-h-[min(82dvh,100%)] w-full max-w-lg flex-col gap-2 overflow-y-auto rounded-2xl border border-border bg-surface-card p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2">

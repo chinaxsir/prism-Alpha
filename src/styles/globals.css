@@ -183,11 +183,80 @@ body,
 
   /* 按压反馈：移动端点击有轻微缩放，避免“点了没反应”的错觉 */
   .pressable {
-    transition: transform 0.12s ease, opacity 0.12s ease;
+    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
   }
   .pressable:active {
     transform: scale(0.97);
     opacity: 0.92;
+  }
+
+  /* 分段控制器 GPU 弹簧滑块（纯 transform 合成，零重排） */
+  .seg-thumb {
+    will-change: transform;
+    transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* 页面与子标签轻盈入场过渡（结束后不保留 transform 合成层，避免长列表占用额外显存） */
+  .animate-view-in {
+    animation: prism-view-in 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  /* 弹窗入场微缩放过渡 */
+  .animate-modal-in {
+    animation: prism-modal-in 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+
+  /* 原生惯性滚动与滚动链隔离，防止拉穿外层容器或触发卡死 */
+  .scroll-touch {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  .scroll-x-strip {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x pan-y;
+  }
+
+  /* 全站弹层统一安全区边界容器：严格锁定在动态可视视口（100dvh）内，绝不越界裁切 */
+  .modal-overlay {
+    overscroll-behavior: contain;
+    padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+  }
+}
+
+@keyframes prism-view-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes prism-modal-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seg-thumb,
+  .pressable {
+    transition-duration: 0.01ms !important;
+  }
+  .animate-view-in,
+  .animate-modal-in {
+    animation-duration: 0.01ms !important;
   }
 }
 
