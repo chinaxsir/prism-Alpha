@@ -428,7 +428,7 @@ export default function ProManageModal({ open, onClose }: Props) {
             </button>
           )}
         </div>
-        <div className="border-t border-border/60 px-5 py-2.5 text-center">
+        <div className="border-t border-border px-5 py-2.5 text-center">
           <button
             type="button"
             onClick={() => {

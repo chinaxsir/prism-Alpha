@@ -1087,8 +1087,8 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* 第二层：实时吞吐与 60s 双轨波形卡（弹性占满中间区域） */}
-        <div className="flex-1 flex flex-col min-h-[200px]">
+        {/* 第二层：实时吞吐与 60s 双轨波形卡（弹性占满中间区域，960×640 最小窗口下亦可单屏展示） */}
+        <div className="flex-1 flex flex-col min-h-[168px]">
           <TrafficWaveformCard
             down={smoothDown}
             up={smoothUp}
@@ -1129,7 +1129,7 @@ export default function Dashboard() {
               />
             </div>
             <div className="text-xs text-text-muted line-clamp-1">{aimDesc}</div>
-            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+            <div className="flex items-center justify-between pt-1 border-t border-border">
               {proUnlocked && aim?.enabled ? (
                 <button
                   type="button"
@@ -1201,7 +1201,7 @@ export default function Dashboard() {
                       {Math.min(100, Math.round((lanRelayQuota.usedBytes / lanRelayQuota.quotaBytes) * 100))}%
                     </span>
                   </div>
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-border/70">
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-border">
                     <div
                       className="h-full rounded-full bg-surge-orange/80 transition-all"
                       style={{
@@ -1212,7 +1212,7 @@ export default function Dashboard() {
                 </div>
               )}
             </div>
-            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+            <div className="flex items-center justify-between pt-1 border-t border-border">
               {proUnlocked && lan?.enabled ? (
                 <button
                   type="button"
@@ -1261,7 +1261,7 @@ export default function Dashboard() {
               />
             </div>
             <div className="text-xs text-text-muted line-clamp-1">{t("engine.goCus.desc")}</div>
-            <div className="flex items-center justify-between pt-1 border-t border-border/60">
+            <div className="flex items-center justify-between pt-1 border-t border-border">
               <span className="text-[11px] text-text-muted">Rewrite · MitM · JS</span>
               <button
                 type="button"
@@ -1284,7 +1284,7 @@ export default function Dashboard() {
             >
               <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px]" />
               <div
-                className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[min(70dvh,100%)] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+                className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[76%] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="flex items-center justify-between px-5 py-3.5 border-b border-border">
@@ -1348,15 +1348,15 @@ export default function Dashboard() {
     // 顶部标题/模式栏/A卡/B卡 shrink-0，波形卡 flex-1 吸收剩余高度，
     // 底部三联卡由 justify-between 推到底部导航栏上沿。
     // 移动端 gap-2.5 释放 10px 纵向余量，确保 6.1" iPhone/Android 单屏完整呈现双轨波形零裁剪。
-    <div className="flex-1 flex flex-col justify-between gap-2.5 md:gap-4 min-h-full min-w-0 max-w-full pb-2 md:pb-3">
+    <div className="flex-1 flex flex-col justify-between gap-1.5 md:gap-3.5 min-h-full min-w-0 max-w-full pb-0.5 md:pb-2">
       {/* 第一层：标题 + 出站模式分段控制器 */}
-      <h1 className="text-[22px] font-bold tracking-tight shrink-0 pt-1">{t("dashboard.title")}</h1>
+      <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight shrink-0">{t("dashboard.title")}</h1>
       <div className="shrink-0">
         <OutboundModeSwitch />
       </div>
 
-      {/* 【v0.4.18 任务3】卡片 A：移动端紧凑内边距 p-3，桌面端 md:p-4 */}
-      <div className="prism-card card-sheen rounded-2xl p-3.5 md:p-4 shrink-0">
+      {/* 【v0.4.18 任务3】卡片 A：移动端紧凑内边距，确保全系竖屏单屏无滚动展示 */}
+      <div className="prism-card card-sheen rounded-2xl px-3.5 py-2.5 md:p-4 shrink-0">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs text-gray-400">
@@ -1379,14 +1379,14 @@ export default function Dashboard() {
                     ? t("status.startFailed")
                     : t("status.disconnected")}
             </div>
-            <div className="mt-0.5 truncate text-2xl md:text-3xl font-bold font-mono tracking-tight tabular-nums text-gray-100">
+            <div className="mt-0.5 truncate text-xl leading-7 md:text-3xl font-bold font-mono tracking-tight tabular-nums text-gray-100">
               {running ? formatUptime(displayUptimeSecs) : "Prism"}
             </div>
           </div>
           <button
             onClick={toggle}
             disabled={status === "starting"}
-            className={`shrink-0 flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
+            className={`shrink-0 flex items-center gap-2 px-4 py-2 md:px-5 md:py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
               running
                 ? "bg-latency-bad/20 text-latency-bad hover:bg-latency-bad/30"
                 : "bg-accent text-white hover:bg-accent-hover"
@@ -1410,7 +1410,7 @@ export default function Dashboard() {
           onClick={nodes.length > 0 ? () => setPickerOpen(true) : undefined}
           disabled={nodes.length === 0}
           className={clsx(
-            "prism-card col-span-7 md:col-span-8 min-w-0 rounded-2xl p-3 md:p-4 text-left flex flex-col justify-between transition-all",
+            "prism-card col-span-7 md:col-span-8 min-w-0 rounded-2xl px-3 py-2 md:p-4 text-left flex flex-col justify-between transition-all",
             nodes.length > 0
               ? "cursor-pointer hover:border-accent/30 active:opacity-80"
               : "cursor-default"
@@ -1442,21 +1442,21 @@ export default function Dashboard() {
             )}
           </div>
           <div
-            className="mt-1 min-w-0 truncate text-sm md:text-base font-semibold text-text"
+            className="mt-0.5 md:mt-1 min-w-0 truncate text-sm md:text-base font-semibold text-text"
             title={displayNodeName}
           >
             {displayNodeName}
           </div>
         </button>
 
-        <div className="prism-card col-span-5 md:col-span-4 min-w-0 rounded-2xl p-3 md:p-4 flex flex-col justify-between">
+        <div className="prism-card col-span-5 md:col-span-4 min-w-0 rounded-2xl px-3 py-2 md:p-4 flex flex-col justify-between">
           <div className="flex items-center gap-1.5 min-w-0">
             <Activity size={14} className="shrink-0 text-[#00C7BE]" />
             <span className="text-xs font-medium text-text-muted whitespace-nowrap">
               {t("metric.todayTraffic")}
             </span>
           </div>
-          <div className="mt-1 min-w-0 truncate text-sm md:text-base font-bold font-mono tabular-nums text-text">
+          <div className="mt-0.5 md:mt-1 min-w-0 truncate text-sm md:text-base font-bold font-mono tabular-nums text-text">
             {formatBytes(todayBytes || 0)}
           </div>
         </div>
@@ -1487,7 +1487,7 @@ export default function Dashboard() {
       {/* 第三层：实时速率监控 + 双轨流量波形图大卡片
           【APC5】flex-1 flex-col 弹性吸收中部剩余高度；min-h 保底大于「指标头+内边距+画布最小高度」，
           彻底杜绝 .card-sheen overflow-hidden 在 iPhone/Android 小屏上切掉底部基线与上传波形 */}
-      <div className="flex-1 flex flex-col min-h-[180px] md:min-h-[220px]">
+      <div className="flex-1 flex flex-col min-h-[126px] md:min-h-[200px]">
         <TrafficWaveformCard
           down={smoothDown}
           up={smoothUp}
@@ -1504,7 +1504,7 @@ export default function Dashboard() {
 
       {/* 第四层：Go AIM / Go Lan / Go Cus Pro 引擎卡片
           移动端单列舒展，Mac 端等高三级列矩阵 */}
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 md:gap-3.5">
+      <div className="grid grid-cols-1 gap-1.5 md:grid-cols-3 md:gap-3.5 shrink-0">
         <EngineCard
           icon={<Crosshair size={16} className="text-surge-green" />}
           tone="text-surge-green"
@@ -1577,7 +1577,7 @@ export default function Dashboard() {
           >
             <div className="absolute inset-0 bg-black/60" />
             <div
-              className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[min(70dvh,100%)] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
+              className="animate-modal-in relative w-full max-w-md flex flex-col max-h-[76%] overflow-hidden rounded-2xl bg-surface-card border border-border-strong shadow-xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between px-5 py-4 border-b border-border">
@@ -1672,7 +1672,7 @@ function EngineCard({
 }) {
   return (
     <div
-      className={`prism-card card-sheen flex flex-col gap-1.5 py-2.5 px-3.5 md:p-4 rounded-2xl transition-all ${
+      className={`prism-card card-sheen flex flex-col gap-0.5 md:gap-1.5 py-2 px-3 md:p-4 rounded-2xl transition-all ${
         locked ? "select-none cursor-not-allowed" : "hover:border-accent/35"
       }`}
     >
@@ -1715,7 +1715,7 @@ function EngineCard({
 
       {/* 底行：唯一一行功能简介，字号紧凑 mt-1 消行高 */}
       <div
-        className="min-w-0 truncate text-[11px] md:text-xs text-text-muted mt-1"
+        className="min-w-0 truncate text-[11px] leading-tight md:text-xs text-text-muted md:mt-0.5"
         title={subtitle}
       >
         {subtitle}
@@ -1769,7 +1769,7 @@ function TrafficWaveformCard({
     const syncSize = () => {
       const rect = el.getBoundingClientRect();
       const nextW = Math.max(180, Math.round(rect.width));
-      const nextH = Math.max(72, Math.round(rect.height));
+      const nextH = Math.max(54, Math.round(rect.height));
       setCanvasSize((prev) =>
         Math.abs(prev.w - nextW) >= 2 || Math.abs(prev.h - nextH) >= 2
           ? { w: nextW, h: nextH }
@@ -1813,9 +1813,9 @@ function TrafficWaveformCard({
   const strokeWidth = desktop ? 2.15 : 2;
 
   return (
-    <div className="prism-card card-sheen flex-1 flex flex-col justify-between rounded-2xl p-3 md:p-4">
+    <div className="prism-card card-sheen flex-1 flex flex-col justify-between rounded-2xl p-2.5 md:p-4">
       {/* 顶部：左右严格对称 2 等分网格，中间细分隔线 */}
-      <div className="grid grid-cols-2 gap-3 pb-2 md:pb-3 border-b border-border shrink-0">
+      <div className="grid grid-cols-2 gap-3 pb-1.5 md:pb-3 border-b border-border shrink-0">
         {/* 左栏：下载 */}
         <div className="flex min-w-0 flex-col justify-between overflow-hidden">
           <div className="flex min-w-0 items-center justify-between gap-1.5 overflow-hidden">
@@ -1870,7 +1870,7 @@ function TrafficWaveformCard({
       {/* 下部：1:1 真实像素无边框双轨波形画布（对齐 Surge / Shadowrocket 极简风格：去除嵌套内框，呼吸感更强） */}
       <div
         ref={canvasRef}
-        className="relative flex-1 min-h-[84px] md:min-h-[124px] mt-2 md:mt-2.5 w-full overflow-hidden"
+        className="relative flex-1 min-h-[54px] md:min-h-[120px] mt-1.5 md:mt-2.5 w-full overflow-hidden"
       >
         <svg
           viewBox={`0 0 ${W} ${H}`}

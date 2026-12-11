@@ -214,9 +214,9 @@ export default function Analytics() {
   };
 
   return (
-    <div className="min-w-0 max-w-full space-y-6">
+    <div className="min-w-0 max-w-full space-y-3.5">
       <div className="flex items-center justify-between gap-3">
-        <h1 className="text-[22px] font-bold tracking-tight">{t("analytics.title")}</h1>
+        <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight">{t("analytics.title")}</h1>
         <div className="flex items-center gap-3">
           {!running && (
             <span className="text-xs text-gray-500">{t("analytics.coreNotRunningHint")}</span>
@@ -225,16 +225,16 @@ export default function Analytics() {
       </div>
 
       {/* 【APP51 任务3】分流占比堆叠条（唯一的分流视图，三色三行） */}
-      <div className="prism-card card-sheen rounded-2xl p-5">
-        <h2 className="text-[17px] font-bold tracking-tight mb-4 flex items-center gap-2">
-          <PieChart size={17} className="text-surge-green" />
+      <div className="prism-card card-sheen rounded-2xl p-3.5 sm:p-4">
+        <h2 className="text-[15px] sm:text-[16px] font-bold tracking-tight mb-2.5 flex items-center gap-2">
+          <PieChart size={16} className="text-surge-green" />
           {t("analytics.shareTitle")}
         </h2>
         {share.every((s) => s.value === 0) ? (
-          <div className="py-4 text-center text-sm text-gray-500">{t("analytics.shareEmpty")}</div>
+          <div className="py-3 text-center text-xs sm:text-sm text-gray-500">{t("analytics.shareEmpty")}</div>
         ) : (
           <>
-            <div className="flex h-8 w-full overflow-hidden rounded-lg bg-glass">
+            <div className="flex h-6 w-full overflow-hidden rounded-lg bg-glass">
               {share.map((s) =>
                 s.pct > 0 ? (
                   <div
@@ -248,7 +248,7 @@ export default function Analytics() {
                 ) : null,
               )}
             </div>
-            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-[11px] text-gray-400">
+            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-400">
               {share.map((s) => (
                 <div key={s.key} className="flex items-center gap-1.5">
                   <span
@@ -264,7 +264,7 @@ export default function Analytics() {
       </div>
 
       {/* 聚合统计：实时曲线在仪表盘，本页专注聚合 */}
-      <div className="grid grid-cols-1 gap-6">
+      <div className="grid grid-cols-1 gap-3.5">
         {/* Top 主机名 */}
         <AggCard
           icon={<Globe2 size={17} className="text-surge-orange" />}
@@ -320,22 +320,22 @@ export default function Analytics() {
       </div>
 
       {/* 规则统计 */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        <div className="prism-card card-sheen rounded-2xl p-5">
-          <h2 className="text-[17px] font-bold tracking-tight mb-4 flex items-center gap-2">
-            <ListFilter size={17} className="text-surge-blue" />
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
+        <div className="prism-card card-sheen rounded-2xl p-3.5 sm:p-4">
+          <h2 className="text-[15px] sm:text-[16px] font-bold tracking-tight mb-2.5 flex items-center gap-2">
+            <ListFilter size={16} className="text-surge-blue" />
             {t("analytics.ruleTypesTitle")}
           </h2>
           {ruleTypes.length === 0 ? (
-            <div className="py-6 text-center text-sm text-gray-500">
+            <div className="py-4 text-center text-xs sm:text-sm text-gray-500">
               {running ? t("analytics.emptyRules") : t("analytics.coreNotRunning")}
             </div>
           ) : (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5">
               {ruleTypes.map(([type, n]) => (
                 <span
                   key={type}
-                  className="px-3 py-1.5 rounded-lg bg-surface-hover text-xs text-gray-300"
+                  className="px-2.5 py-1 rounded-lg bg-surface-hover text-xs text-gray-300"
                 >
                   {type} <span className="text-accent font-medium">{n}</span>
                 </span>
@@ -434,19 +434,19 @@ function AggCard({
   const { t, resolved } = useTranslation();
   const max = rows.reduce((m, [, a]) => Math.max(m, a.down + a.up), 1);
   return (
-    <div className="prism-card card-sheen rounded-2xl p-5">
-      <div className="mb-4 flex items-center justify-between gap-3">
-        <h2 className="text-[17px] font-bold tracking-tight flex items-center gap-2">
+    <div className="prism-card card-sheen rounded-2xl p-3.5 sm:p-4">
+      <div className="mb-2.5 flex items-center justify-between gap-3">
+        <h2 className="text-[15px] sm:text-[16px] font-bold tracking-tight flex items-center gap-2">
           {icon}
           {title}
         </h2>
         {headerExtra}
       </div>
-      {toolbar ? <div className="mb-3.5">{toolbar}</div> : null}
+      {toolbar ? <div className="mb-2.5">{toolbar}</div> : null}
       {rows.length === 0 ? (
-        <div className="py-6 text-center text-sm text-gray-500">{empty}</div>
+        <div className="py-4 text-center text-xs sm:text-sm text-gray-500">{empty}</div>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           {rows.map(([key, a, sub]) => {
             const total = a.down + a.up;
             const pct = Math.max((total / max) * 100, 2);

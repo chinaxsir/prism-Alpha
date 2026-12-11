@@ -332,7 +332,7 @@ export default function GoAimPage() {
               </span>
             )}
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-border/70">
+          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-border">
             {rankedNodes.length === 0 ? (
               <div className="flex h-full items-center justify-center p-8 text-xs text-text-muted text-center">
                 {t("desktop.aim.noRatedNodes")}
@@ -432,7 +432,7 @@ export default function GoAimPage() {
               aimEvents.slice(-80).reverse().map((ev) => (
                 <div
                   key={`${ev.runId}-${ev.sequence}`}
-                  className="rounded-lg border border-border/60 bg-surface/60 px-2.5 py-1.5"
+                  className="rounded-lg border border-border bg-surface/60 px-2.5 py-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-[10px] text-text-muted">
                     <span className="font-semibold text-accent">{ev.phase}</span>

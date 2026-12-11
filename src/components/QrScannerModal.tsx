@@ -480,7 +480,7 @@ export default function QrScannerModal({ open, onClose, onImported }: Props) {
       onClick={onClose}
     >
       <div
-        className="animate-modal-in flex max-h-[min(86dvh,100%)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl"
+        className="animate-modal-in flex max-h-[90%] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">

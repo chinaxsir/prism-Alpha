@@ -76,6 +76,29 @@ export default function App() {
   useEffect(() => {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [location.pathname]);
+
+  // 移动端软键盘收起或屏幕旋转后将外层 WebView 滚动偏移归零，防止底部残余露白带
+  useEffect(() => {
+    if (desktop) return;
+    let timer: number | null = null;
+    const resetWindowScroll = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const active = document.activeElement?.tagName;
+        if (active === "INPUT" || active === "TEXTAREA" || active === "SELECT") return;
+        if (window.scrollX !== 0 || window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+      }, 80);
+    };
+    window.addEventListener("focusout", resetWindowScroll);
+    window.addEventListener("orientationchange", resetWindowScroll);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener("focusout", resetWindowScroll);
+      window.removeEventListener("orientationchange", resetWindowScroll);
+    };
+  }, [desktop]);
   const initPro = useProStore((s) => s.init);
 
   // 窗口尺寸变化监听（移动端安全区适配）
@@ -713,10 +736,7 @@ export default function App() {
   }, [desktop, navigate, lang]);
 
   return (
-    <div
-      className="flex flex-col h-screen w-full max-w-full bg-surface text-gray-200 overflow-hidden"
-      style={{ height: "100dvh" }}
-    >
+    <div className="fixed inset-0 flex flex-col w-full h-full bg-surface text-gray-200 overflow-hidden">
       <TitleBar />
       {/* 移动端顶部状态栏独立安全区（ipa-8）：占位条固定不滚动，页面标题
           不会与系统时间/信号栏重叠，滚动时内容也不会穿透到状态栏下方 */}
@@ -733,7 +753,7 @@ export default function App() {
           className={
             isDesktop()
               ? "scroll-touch w-full max-w-full flex-1 flex flex-col min-h-0 min-w-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-4 md:pt-4 md:pb-4"
-              : "scroll-touch w-full max-w-full flex-1 flex flex-col min-h-0 min-w-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-3 pb-[calc(4.25rem+env(safe-area-inset-bottom))] md:pt-[calc(1.5rem+env(safe-area-inset-top))] md:pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
+              : "scroll-touch w-full max-w-full flex-1 flex flex-col min-h-0 min-w-0 overflow-y-auto overflow-x-hidden box-border px-4 pt-1.5 pb-2 md:pt-4 md:pb-[max(1rem,env(safe-area-inset-bottom,0px))]"
           }
         >
           {/* APP-5 任务1：全局常驻横幅已移除。到期/解绑提示仅在激活 Pro 弹窗

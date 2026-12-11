@@ -854,7 +854,7 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
       <div
         className={clsx(
           "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
-          inline ? "w-full flex-1 min-h-0" : "animate-modal-in max-h-[min(84dvh,100%)] w-full max-w-md shadow-2xl",
+          inline ? "w-full flex-1 min-h-0" : "animate-modal-in max-h-[88%] w-full max-w-md shadow-2xl",
         )}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1248,7 +1248,7 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
                             ? tier.idx === 3
                               ? "border-amber-400/50 bg-amber-500/15 text-amber-300"
                               : "border-emerald-400/50 bg-emerald-500/15 text-emerald-400"
-                            : "border-border/60 bg-surface/50 text-text-muted/70",
+                            : "border-border bg-surface/50 text-text-muted/70",
                         )}
                       >
                         {tier.label}
@@ -1294,7 +1294,7 @@ function GoLanModal({ open, onClose, inline = false }: Props) {
                         </span>
                         <span className="font-mono tabular-nums">{quotaPct.toFixed(0)}%</span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/80">
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-border">
                         <div
                           className={clsx(
                             "h-full rounded-full transition-all",

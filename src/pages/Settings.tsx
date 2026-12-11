@@ -1243,7 +1243,7 @@ export default function Settings() {
             </button>
           </div>
           {/* 激活后可解锁的 Pro 功能模块（2-col grid） */}
-          <div className="pt-2.5 border-t border-border/60 grid grid-cols-2 gap-2 text-xs text-text-muted">
+          <div className="pt-2.5 border-t border-border grid grid-cols-2 gap-2 text-xs text-text-muted">
             <div className="flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-accent shrink-0" />
               <span className="truncate">{t("pro.modules.goAim")}</span>
@@ -1373,7 +1373,7 @@ function Segmented({
   }, []);
   return (
     <div
-      className="relative grid shrink-0 max-w-full rounded-xl border border-border/70 bg-surface-elevated p-0.5 text-xs select-none"
+      className="relative grid shrink-0 max-w-full rounded-xl border border-border bg-surface-elevated p-0.5 text-xs select-none"
       style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))` }}
     >
       <span

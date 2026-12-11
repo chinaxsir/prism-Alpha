@@ -342,7 +342,7 @@ export default function LogViewerModal({
       <div
         className={clsx(
           "flex flex-col overflow-hidden rounded-2xl border border-border bg-surface",
-          inline ? "flex-1 min-h-0 w-full" : "animate-modal-in max-h-[min(84dvh,100%)] w-full max-w-2xl shadow-2xl",
+          inline ? "flex-1 min-h-0 w-full" : "animate-modal-in max-h-[88%] w-full max-w-2xl shadow-2xl",
         )}
         onClick={(e) => e.stopPropagation()}
       >
@@ -517,7 +517,7 @@ export default function LogViewerModal({
               return (
                 <div
                   key={e.id}
-                  className="rounded-lg bg-background/60 border border-border/50 px-3 py-2 space-y-1"
+                  className="rounded-lg bg-background/60 border border-border px-3 py-2 space-y-1"
                 >
                   {/* 第一行：左 级别徽章 + 模块徽章，右 北京时间戳（等宽加粗） */}
                   <div className="flex items-center justify-between gap-2">

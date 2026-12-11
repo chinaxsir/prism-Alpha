@@ -369,7 +369,7 @@ export default function BackupMigrateModal({ open, onClose }: Props) {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-in flex max-h-[min(86dvh,100%)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
+        className="animate-modal-in flex max-h-[90%] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
       >
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">

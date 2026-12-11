@@ -85,8 +85,12 @@ export function applyThemeToDom(themeSetting: ThemeSetting): "dark" | "light" {
   root.setAttribute("data-theme", resolved);
   // CSS color-scheme：浏览器原生控件（滚动条/表单）+ WebView 状态栏适配
   root.style.colorScheme = resolved;
-  // <meta name="theme-color">：PWA/WebView 状态栏底色
-  const bg = resolved === "dark" ? "#0B0D13" : "#F4F5F9";
+  // <meta name="theme-color"> 与根画布底色：严格对齐 OLED 纯黑 / iOS 分组灰，杜绝露底色差
+  const bg = resolved === "dark" ? "#000000" : "#F2F2F7";
+  root.style.backgroundColor = bg;
+  if (document.body) {
+    document.body.style.backgroundColor = bg;
+  }
   let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (!meta) {
     meta = document.createElement("meta");

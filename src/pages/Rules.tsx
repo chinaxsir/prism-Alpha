@@ -269,10 +269,10 @@ export default function Rules() {
   const remainingCount = filteredEffectiveRules.length - displayedEffective.length;
 
   return (
-    <div className="min-w-0 max-w-full space-y-4">
+    <div className="min-w-0 max-w-full space-y-3">
       <ProGate feature={Feature.Rules}>
         {/* 规则概览指标条 */}
-        <div className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+        <div className="mb-3 grid grid-cols-2 gap-2 lg:grid-cols-4">
           <RuleStatCard
             label={t("proxies.rules.statCustom")}
             value={String(custom.length)}
@@ -296,7 +296,7 @@ export default function Rules() {
         </div>
 
         {/* 自定义规则卡片 */}
-        <div className="prism-card mb-4 rounded-2xl p-4 sm:p-5">
+        <div className="prism-card mb-3 rounded-2xl p-3.5 sm:p-4">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-3">
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surge-blue/12 text-surge-blue">
@@ -431,7 +431,7 @@ export default function Rules() {
                       setPickerIndex(index);
                       setPickerQuery("");
                     }}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-surface-elevated/55 px-3 py-2.5 transition-colors hover:border-accent/35 hover:bg-surface-elevated/90"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-elevated/55 px-3 py-2 transition-colors hover:border-accent/35 hover:bg-surface-elevated/90"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       <span className="w-6 shrink-0 text-center font-mono text-[10.5px] font-medium text-gray-500 tabular-nums">
@@ -683,7 +683,7 @@ export default function Rules() {
             }}
           >
             <div
-              className="animate-modal-in flex max-h-[min(72dvh,100%)] w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
+              className="animate-modal-in flex max-h-[78%] w-full max-w-sm flex-col overflow-hidden rounded-2xl border border-border bg-surface-card p-5 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mb-3.5 flex items-center gap-2.5">
@@ -764,9 +764,9 @@ function RuleStatCard({
   tone: string;
 }) {
   return (
-    <div className="prism-card card-sheen rounded-2xl px-3.5 py-3">
+    <div className="prism-card card-sheen rounded-2xl px-3 py-2 sm:py-2.5">
       <div className="text-[11px] font-medium text-gray-500">{label}</div>
-      <div className={clsx("mt-1.5 font-mono text-[17px] font-bold leading-none tracking-tight tabular-nums", tone)}>
+      <div className={clsx("mt-1 font-mono text-[16px] sm:text-[17px] font-bold leading-none tracking-tight tabular-nums", tone)}>
         {value}
       </div>
     </div>

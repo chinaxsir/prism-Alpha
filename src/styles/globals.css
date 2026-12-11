@@ -117,8 +117,14 @@ html,
 body,
 #root {
   width: 100%;
-  max-width: 100vw;
-  overflow-x: hidden;
+  max-width: 100%;
+  height: 100%;
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: rgb(var(--surface));
+  overscroll-behavior: none;
 }
 
 /* Custom scrollbar for a more commercial app look */
@@ -217,7 +223,7 @@ body,
     touch-action: pan-x pan-y;
   }
 
-  /* 全站弹层统一安全区边界容器：严格锁定在动态可视视口（100dvh）内，绝不越界裁切 */
+  /* 全站弹层统一安全区边界容器：固定铺满视口并扣除安全区，子弹窗使用百分比 max-h 避免 iOS WKWebView dvh 误差 */
   .modal-overlay {
     overscroll-behavior: contain;
     padding-top: max(0.75rem, env(safe-area-inset-top, 0px));

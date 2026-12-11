@@ -9,7 +9,7 @@
     />
     <title>Prism Proxy</title>
     <!-- 初始 theme-color（首屏 script 会立即覆盖为实际主题色） -->
-    <meta name="theme-color" content="#0B0D13" />
+    <meta name="theme-color" content="#000000" />
     <meta name="color-scheme" content="dark light" />
     <script>
       // 首屏主题引导：默认跟随系统，避免加载时白/黑闪屏。
@@ -19,11 +19,13 @@
         try {
           var dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
           var t = dark ? "dark" : "light";
-          var bg = dark ? "#0B0D13" : "#F4F5F9";
+          var bg = dark ? "#000000" : "#F2F2F7";
           var root = document.documentElement;
           root.setAttribute("data-theme", t);
           root.classList.toggle("dark", t === "dark");
           root.style.colorScheme = t;
+          root.style.backgroundColor = bg;
+          if (document.body) document.body.style.backgroundColor = bg;
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute("content", bg);
         } catch (e) {

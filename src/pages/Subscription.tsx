@@ -307,8 +307,8 @@ export default function Subscription() {
   };
 
   return (
-    <div className="space-y-6">
-      <h1 className="text-[22px] font-bold tracking-tight">{t("sub.title")}</h1>
+    <div className="space-y-3.5">
+      <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight">{t("sub.title")}</h1>
 
       {/* 【APP47 任务2.2】错误横幅：标准文档流、位于「添加订阅」卡片上方，
           浅色 深红字 #B91C1C + 浅红底 #FEF2F2 + 红框 #F87171；
@@ -329,9 +329,9 @@ export default function Subscription() {
       )}
 
       {/* 添加订阅 */}
-      <div className="prism-card card-sheen rounded-2xl p-5">
-        <h2 className="text-[16px] font-bold text-text mb-4">{t("sub.addTitle")}</h2>
-        {/* 【ACP7 任务1】双入口：扫码 / 手动节点（移动端纵向堆叠，桌面端同行） */}
+      <div className="prism-card card-sheen rounded-2xl p-3.5 sm:p-4">
+        <h2 className="text-[15px] sm:text-[16px] font-bold text-text mb-2.5">{t("sub.addTitle")}</h2>
+        {/* 双入口：全端并排双列展示，释放移动端首屏纵向高度 */}
         {desktop && (
           <input
             ref={desktopQrFileRef}
@@ -341,50 +341,52 @@ export default function Subscription() {
             onChange={(e) => void handleDesktopQrFileChange(e)}
           />
         )}
-        <div className="mb-3 flex flex-col gap-2 sm:flex-row">
+        <div className="mb-2.5 grid grid-cols-2 gap-2">
           <button
             type="button"
             disabled={decodingQr}
             onClick={() => openImport("scan")}
-            className="pressable flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-elevated/80 px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent disabled:opacity-60"
+            className="pressable flex min-w-0 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface-elevated/80 px-3 py-2 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent disabled:opacity-60"
           >
-            {decodingQr ? <Spinner size={14} /> : <ScanLine size={15} />}
-            {decodingQr
-              ? t("sub.scanningImage")
-              : desktop
-                ? t("sub.scanQrDesktop")
-                : t("sub.scanQr")}
+            {decodingQr ? <Spinner size={14} /> : <ScanLine size={15} className="shrink-0" />}
+            <span className="truncate">
+              {decodingQr
+                ? t("sub.scanningImage")
+                : desktop
+                  ? t("sub.scanQrDesktop")
+                  : t("sub.scanQr")}
+            </span>
           </button>
           <button
             type="button"
             onClick={() => openImport("manual")}
-            className="pressable flex flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-surface-elevated/80 px-4 py-2.5 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent"
+            className="pressable flex min-w-0 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface-elevated/80 px-3 py-2 text-[13px] font-semibold text-text transition-colors hover:border-accent/50 hover:bg-surface-hover hover:text-accent"
           >
-            <Plus size={15} />
-            {t("sub.manualNode")}
+            <Plus size={15} className="shrink-0" />
+            <span className="truncate">{t("sub.manualNode")}</span>
           </button>
         </div>
-        <div className="flex flex-col gap-3 md:flex-row">
+        <div className="flex flex-col gap-2 md:flex-row">
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={t("sub.namePlaceholder")}
             maxLength={40}
-            className="w-full md:w-48 h-11 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
+            className="w-full md:w-48 h-10 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
           />
           <input
             type="text"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder={t("sub.urlPlaceholder")}
-            className="flex-1 h-11 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
+            className="flex-1 h-10 px-3.5 rounded-xl bg-surface-elevated/80 border border-border focus:border-accent outline-none text-sm transition-colors"
           />
           {/* 【APP47 任务2.2】实心高亮皇家蓝主按钮（杜绝发灰浅蓝底配暗字） */}
           <button
             onClick={handleAdd}
             disabled={adding || !url.trim()}
-            className="pressable flex h-11 shrink-0 whitespace-nowrap items-center justify-center gap-2 px-5 rounded-xl bg-accent hover:bg-accent-hover transition-colors text-[14px] font-semibold text-white shadow-sm disabled:opacity-45"
+            className="pressable flex h-10 shrink-0 whitespace-nowrap items-center justify-center gap-2 px-5 rounded-xl bg-accent hover:bg-accent-hover transition-colors text-[14px] font-semibold text-white shadow-sm disabled:opacity-45"
           >
             {adding && <Spinner size={14} className="text-white" />}
             {adding ? t("sub.adding") : t("sub.addAndUpdate")}
@@ -393,9 +395,9 @@ export default function Subscription() {
       </div>
 
       {/* 订阅列表 */}
-      <div className="prism-card rounded-2xl p-5">
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <h2 className="text-[16px] font-bold text-text">
+      <div className="prism-card rounded-2xl p-3.5 sm:p-4">
+        <div className="mb-2.5 flex items-center justify-between gap-3">
+          <h2 className="text-[15px] sm:text-[16px] font-bold text-text">
             {t("sub.myList", { count: subs.length })}
           </h2>
           {/* 【APP49 任务2.2】一键更新全部已启用订阅（多 UA + 本地代理/DoH 通道） */}
@@ -474,7 +476,7 @@ export default function Subscription() {
             {visibleSubs.map((record) => (
               <div
                 key={record.url}
-                className="flex flex-col gap-3 rounded-xl border border-border/75 bg-surface-elevated/60 p-4 transition-colors hover:border-accent/35 md:flex-row md:items-center"
+                className="flex flex-col gap-2.5 rounded-xl border border-border bg-surface-elevated/60 p-3.5 transition-colors hover:border-accent/35 md:flex-row md:items-center"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -568,7 +570,7 @@ export default function Subscription() {
                           setDraftGroup(record.group ?? "");
                         }}
                         title={t("sub.groupEdit")}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-surface px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent transition-colors"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10px] text-text-muted hover:border-accent/50 hover:text-accent transition-colors"
                       >
                         <Folder size={10} />
                         <span>{record.group?.trim() || t("sub.groupSet")}</span>

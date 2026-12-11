@@ -195,7 +195,7 @@ export default function NetworkDiagnosticsModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="animate-modal-in flex max-h-[min(86dvh,100%)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
+        className="animate-modal-in flex max-h-[90%] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-surface-card shadow-2xl"
       >
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
@@ -408,7 +408,7 @@ export default function NetworkDiagnosticsModal({
                     </span>
                   </div>
 
-                  <div className="divide-y divide-border/70 rounded-lg border border-border bg-surface-card text-xs">
+                  <div className="divide-y divide-border rounded-lg border border-border bg-surface-card text-xs">
                     <div className="flex items-center justify-between gap-3 px-3 py-2">
                       <span className="text-text-muted shrink-0">{t("diag.outboundLabel")}</span>
                       <span className="font-mono text-text truncate">{matchResult.outbound}</span>

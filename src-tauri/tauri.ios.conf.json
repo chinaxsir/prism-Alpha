@@ -1,5 +1,15 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/schema.json",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Prism",
+        "transparent": true,
+        "decorations": false
+      }
+    ]
+  },
   "bundle": {
     "externalBin": [],
     "resources": []

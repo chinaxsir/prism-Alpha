@@ -60,18 +60,18 @@ export default function ProxiesHub() {
   }
 
   return (
-    <div className="min-w-0 max-w-full space-y-5">
-      <h1 className="text-[22px] font-bold tracking-tight">{t("nav.proxies")}</h1>
+    <div className="min-w-0 max-w-full space-y-3">
+      <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight">{t("nav.proxies")}</h1>
 
       {/* 4 栏分段导航：GPU 弹簧滑块过渡，完整展示标签不溢出 */}
       <div
         role="tablist"
-        className="relative grid w-full grid-cols-4 rounded-[14px] border border-border/80 bg-surface-elevated p-1 shadow-inner select-none"
+        className="relative grid w-full grid-cols-4 rounded-[14px] border border-border bg-surface-elevated p-1 shadow-inner select-none"
       >
         <span
           aria-hidden="true"
           className={clsx(
-            "pointer-events-none absolute top-1 bottom-1 left-1 rounded-[11px] bg-surface-card shadow-sm ring-1 ring-border/70 dark:bg-accent dark:ring-0",
+            "pointer-events-none absolute top-1 bottom-1 left-1 rounded-[11px] bg-surface-card shadow-sm ring-1 ring-border dark:bg-accent dark:ring-0",
             animReady && "seg-thumb",
           )}
           style={{

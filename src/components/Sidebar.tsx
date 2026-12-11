@@ -161,7 +161,7 @@ export default function Sidebar() {
   return (
     <aside className="hidden md:flex w-[224px] shrink-0 bg-surface-card/90 border-r border-border flex-col select-none">
       {/* 品牌头 + Pro 档位胶囊 */}
-      <div className="flex items-center justify-between px-4 pt-3.5 pb-3 border-b border-border/60">
+      <div className="flex items-center justify-between px-4 pt-3.5 pb-3 border-b border-border">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="relative shrink-0">
             <img
@@ -247,7 +247,7 @@ export default function Sidebar() {
       </nav>
 
       {/* 底部常驻实时状态坞（速率 + 当前节点 + 内存） */}
-      <div className="shrink-0 border-t border-border/80 bg-surface/50 px-3 py-2.5 space-y-2">
+      <div className="shrink-0 border-t border-border bg-surface/50 px-3 py-2.5 space-y-2">
         <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
           <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold font-mono truncate">
             <ArrowDown size={11} className="shrink-0" />
@@ -261,7 +261,7 @@ export default function Sidebar() {
         <button
           type="button"
           onClick={() => navigate("/proxies")}
-          className="pressable w-full flex items-center justify-between gap-2 rounded-xl bg-surface-card border border-border/80 px-2.5 py-1.5 text-left shadow-sm hover:border-accent/40 transition-colors"
+          className="pressable w-full flex items-center justify-between gap-2 rounded-xl bg-surface-card border border-border px-2.5 py-1.5 text-left shadow-sm hover:border-accent/40 transition-colors"
         >
           <span className="text-[11px] text-text font-medium truncate">
             {selectedNode || t("dashboard.noSelection")}

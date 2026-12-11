@@ -711,7 +711,7 @@ export default function Connections() {
                       <MetaCell label={t("proxies.conn.detailChain")} value={chain} />
                     </div>
                     {host && (
-                      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border/70 pt-2.5">
+                      <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-2.5">
                         <button
                           type="button"
                           onClick={() => setRuleTarget({ host, process: procLabel })}
@@ -843,18 +843,18 @@ function TelemetryCard({
   tone: string;
 }) {
   return (
-    <div className="prism-card card-sheen rounded-2xl p-3.5">
-      <div className="flex items-center gap-2">
-        <span className={clsx("flex h-6 w-6 shrink-0 items-center justify-center rounded-lg", iconBg)}>
+    <div className="prism-card card-sheen rounded-2xl p-2.5 sm:p-3">
+      <div className="flex items-center gap-1.5 sm:gap-2">
+        <span className={clsx("flex h-5 w-5 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-lg", iconBg)}>
           {icon}
         </span>
-        <span className="truncate text-[11.5px] font-medium text-gray-500">{label}</span>
+        <span className="truncate text-[11px] sm:text-[11.5px] font-medium text-gray-500">{label}</span>
       </div>
-      <div className={clsx("mt-2 font-mono text-[18px] font-bold leading-none tracking-tight tabular-nums", tone)}>
+      <div className={clsx("mt-1.5 font-mono text-[16px] sm:text-[18px] font-bold leading-none tracking-tight tabular-nums", tone)}>
         {value}
       </div>
       {sub && (
-        <div className="mt-1.5 truncate font-mono text-[10.5px] text-gray-500 tabular-nums">
+        <div className="mt-1 truncate font-mono text-[10.5px] text-gray-500 tabular-nums">
           {sub}
         </div>
       )}

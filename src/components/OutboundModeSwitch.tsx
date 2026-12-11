@@ -66,7 +66,7 @@ export default function OutboundModeSwitch() {
     <div
       role="tablist"
       aria-label="Outbound mode"
-      className="relative grid w-full grid-cols-3 rounded-[13px] border border-border/80 bg-surface-elevated p-1 shadow-inner select-none"
+      className="relative grid w-full grid-cols-3 rounded-[13px] border border-border bg-surface-elevated p-1 shadow-inner select-none"
     >
       <span
         aria-hidden="true"

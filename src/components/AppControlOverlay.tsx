@@ -736,7 +736,7 @@ function VersionCenterCard({
       </div>
 
       {/* 真实版本与运行环境详情卡 */}
-      <div className="mt-4 divide-y divide-border/70 rounded-xl border border-border bg-surface/80 text-xs">
+      <div className="mt-4 divide-y divide-border rounded-xl border border-border bg-surface/80 text-xs">
         <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
           <span className="shrink-0 text-text-muted">{t("appControl.currentVersionLabel")}</span>
           <div className="flex items-center gap-1.5 min-w-0">

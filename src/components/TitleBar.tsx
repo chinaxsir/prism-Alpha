@@ -181,7 +181,7 @@ export default function TitleBar() {
         role="tablist"
         aria-label="Outbound mode"
         onMouseDown={stopProp}
-        className="relative grid grid-cols-3 rounded-xl border border-border/80 bg-surface-elevated p-0.5 shadow-inner"
+        className="relative grid grid-cols-3 rounded-xl border border-border bg-surface-elevated p-0.5 shadow-inner"
       >
         <span
           aria-hidden="true"

@@ -144,7 +144,7 @@ function AimNodeDetailModal({
       onClick={onClose}
     >
       <div
-        className="animate-modal-in scroll-touch flex max-h-[min(82dvh,100%)] w-full max-w-lg flex-col gap-2 overflow-y-auto rounded-2xl border border-border bg-surface-card p-4 shadow-2xl"
+        className="animate-modal-in scroll-touch flex max-h-[86%] w-full max-w-lg flex-col gap-2 overflow-y-auto rounded-2xl border border-border bg-surface-card p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-2">
@@ -1226,7 +1226,7 @@ export default function Proxies() {
                         return (
                           <div
                             key={plat}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface/50 px-2.5 py-1.5 text-xs"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface/50 px-2.5 py-1.5 text-xs"
                           >
                             <span className="font-semibold text-text">{plat}</span>
                             <div className="flex items-center gap-1.5 min-w-0">

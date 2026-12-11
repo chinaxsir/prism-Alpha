@@ -1419,7 +1419,7 @@ export default function GoCus() {
             />
           </div>
 
-          <div className="mt-3.5 flex w-full min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3">
+          <div className="mt-3.5 flex w-full min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
               <span className="rounded-lg bg-surface-elevated px-2.5 py-1 font-medium text-text-secondary tabular-nums">
                 {t("proxies.goCus.metric.enabledModules", {
@@ -1483,7 +1483,7 @@ export default function GoCus() {
         </div>
 
         {/* 子标签栏（带数量胶囊，平滑横滑防拥挤） */}
-        <div className="no-scrollbar scroll-x-strip flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border/80 bg-surface-elevated p-1 box-border">
+        <div className="no-scrollbar scroll-x-strip flex w-full max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border bg-surface-elevated p-1 box-border">
           {SUB_TABS.map((tabItem) => {
             const cnt = tabCount(tabItem.key);
             const active = subTab === tabItem.key;
@@ -1494,7 +1494,7 @@ export default function GoCus() {
                 onClick={() => setSubTab(tabItem.key)}
                 className={`pressable flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-[12.5px] font-semibold transition-all ${
                   active
-                    ? "bg-surface-card text-text shadow-sm ring-1 ring-border/70 dark:bg-accent dark:text-white dark:ring-0"
+                    ? "bg-surface-card text-text shadow-sm ring-1 ring-border dark:bg-accent dark:text-white dark:ring-0"
                     : "text-gray-400 hover:text-gray-200"
                 }`}
               >
@@ -1686,7 +1686,7 @@ export default function GoCus() {
                   return (
                     <div
                       key={tpl.key}
-                      className="flex w-full min-w-0 items-start justify-between gap-2.5 overflow-hidden rounded-xl border border-border/80 bg-surface-elevated/60 px-3.5 py-3 transition-colors hover:border-accent/35 hover:bg-surface-elevated box-border"
+                      className="flex w-full min-w-0 items-start justify-between gap-2.5 overflow-hidden rounded-xl border border-border bg-surface-elevated/60 px-3.5 py-2.5 transition-colors hover:border-accent/35 hover:bg-surface-elevated box-border"
                     >
                       <div className="min-w-0 flex-1">
                         <p className="text-[13px] font-bold leading-snug text-gray-100 break-words">
