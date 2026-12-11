@@ -2404,7 +2404,6 @@ pub fn build(
         "tag": MIXED_TAG,
         "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
         "listen_port": settings.mixed_port,
-        "reuse_addr": true,
         // 【APP39 任务3】mixed-in 开启非改写式被动嗅探：让经本地混合端口
         // 进入的连接也能在 metadata.host 中得到真实域名（分析页
         // 「域名/IP」切换所需）；sniff_override_destination=false
@@ -8753,6 +8752,105 @@ rules:
                         .as_array()
                         .is_some_and(|a| a.iter().any(|x| x == "8.8.8.8/32"))
             }));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbound_options_strictly_compatible_with_v1_11_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism-inbound-schema-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let yaml = r#"
+proxies:
+  - name: JP-1
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+"#;
+        let allowed_mixed: HashSet<&str> = [
+            "type",
+            "tag",
+            "listen",
+            "listen_port",
+            "sniff",
+            "sniff_override_destination",
+            "sniff_timeout",
+        ]
+        .into_iter()
+        .collect();
+        let allowed_tun: HashSet<&str> = [
+            "type",
+            "tag",
+            "address",
+            "mtu",
+            "auto_route",
+            "stack",
+            "sniff",
+            "sniff_override_destination",
+            "sniff_timeout",
+            "udp_timeout",
+            "strict_route",
+            "interface_name",
+            "route_exclude_address",
+        ]
+        .into_iter()
+        .collect();
+
+        for run_mode in [RunMode::SystemProxy, RunMode::Tun] {
+            for outbound_mode in [OutboundMode::Rule, OutboundMode::Global, OutboundMode::Direct] {
+                for (allow_lan, ipv6) in [(false, false), (true, true)] {
+                    let settings = UserSettings {
+                        outbound_mode,
+                        allow_lan,
+                        ipv6,
+                        ..UserSettings::default()
+                    };
+                    let built = build(
+                        &[("https://example.com/sub".into(), "Sub".into(), yaml.into())],
+                        &[],
+                        run_mode,
+                        &settings,
+                        &dir,
+                        &dir,
+                        "127.0.0.1:9090",
+                        "secret",
+                        &Default::default(),
+                        &Default::default(),
+                    )
+                    .expect("build must succeed");
+
+                    let inbounds = built.config["inbounds"].as_array().expect("inbounds array");
+                    assert!(!inbounds.is_empty());
+                    for (idx, inbound) in inbounds.iter().enumerate() {
+                        let obj = inbound.as_object().expect("inbound must be JSON object");
+                        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                        let allowlist = match kind {
+                            "mixed" => &allowed_mixed,
+                            "tun" => &allowed_tun,
+                            other => panic!("unexpected inbound[{idx}] type `{other}`"),
+                        };
+                        for key in obj.keys() {
+                            assert!(
+                                allowlist.contains(key.as_str()),
+                                "inbounds[{idx}] ({kind}) 包含未列入 v1.11.15 白名单的字段 `{key}`"
+                            );
+                        }
+                    }
+                    let raw = serde_json::to_string(&built.config).unwrap();
+                    assert!(
+                        !raw.contains("\"reuse_addr\""),
+                        "v1.11.15 严格解析器不支持 inbound 字段 reuse_addr"
+                    );
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

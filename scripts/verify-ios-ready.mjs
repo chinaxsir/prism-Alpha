@@ -866,6 +866,8 @@ const SB_CHECK_FILES = [
 ];
 // 严禁出现的字段（全量扫描，包括注释和字符串字面量）
 const SB_BANNED_TOKENS = ['udp_fragment'];
+// 严禁在配置构造中输出的 v1.12+ 专属字段（仅放行显式 removeValue 自愈清理与单元测试反向断言）
+const SB_BANNED_EMIT_KEYS = ['reuse_addr'];
 for (const { rel, desc } of SB_CHECK_FILES) {
   const p = resolve(ROOT, rel);
   let src = '';
@@ -874,10 +876,20 @@ for (const { rel, desc } of SB_CHECK_FILES) {
     let idx = src.indexOf(token);
     while (idx !== -1) {
       const line = src.slice(0, idx).split('\n').length;
-      fail(`${desc} 第 ${line} 行：出现禁用字段 \`${token}\`——sing-box v1.11.3 不识别，会触发 decode config FATAL 崩溃！`);
+      fail(`${desc} 第 ${line} 行：出现禁用字段 \`${token}\`——sing-box v1.11.x 不识别，会触发 decode config FATAL 崩溃！`);
       break; // 同一文件每个 token 只报一次
     }
     if (idx === -1) pass(`${desc}: 无禁用字段 \`${token}\` ✓`);
+  }
+  const lines = src.split('\n');
+  for (const key of SB_BANNED_EMIT_KEYS) {
+    const emitRe = new RegExp(`["']${key}["']\\s*[:=]`);
+    const badIdx = lines.findIndex((ln) => emitRe.test(ln) && !ln.includes(`removeValue(forKey: "${key}")`));
+    if (badIdx !== -1) {
+      fail(`${desc} 第 ${badIdx + 1} 行：输出了不兼容字段 \`${key}\`——sing-box v1.11.15 不识别，会触发 decode config FATAL 崩溃！`);
+    } else {
+      pass(`${desc}: 未输出不兼容字段 \`${key}\` ✓`);
+    }
   }
 }
 

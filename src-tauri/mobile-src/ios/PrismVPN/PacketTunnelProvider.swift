@@ -2635,9 +2635,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let incomingIPv6Enabled = incomingTunHasIPv6 || incomingDnsStrategy != "ipv4_only"
         let dnsStrategyValue = incomingIPv6Enabled ? "prefer_ipv4" : "ipv4_only"
 
-        // 1. 修正 inbounds 中的 tun 配置
+        // 1. 修正 inbounds 中的 tun 配置，并剥离内核 v1.11.15 不识别的旧残留字段（自愈磁盘旧配置）
         if var inbounds = root["inbounds"] as? [[String: Any]] {
             for i in inbounds.indices {
+                inbounds[i].removeValue(forKey: "reuse_addr")
                 if (inbounds[i]["type"] as? String) == "tun" {
                     inbounds[i].removeValue(forKey: "interface_name")
                     inbounds[i]["strict_route"] = false
