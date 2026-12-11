@@ -49,6 +49,20 @@ function patchMainActivity() {
   }
   let text = fs.readFileSync(file, 'utf8')
   let touched = false
+  // 铁律：Android 强制全透明 Edge-to-Edge 系统栏（消除浅色系统下 90% 不透明白色导航遮罩条）
+  if (/\benableEdgeToEdge\(\s*\)/.test(text)) {
+    if (!text.includes('import android.graphics.Color')) {
+      text = text.replace(/^(package\s+[^\r\n]+)/m, '$1\nimport android.graphics.Color')
+    }
+    if (!text.includes('import androidx.activity.SystemBarStyle')) {
+      text = text.replace(/^(package\s+[^\r\n]+)/m, '$1\nimport androidx.activity.SystemBarStyle')
+    }
+    text = text.replace(
+      /\benableEdgeToEdge\(\s*\)/,
+      'enableEdgeToEdge(\n      statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),\n      navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),\n    )',
+    )
+    touched = true
+  }
   if (!text.includes('PrismVpnBridge.attach')) {
     const initBlock = '    init { PrismVpnBridge.attach(this) }'
     const brace = text.indexOf('{')
@@ -172,6 +186,16 @@ function patchManifest() {
       changed = true
       console.log('[inject-android-vpn] prism:// deep link intent-filter injected')
     }
+  }
+
+  // 软键盘弹出采用 adjustResize，收起后不残留底部空白带
+  const mainActTag = /<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>/m
+  const mainActMatch = text.match(mainActTag)
+  if (mainActMatch && !mainActMatch[0].includes('android:windowSoftInputMode')) {
+    const updatedTag = mainActMatch[0].replace(/>$/, '\n            android:windowSoftInputMode="adjustResize">')
+    text = text.replace(mainActMatch[0], updatedTag)
+    changed = true
+    console.log('[inject-android-vpn] MainActivity windowSoftInputMode=adjustResize injected')
   }
 
   const requiredPermissions = [
@@ -399,5 +423,37 @@ function patchSettingsGradle() {
   }
 }
 patchSettingsGradle()
+
+// 7. 注入日夜 Edge-to-Edge 主题（冷启动零白闪、状态栏/导航栏全透明、刘海区 shortEdges 铺满）
+function patchEdgeToEdgeThemes() {
+  const resDir = path.join(GEN, 'app', 'src', 'main', 'res')
+  const lightFile = path.join(resDir, 'values', 'themes.xml')
+  const nightDir = path.join(resDir, 'values-night')
+  const nightFile = path.join(nightDir, 'themes.xml')
+  let styleName = 'Theme.prism_proxy'
+  if (fs.existsSync(lightFile)) {
+    const m = fs.readFileSync(lightFile, 'utf8').match(/<style\s+name="([^"]+)"/)
+    if (m && m[1]) styleName = m[1]
+  }
+  const makeTheme = (bgHex, lightBars) => `<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="${styleName}" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">${bgHex}</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">${lightBars}</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">${lightBars}</item>
+        <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="p">shortEdges</item>
+        <item name="android:enforceStatusBarContrast" tools:targetApi="q">false</item>
+        <item name="android:enforceNavigationBarContrast" tools:targetApi="q">false</item>
+    </style>
+</resources>
+`
+  fs.mkdirSync(path.join(resDir, 'values'), { recursive: true })
+  fs.mkdirSync(nightDir, { recursive: true })
+  fs.writeFileSync(lightFile, makeTheme('#F2F2F7', 'true'), 'utf8')
+  fs.writeFileSync(nightFile, makeTheme('#000000', 'false'), 'utf8')
+  console.log(`[inject-android-vpn] edge-to-edge themes.xml patched (${styleName})`)
+}
+patchEdgeToEdgeThemes()
 
 console.log('[inject-android-vpn] done')

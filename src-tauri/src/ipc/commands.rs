@@ -177,6 +177,7 @@ async fn start_core_inner(app: &AppHandle, state: &AppState) -> Result<(), Strin
         log_cmd_error("内核状态切换失败（Running）", e.to_string());
         sanitize_err(&e.to_string())
     })?;
+    sync_mobile_quick_state(state, true);
     // 【APP52 任务4】[连接成功] 阶段三：内核已 Running，开始接管流量
     {
         let node = state
@@ -234,6 +235,7 @@ struct PreparedStart {
     api_addr: String,
     api_secret: String,
     built: crate::core::config_builder::BuiltConfig,
+    built_mode: OutboundMode,
     binary_path: std::path::PathBuf,
     use_macos_tun_helper: bool,
 }
@@ -544,11 +546,13 @@ async fn prepare_start(app: &AppHandle, state: &AppState) -> Result<PreparedStar
     #[cfg(not(target_os = "macos"))]
     let use_macos_tun_helper = false;
 
+    let built_mode = settings.outbound_mode;
     Ok(PreparedStart {
         work_dir,
         api_addr,
         api_secret,
         built,
+        built_mode,
         binary_path,
         use_macos_tun_helper,
     })
@@ -717,16 +721,18 @@ fn spawn_post_reload_node_optimization(app_handle: AppHandle) {
 }
 
 /// 应用已校验的启动准备：写 API 状态 → 启动内核 → 主选择组 → 系统代理
-async fn apply_prepared(
+fn apply_prepared<'a>(
     prepared: PreparedStart,
-    app: &AppHandle,
-    state: &AppState,
-) -> Result<(), String> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
     let PreparedStart {
         work_dir,
         api_addr,
         api_secret,
         built,
+        built_mode,
         binary_path,
         use_macos_tun_helper,
     } = prepared;
@@ -795,17 +801,39 @@ async fn apply_prepared(
             }
         }
 
-        // 出站模式同步（build 157）：内核启动后 Clash API 默认为 rule，用户
-        // 保存的全局/直连必须立即 PATCH 生效，否则显示与实际路由脱节
+        // 出站模式强一致同步（铁律）：比对构建快照 built_mode 与当前用户最新 settings.outbound_mode，
+        // 即使在 Starting 期间从全局/直连切回规则（或跨越 TUN CN 排除边界），也能第一时间精准落地，绝不漏切。
         {
-            let mode_str = match state.settings.read().outbound_mode {
-                OutboundMode::Rule => "rule",
-                OutboundMode::Global => "global",
-                OutboundMode::Direct => "direct",
+            let _mode_guard = state.outbound_mode_lock.lock().await;
+            let (current_mode, selected_node) = {
+                let s = state.settings.read();
+                (s.outbound_mode, s.selected_node.clone())
             };
-            if mode_str != "rule" {
-                if let Err(e) = state.kernel_api().patch_mode(mode_str).await {
-                    tracing::warn!("启动后同步出站模式失败: {e}");
+            if current_mode != built_mode {
+                if let Err(e) = apply_running_outbound_mode(
+                    &bg_app,
+                    state,
+                    built_mode,
+                    current_mode,
+                    selected_node.as_deref(),
+                )
+                .await
+                {
+                    tracing::warn!("启动期间出站模式变更同步失败({built_mode:?} -> {current_mode:?}): {e}");
+                }
+            } else {
+                let mode_str = match current_mode {
+                    OutboundMode::Rule => "rule",
+                    OutboundMode::Global => "global",
+                    OutboundMode::Direct => "direct",
+                };
+                let api = state.kernel_api();
+                let need_patch = match api.get_mode().await {
+                    Ok(actual) => actual != mode_str,
+                    Err(_) => current_mode != OutboundMode::Rule,
+                };
+                if need_patch && let Err(e) = api.patch_mode(mode_str).await {
+                    tracing::warn!("启动后同步出站模式({mode_str})失败: {e}");
                 }
             }
         }
@@ -858,6 +886,7 @@ async fn apply_prepared(
     });
 
     Ok(())
+    })
 }
 
 pub(crate) async fn do_start(app: &AppHandle, state: &AppState) -> Result<(), String> {
@@ -963,7 +992,7 @@ pub(crate) async fn restart_core(app: &AppHandle, state: &AppState) -> Result<()
 
     // 2. sing-box check 静态校验
     let check_path = state.work_dir().join("config.precheck.json");
-    let bytes = serde_json::to_vec_pretty(&prepared.built.config).map_err(|e| {
+    let bytes = serde_json::to_vec(&prepared.built.config).map_err(|e| {
         let msg = format!("序列化预检配置失败: {e}");
         log_cmd_error("序列化预检配置失败", &msg);
         msg
@@ -1217,7 +1246,7 @@ async fn auto_select_fastest(
             api.select_proxy(group, name).await?;
             let _ = api.select_proxy("GLOBAL", name).await;
             if state.settings.read().close_connections_on_switch {
-                let _ = api.close_all_connections().await;
+                let _ = api.close_non_lan_connections().await;
             }
             let mut settings = state.settings.read().clone();
             settings.selected_node = Some(name.clone());
@@ -1288,9 +1317,15 @@ async fn auto_select_fastest(
         }
         if let Some(best) = &best {
             api.select_proxy(group, best).await?;
+            let _ = api.select_proxy("GLOBAL", best).await;
             if state.settings.read().close_connections_on_switch {
-                let _ = api.close_all_connections().await;
+                let _ = api.close_non_lan_connections().await;
             }
+            *state.user_manually_selected_node.write() = false;
+            let _ = state.update_settings_with(|s| {
+                s.selected_node = Some(best.clone());
+                s.user_manually_selected_node = false;
+            });
         }
         Ok(best)
     }
@@ -1548,6 +1583,51 @@ pub async fn get_core_status(
 
     let running_now = *state.status.read() == CoreStatus::Running;
     sync_mobile_quick_state(state.inner(), running_now);
+    // 运行态低频（>=5s）后台巡检内核实时出站模式，若因扩展自重启等外部因素漂移则自动回对齐
+    if running_now {
+        static LAST_MODE_AUDIT_SECS: std::sync::atomic::AtomicI64 =
+            std::sync::atomic::AtomicI64::new(0);
+        let now_secs = crate::core::license::now_unix();
+        let prev = LAST_MODE_AUDIT_SECS.load(std::sync::atomic::Ordering::Relaxed);
+        if now_secs - prev >= 5
+            && LAST_MODE_AUDIT_SECS
+                .compare_exchange(
+                    prev,
+                    now_secs,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            let lock = state.outbound_mode_lock.clone();
+            let api = state.kernel_api();
+            let expected = state.settings.read().outbound_mode;
+            let expected_str = match expected {
+                OutboundMode::Rule => "rule",
+                OutboundMode::Global => "global",
+                OutboundMode::Direct => "direct",
+            };
+            tauri::async_runtime::spawn(async move {
+                let Ok(_guard) = lock.try_lock() else {
+                    return;
+                };
+                if let Ok(actual) =
+                    tokio::time::timeout(std::time::Duration::from_millis(1200), api.get_mode())
+                        .await
+                        .unwrap_or(Ok(String::new()))
+                    && !actual.is_empty()
+                    && actual != expected_str
+                {
+                    tracing::warn!(
+                        "[mode-audit] 检测到内核出站模式漂移(actual={actual}, expected={expected_str})，自动回对齐"
+                    );
+                    if api.patch_mode(expected_str).await.is_ok() {
+                        let _ = api.close_non_lan_connections().await;
+                    }
+                }
+            });
+        }
+    }
 
     Ok(CoreStatusDto {
         status: *state.status.read(),
@@ -1622,6 +1702,16 @@ pub fn app_window_control(window: tauri::Window, action: String) -> Result<(), S
         _ => {}
     }
     Ok(())
+}
+
+/// 同步移动端全屏视口原生底色与系统栏外观（桌面端空操作，不影响 macOS 原生圆角与标题栏）
+#[tauri::command]
+pub fn sync_mobile_chrome(
+    window: tauri::WebviewWindow,
+    theme_setting: String,
+    resolved: String,
+) {
+    crate::apply_mobile_chrome_inner(&window, &theme_setting, &resolved);
 }
 
 /// 【APP58 任务2.2】原生级跨平台打开外链：
@@ -1824,17 +1914,33 @@ async fn apply_running_outbound_mode(
             }
         }
         if let Some(node) = active_node.as_deref() {
-            let _ = api.select_proxy("GLOBAL", node).await;
+            let mut global_synced = api.select_proxy("GLOBAL", node).await.is_ok();
             let _ = api.select_proxy(&main_group, node).await;
             if main_group != "Proxy" {
                 let _ = api.select_proxy("Proxy", node).await;
             }
+            if !global_synced
+                && let Ok(proxies_map) = api.get_proxies().await
+                && let Some(live_now) = proxies_map
+                    .get("proxies")
+                    .and_then(|v| v.get(&main_group))
+                    .and_then(|g| g.get("now"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !crate::core::config_builder::is_builtin_non_proxy_tag(s)
+                            && !crate::core::config_builder::is_info_or_ad_node_name(s)
+                    })
+            {
+                global_synced = api.select_proxy("GLOBAL", live_now).await.is_ok();
+            }
+            let _ = global_synced;
         }
     }
 
-    // iOS 先写入 App Group 模式标记文件，让扩展 kqueue 并发热更新 L3 excludedRoutes
+    // iOS 先强制写入 App Group 模式标记文件，让扩展 kqueue 并发热更新 L3 excludedRoutes
     #[cfg(target_os = "ios")]
-    sync_mobile_quick_state(state, true);
+    sync_mobile_quick_state_inner(state, true, true);
 
     if let Err(patch_err) = api.patch_mode(mode_str).await {
         tracing::warn!(
@@ -1863,14 +1969,15 @@ pub async fn set_outbound_mode(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let prev_snapshot = state.settings.read().clone();
-    let prev_mode = prev_snapshot.outbound_mode;
-    let mut snapshot = prev_snapshot.clone();
-    snapshot.outbound_mode = mode;
-    let selected_node = snapshot.selected_node.clone();
-    state
-        .save_settings(snapshot.clone())
+    // 严格串行化连续切换，杜绝并发 PATCH / reload 乱序覆盖与模式漂移
+    let _mode_guard = state.outbound_mode_lock.lock().await;
+    let prev_mode = state.settings.read().outbound_mode;
+    let snapshot = state
+        .update_settings_with(|s| {
+            s.outbound_mode = mode;
+        })
         .map_err(|e| format!("保存设置失败: {e}"))?;
+    let selected_node = snapshot.selected_node.clone();
     // 【APP54 任务3】规则模块：出站模式切换
     let mode_str = match mode {
         OutboundMode::Rule => "rule",
@@ -1901,9 +2008,11 @@ pub async fn set_outbound_mode(
         )
         .await
     {
-        // 切换失败立即回滚持久化与内存态，避免 UI / 磁盘 / 内核三方漂移
-        let _ = state.save_settings(prev_snapshot);
-        sync_mobile_quick_state(state.inner(), true);
+        // 切换失败仅原子回滚 outbound_mode 字段，绝不写回过期整包快照覆盖并发修改
+        let _ = state.update_settings_with(|s| {
+            s.outbound_mode = prev_mode;
+        });
+        sync_mobile_quick_state_inner(state.inner(), true, true);
         return Err(format!("切换出站模式失败: {}", sanitize_err(&err)));
     }
     if !is_running {
@@ -2059,7 +2168,7 @@ pub async fn select_proxy(
 
     // 「切换策略时关闭连接」：断开后由应用按新节点重建，避免旧连接继续走旧节点
     if is_running && state.settings.read().close_connections_on_switch {
-        let _ = state.kernel_api().close_all_connections().await;
+        let _ = state.kernel_api().close_non_lan_connections().await;
     }
 
     // 仪表盘「当前节点」卡与 Go AIM 卡一致性（APP-4 任务4.1）：
@@ -3003,12 +3112,19 @@ async fn hot_reload_mobile_config(app: &AppHandle, state: &AppState) -> Result<(
             api.insert("secret".to_string(), serde_json::json!(secret));
         }
     }
-    let bytes = serde_json::to_vec_pretty(&prepared.built.config)
+    let bytes = serde_json::to_vec(&prepared.built.config)
         .map_err(|e| format!("序列化热重载配置失败: {e}"))?;
     let path = prepared.work_dir.join("config.json");
     crate::core::store::atomic_write(&path, &bytes)
         .map_err(|e| format!("写入热重载配置失败: {e}"))?;
     if let Some(group) = crate::platform::ios::app_group_dir() {
+        let mode_str = match prepared.built_mode {
+            OutboundMode::Rule => "rule",
+            OutboundMode::Global => "global",
+            OutboundMode::Direct => "direct",
+        };
+        let mode_file = std::path::Path::new(&group).join("prism_outbound_mode.txt");
+        let _ = crate::core::store::atomic_write(&mode_file, mode_str.as_bytes());
         let shared = std::path::Path::new(&group).join("prism_config.json");
         crate::core::store::atomic_write(&shared, &bytes)
             .map_err(|e| format!("写入 App Group 热重载配置失败: {e}"))?;
@@ -4447,7 +4563,7 @@ async fn run_all_delays(
                 }
             }
             if startup_optimization {
-                let _ = api.close_all_connections().await;
+                let _ = api.close_non_lan_connections().await;
             }
         }
         let _ = app.emit("proxies://changed", ());
@@ -7873,7 +7989,7 @@ pub async fn update_geo_databases(
             .map_err(|e| e.to_string())?;
     let updated = geoip_changed || geosite_changed;
     let mut restarted = false;
-    if updated && running && restart_core(&app, state.inner()).await.is_ok() {
+    if updated && running && reload_running_core(&app, state.inner()).await.is_ok() {
         restarted = true;
     }
     Ok(crate::core::geo_updater::GeoDbUpdateResult {
@@ -8050,7 +8166,7 @@ pub async fn import_encrypted_backup(
     let _ = app.emit("subscriptions://changed", ());
 
     if result.needs_core_restart && *state.status.read() == CoreStatus::Running {
-        let _ = restart_core(&app, state.inner()).await;
+        let _ = reload_running_core(&app, state.inner()).await;
     }
 
     crate::core::backup::schedule_auto_backup(app);
@@ -8126,7 +8242,7 @@ pub async fn restore_cloud_backup(
         .await
         .map_err(|e| e.to_string())?;
     if result.needs_core_restart && *state.status.read() == CoreStatus::Running {
-        let _ = restart_core(&app, state.inner()).await;
+        let _ = reload_running_core(&app, state.inner()).await;
     }
     Ok(result)
 }
@@ -8155,15 +8271,35 @@ pub fn dispatch_quick_action(app: Option<&AppHandle>, action: &str) {
     }
 }
 
-/// 同步移动端系统级快捷入口状态（Android Quick Settings Tile / iOS 主屏快捷动作与 App Group 快照）
+/// 同步移动端系统级快捷入口状态（按 (running, mode, node) 变更去重，消除高频轮询触发的磁盘/kqueue/Binder 空转唤醒）
 pub(crate) fn sync_mobile_quick_state(state: &AppState, running: bool) {
-    let s = state.settings.read();
-    let mode_str = match s.outbound_mode {
-        OutboundMode::Rule => "rule",
-        OutboundMode::Global => "global",
-        OutboundMode::Direct => "direct",
+    sync_mobile_quick_state_inner(state, running, false);
+}
+
+fn sync_mobile_quick_state_inner(state: &AppState, running: bool, force: bool) {
+    static LAST_SYNCED: parking_lot::Mutex<Option<(bool, &'static str, String)>> =
+        parking_lot::Mutex::new(None);
+    let (mode_str, node_name) = {
+        let s = state.settings.read();
+        let mode_str = match s.outbound_mode {
+            OutboundMode::Rule => "rule",
+            OutboundMode::Global => "global",
+            OutboundMode::Direct => "direct",
+        };
+        (mode_str, s.selected_node.clone().unwrap_or_default())
     };
-    let node_name = s.selected_node.as_deref().unwrap_or("");
+    {
+        let mut last = LAST_SYNCED.lock();
+        if !force
+            && last
+                .as_ref()
+                .is_some_and(|(r, m, n)| *r == running && *m == mode_str && n == &node_name)
+        {
+            return;
+        }
+        *last = Some((running, mode_str, node_name.clone()));
+    }
+    let node_name = node_name.as_str();
     #[cfg(target_os = "android")]
     crate::platform::android::sync_quick_tile_state(running, mode_str, node_name);
     #[cfg(target_os = "ios")]

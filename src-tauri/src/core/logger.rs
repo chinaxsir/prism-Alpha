@@ -1172,7 +1172,7 @@ pub fn sanitize_commercial_log_line(text: &str) -> String {
             .replace_all(&out, |caps: &regex::Captures| mask_url_for_log(&caps[0]))
             .into_owned();
     }
-    // 屏蔽第三方内核商标与内部控制器术语
+    // 屏蔽第三方内核商标、内部控制器与底层密码学/接口路径术语
     for (pat, rep) in [
         ("sing-box", "Prism Core"),
         ("Sing-Box", "Prism Core"),
@@ -1181,6 +1181,11 @@ pub fn sanitize_commercial_log_line(text: &str) -> String {
         ("SingBox", "Prism Core"),
         ("libbox", "Prism Core"),
         ("Clash API", "本地控制接口"),
+        ("Ed25519", "完整性校验"),
+        ("ed25519", "完整性校验"),
+        ("AES-256-GCM", "安全保护"),
+        ("PBKDF2", "密钥派生"),
+        ("/api/license/status", "授权状态服务"),
     ] {
         if out.contains(pat) {
             out = out.replace(pat, rep);

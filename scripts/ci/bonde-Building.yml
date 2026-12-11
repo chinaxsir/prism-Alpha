@@ -788,6 +788,12 @@ jobs:
 
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Info.plist"
+          LAUNCH_SB=$(/usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$APP/Info.plist" 2>/dev/null || true)
+          if [ -z "$LAUNCH_SB" ]; then
+            echo "::error::UILaunchStoryboardName missing from $APP/Info.plist (would disable full-screen layout)"
+            exit 1
+          fi
+          echo "UILaunchStoryboardName=$LAUNCH_SB"
 
           if [ -n "$APPEX" ]; then
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APPEX/Info.plist" 2>/dev/null || \

@@ -176,7 +176,7 @@ pub struct TokenPayload {
     pub included_major: Option<u32>,
     #[serde(default, alias = "current_major")]
     pub current_major: Option<u32>,
-    #[serde(default, alias = "max_seats")]
+    #[serde(default, alias = "max_seats", alias = "seats")]
     pub max_seats: Option<u32>,
     #[serde(default, alias = "used_seats")]
     pub used_seats: Option<u32>,
@@ -212,10 +212,11 @@ pub struct TokenPayload {
     pub extra: serde_json::Value,
 }
 
-/// 最小/最大 payload 长度（防 DoS 与空包；兼容生产 404B+ app_policy / status 与 5 条链接的 sync_links）
+/// 最小/最大 payload 长度（防 DoS 与空包；兼容 app_policy/status、16KB sync_links 与最多 2000 条 geo_rules 覆写）
 const MIN_PAYLOAD_BYTES: usize = 32;
 const MAX_PAYLOAD_BYTES_DEFAULT: usize = 4_096;
 const MAX_PAYLOAD_BYTES_SYNC: usize = 16_384;
+const MAX_PAYLOAD_BYTES_GEO_RULES: usize = 131_072;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum VerifyError {
@@ -363,11 +364,12 @@ fn verify_with_key_opts(
     let payload_bytes =
         base64url_no_pad_decode(&envelope.payload).map_err(VerifyError::PayloadB64)?;
 
-    // 方案 6：防 DoS 长度边界校验（兼容 404B+ 生产 app_policy/status 与 16KB sync_links/version_manifest/geo_rules）
-    let is_large_kind = |k: Option<&str>| {
-        matches!(k, Some("sync_links" | "version_manifest" | "geo_rules"))
-    };
-    let max_len = if is_large_kind(expected_kind) || is_large_kind(envelope.kind.as_deref()) {
+    // 方案 6：防 DoS 长度边界校验（兼容 4KB 默认包、16KB sync_links/version_manifest 与 128KB geo_rules）
+    let is_geo_rules = |k: Option<&str>| matches!(k, Some("geo_rules"));
+    let is_large_kind = |k: Option<&str>| matches!(k, Some("sync_links" | "version_manifest"));
+    let max_len = if is_geo_rules(expected_kind) || is_geo_rules(envelope.kind.as_deref()) {
+        MAX_PAYLOAD_BYTES_GEO_RULES
+    } else if is_large_kind(expected_kind) || is_large_kind(envelope.kind.as_deref()) {
         MAX_PAYLOAD_BYTES_SYNC
     } else {
         MAX_PAYLOAD_BYTES_DEFAULT
@@ -460,7 +462,7 @@ fn verify_with_key_opts(
                     install_id.into(),
                 ));
             }
-            "sync_links" if claims.license_ref.is_none() => {
+            "sync_links" | "sync_config" if claims.license_ref.is_none() => {
                 return Err(VerifyError::LicenseRefMismatch(
                     "<missing>".into(),
                     license_ref.unwrap_or("").into(),

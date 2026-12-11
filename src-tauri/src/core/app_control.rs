@@ -1836,12 +1836,19 @@ async fn fetch_and_apply_signed_manifest_fallback(
     false
 }
 
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct DownloadItemDto {
     platform: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     url: String,
     #[serde(default)]
     has_file: bool,
@@ -2665,7 +2672,29 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
         // 旧服务端未下发签名信封：保留按未签名 runtime 的兼容行为
         None => (resp.runtime.clone(), None),
     };
-    if let Some(runtime) = effective_runtime.as_ref() {
+    // 1. 先落地版本生命周期策略与管控级阻断；allowed=false 时服务端下发占位空 runtime，
+    //    严禁先调 apply_runtime 把付费 Pro/买断授权或 Alpha 凭证误标为过期/撤销（与 force_runtime_check 对齐）。
+    let is_alpha = has_alpha_key
+        || effective_runtime.as_ref().is_some_and(|r| r.alpha)
+        || state.entitlement.read().alpha;
+    let control_blocked = apply_control_and_version_policy(
+        app,
+        state,
+        &base,
+        platform,
+        arch,
+        is_alpha,
+        &device_id_str,
+        &resp,
+        signed_version_claims.as_ref(),
+        false,
+    )
+    .await;
+
+    // 2. 仅在未被管控阻断时同步 runtime 授权态与席位
+    if control_blocked.is_none()
+        && let Some(runtime) = effective_runtime.as_ref()
+    {
         apply_runtime(app, state, &state.data_dir, runtime);
         // /api/app/check 与 /heartbeat 生产响应不含 used_seats，
         // 顺带同步一次 /api/license/status，保证管理后台解绑/新增设备后席位实时一致
@@ -2686,24 +2715,6 @@ pub(crate) async fn report_once(app: &AppHandle, state: &AppState, kind: ReportK
             state.apply_entitlement(cur);
         }
     }
-
-    // 2. 版本生命周期策略 + 管控级阻断
-    let is_alpha = has_alpha_key
-        || effective_runtime.as_ref().is_some_and(|r| r.alpha)
-        || state.entitlement.read().alpha;
-    let _ = apply_control_and_version_policy(
-        app,
-        state,
-        &base,
-        platform,
-        arch,
-        is_alpha,
-        &device_id_str,
-        &resp,
-        signed_version_claims.as_ref(),
-        false,
-    )
-    .await;
 
     // 3. 持久化已验签的管控信封（含 warn 宽限期与 force 强制升级），防断网/屏蔽官网绕过
     if let (Some(env), Some(iat)) = (resp.signed.as_ref(), verified_policy_issued_at) {
@@ -3173,15 +3184,11 @@ pub async fn recheck_control_now(
         },
         None => (parsed.runtime.clone(), None),
     };
-    if let Some(runtime) = effective_runtime.as_ref() {
-        apply_runtime(app, state, &state.data_dir, runtime);
-    }
-
     let is_alpha = has_alpha_key
         || effective_runtime.as_ref().is_some_and(|r| r.alpha)
         || state.entitlement.read().alpha;
 
-    let _ = apply_control_and_version_policy(
+    let control_blocked = apply_control_and_version_policy(
         app,
         state,
         &base,
@@ -3194,6 +3201,12 @@ pub async fn recheck_control_now(
         true,
     )
     .await;
+
+    if control_blocked.is_none()
+        && let Some(runtime) = effective_runtime.as_ref()
+    {
+        apply_runtime(app, state, &state.data_dir, runtime);
+    }
 
     if let (Some(env), Some(iat)) = (parsed.signed.as_ref(), verified_policy_issued_at) {
         let effective_policy = state.version_policy.read().clone();

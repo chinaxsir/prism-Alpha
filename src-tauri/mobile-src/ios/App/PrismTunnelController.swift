@@ -66,6 +66,22 @@ func prismIosVpnStart(_ config: UnsafePointer<CChar>) -> Int32 {
     }
     do {
         try configText.write(toFile: configPath, atomically: true, encoding: .utf8)
+        // 启动新隧道时同步写入 prism_outbound_mode.txt，防止沿用上一次会话残留的模式文件覆盖本次 default_mode
+        if let groupURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: prismAppGroupID
+        ),
+           let cfgData = configText.data(using: .utf8),
+           let rootObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any],
+           let expObj = rootObj["experimental"] as? [String: Any],
+           let apiObj = expObj["clash_api"] as? [String: Any],
+           let rawMode = apiObj["default_mode"] as? String
+        {
+            let norm = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if norm == "rule" || norm == "global" || norm == "direct" {
+                let modeURL = groupURL.appendingPathComponent("prism_outbound_mode.txt")
+                try? norm.write(to: modeURL, atomically: true, encoding: .utf8)
+            }
+        }
     } catch {
         NSLog("[PrismVPN] 写共享配置失败: \(error.localizedDescription)")
         let path = (NSTemporaryDirectory() as NSString)

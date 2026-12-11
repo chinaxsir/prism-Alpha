@@ -319,6 +319,20 @@ fn protect_socket(fd: c_int) -> Result<()> {
     })
 }
 
+/// 同步 Android 全屏 Edge-to-Edge 透明系统栏背景与图标明暗（避免浅色系统下出现白色导航栏遮罩条）
+pub fn apply_system_bars(is_dark: bool) {
+    let _ = with_env(|env| {
+        env.call_static_method(
+            bridge_class()?,
+            "applySystemBars",
+            "(Z)V",
+            &[JValue::Bool(if is_dark { 1 } else { 0 })],
+        )
+        .map_err(|e| anyhow!(jni_err(env, "call applySystemBars", e)))?;
+        Ok(())
+    });
+}
+
 /// 同步连接状态与出站模式到 Android 通知栏快速设置磁贴（Quick Settings Tile）
 pub fn sync_quick_tile_state(running: bool, outbound_mode: &str, node_name: &str) {
     let _ = with_env(|env| {

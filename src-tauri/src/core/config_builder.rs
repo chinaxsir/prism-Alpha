@@ -2907,19 +2907,24 @@ pub fn build(
     // 绝不触碰头部黄金固定规则（如 DNS 旁路与 WG 服务端豁免），保持与 iOS 扩展去重契约一致。
     let mut compacted_custom_rules = compact_adjacent_route_rules(route_rules);
     final_rules.append(&mut compacted_custom_rules);
-    // —— 7. 全局（Global）模式（严格位于机场订阅规则之前，确保全局模式下不被订阅 DIRECT 规则绕过） ——
+    // —— 7. 全局（Global）模式（严格位于机场订阅规则之前，确保全局模式下不被订阅 DIRECT 规则绕过；
+    // 开启「阻止 QUIC」时，仅对 global 模式就地拦截 QUIC/UDP443 并立即无条件匹配 GLOBAL，
+    // 绝不让非 443 UDP / 游戏 / WebRTC / Telegram UDP 漏落到下方订阅、广告或大陆直连规则） ——
     if !node_tags.is_empty() {
         if settings.block_quic {
-            // 开启「阻止 QUIC」时，全局模式在此仅放行 TCP，让 UDP/443 继续落到下方
-            // QUIC 阻断规则后再由后续全局规则兜底非 443 UDP
             final_rules.push(json!({
                 "clash_mode": "global",
-                "network": "tcp",
-                "outbound": "GLOBAL"
+                "protocol": "quic",
+                "outbound": "block"
             }));
-        } else {
-            final_rules.push(json!({ "clash_mode": "global", "outbound": "GLOBAL" }));
+            final_rules.push(json!({
+                "clash_mode": "global",
+                "network": "udp",
+                "port": 443,
+                "outbound": "block"
+            }));
         }
+        final_rules.push(json!({ "clash_mode": "global", "outbound": "GLOBAL" }));
     }
     // —— 7.5 机场订阅规则（仅在规则模式下命中；直连已由 Step 5 接管，全局已由 Step 7 接管） ——
     if !sub_route_rules.is_empty() {
@@ -3018,9 +3023,6 @@ pub fn build(
     if settings.block_quic {
         final_rules.push(json!({ "protocol": "quic", "outbound": "block" }));
         final_rules.push(json!({ "network": "udp", "port": 443, "outbound": "block" }));
-        if !node_tags.is_empty() {
-            final_rules.push(json!({ "clash_mode": "global", "outbound": "GLOBAL" }));
-        }
     }
     // ⑥ 非大陆域名 → Proxy：域名级判定，零解析开销，必须在所有 IP 规则之前，
     // 否则被墙域名的污染 IP 会命中 geoip cn 被改道直连
@@ -7343,16 +7345,18 @@ rules:
         let rules = built.config["route"]["rules"].as_array().unwrap();
         let pos = |pred: &dyn Fn(&Value) -> bool| rules.iter().position(|r| pred(r));
         let quic = pos(&|r| {
-            r.get("outbound").and_then(Value::as_str) == Some("block")
+            r.get("clash_mode").is_none()
+                && r.get("outbound").and_then(Value::as_str) == Some("block")
                 && r.get("protocol").and_then(Value::as_str) == Some("quic")
         })
-        .expect("block_quic=true 必须生成 protocol quic → block");
+        .expect("block_quic=true 必须生成规则模式 protocol quic → block");
         let udp443 = pos(&|r| {
-            r.get("outbound").and_then(Value::as_str) == Some("block")
+            r.get("clash_mode").is_none()
+                && r.get("outbound").and_then(Value::as_str) == Some("block")
                 && r.get("network").and_then(Value::as_str) == Some("udp")
                 && r.get("port").and_then(Value::as_u64) == Some(443)
         })
-        .expect("block_quic=true 必须生成 udp/443 → block");
+        .expect("block_quic=true 必须生成规则模式 udp/443 → block");
         let direct_mode = pos(&|r| r.get("clash_mode").and_then(Value::as_str) == Some("direct"))
             .expect("缺少 clash_mode: direct");
         let cn_suffix = pos(&|r| {
@@ -8218,12 +8222,28 @@ rules:
         let rules_on = built_on.config["route"]["rules"].as_array().unwrap();
         let quic_idx = rules_on
             .iter()
-            .position(|r| r["outbound"] == "block" && r["protocol"] == "quic")
+            .position(|r| r.get("clash_mode").is_none() && r["outbound"] == "block" && r["protocol"] == "quic")
             .expect("quic block rule must exist");
         let udp443_idx = rules_on
             .iter()
-            .position(|r| r["outbound"] == "block" && r["network"] == "udp" && r["port"] == 443)
+            .position(|r| r.get("clash_mode").is_none() && r["outbound"] == "block" && r["network"] == "udp" && r["port"] == 443)
             .expect("udp/443 block rule must exist");
+        let global_quic_idx = rules_on
+            .iter()
+            .position(|r| r["clash_mode"] == "global" && r["outbound"] == "block" && r["protocol"] == "quic")
+            .expect("global quic block rule must exist");
+        let global_udp443_idx = rules_on
+            .iter()
+            .position(|r| r["clash_mode"] == "global" && r["outbound"] == "block" && r["network"] == "udp" && r["port"] == 443)
+            .expect("global udp/443 block rule must exist");
+        let global_all_idx = rules_on
+            .iter()
+            .position(|r| r["clash_mode"] == "global" && r["outbound"] == "GLOBAL" && r.get("network").is_none())
+            .expect("unconditional global catch-all must exist");
+        assert!(
+            global_quic_idx < global_udp443_idx && global_udp443_idx < global_all_idx,
+            "block_quic=true 时全局 QUIC/UDP443 阻断必须紧邻在无条件 global → GLOBAL 之前，避免 UDP 漏出全局模式"
+        );
         let foreign_idx = rules_on
             .iter()
             .position(|r| r["geosite"] == "geolocation-!cn")
@@ -8232,7 +8252,7 @@ rules:
             udp443_idx < foreign_idx,
             "QUIC/UDP443 阻断必须位于 geolocation-!cn 之前，防止海外 QUIC 被提前转发到代理"
         );
-        // 在 quic_idx 之前的 PROXY_DOMAIN / clash_mode:global 规则必须限定 network=tcp，不得吞掉 UDP/443
+        // 在 quic_idx 之前的 PROXY_DOMAIN 规则必须限定 network=tcp，不得吞掉 UDP/443
         for r in &rules_on[..quic_idx] {
             let is_proxy_domain = r["domain_suffix"]
                 .as_array()
@@ -8241,12 +8261,6 @@ rules:
                 assert_eq!(
                     r["network"], "tcp",
                     "block_quic=true 时前置 PROXY_DOMAIN 规则必须限定 tcp，放行 UDP/443 进入 QUIC 阻断"
-                );
-            }
-            if r["clash_mode"] == "global" {
-                assert_eq!(
-                    r["network"], "tcp",
-                    "block_quic=true 时前置 global 规则必须限定 tcp，放行 UDP/443 进入 QUIC 阻断"
                 );
             }
         }

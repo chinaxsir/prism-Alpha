@@ -97,7 +97,7 @@ pub fn is_allowed_update_url(raw: &str) -> bool {
     }
     if host == "github.com" {
         let path = parsed.path().to_ascii_lowercase();
-        return path.starts_with("/chinaxsir/prism");
+        return path.starts_with("/chinaxsir/prism") || path.starts_with("/bonde127001/prism");
     }
     false
 }

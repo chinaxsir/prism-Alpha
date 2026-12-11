@@ -6,7 +6,8 @@
         "label": "main",
         "title": "Prism",
         "transparent": true,
-        "decorations": false
+        "decorations": false,
+        "backgroundColor": "#000000"
       }
     ]
   },

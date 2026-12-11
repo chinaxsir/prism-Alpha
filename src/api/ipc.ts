@@ -154,6 +154,9 @@ export const getCoreStatus = () => invoke<CoreStatusDto>("get_core_status");
 /// 前后台切换上报：后台时后端暂停高频事件推送与连接聚合，降低待机功耗
 export const setAppForeground = (foreground: boolean) =>
   invoke<void>("set_app_foreground", { foreground });
+/// 同步移动端全面屏原生底色与系统栏外观（桌面端空操作）
+export const syncMobileChrome = (themeSetting: string, resolved: "dark" | "light") =>
+  invoke<void>("sync_mobile_chrome", { themeSetting, resolved });
 /// 【APP58 任务2.2】原生打开外链：iOS 由 UIApplication 在系统浏览器打开，
 /// 其余平台走系统默认浏览器
 export const openExternalUrl = (url: string) =>

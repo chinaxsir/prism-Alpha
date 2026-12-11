@@ -219,7 +219,7 @@ export default function Dashboard() {
   // 【APP53 任务1.1】运行模式已从主控卡移除，但 start/stop/runtime 同步
   // 仍需调用这些 setter（内核 API 会上报 mode + outboundMode）
   const setMode = useCoreStore((s) => s.setMode);
-  const setOutboundMode = useCoreStore((s) => s.setOutboundMode);
+  const syncOutboundModeFromBackend = useCoreStore((s) => s.syncOutboundModeFromBackend);
   const setUptime = useCoreStore((s) => s.setUptime);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -407,7 +407,7 @@ export default function Dashboard() {
               uptimeSecs: data.uptimeSecs,
               startedAtMs: data.startedAtMs,
             });
-            if (data.outboundMode) store.setOutboundMode(data.outboundMode);
+            if (data.outboundMode) store.syncOutboundModeFromBackend(data.outboundMode);
             if (data.goLanProfileTransportMap) {
               store.setGoLanTransportMap(data.goLanProfileTransportMap);
             }
@@ -446,7 +446,7 @@ export default function Dashboard() {
             uptimeSecs: data.uptimeSecs,
             startedAtMs: data.startedAtMs,
           });
-          if (data.outboundMode) store.setOutboundMode(data.outboundMode);
+          if (data.outboundMode) store.syncOutboundModeFromBackend(data.outboundMode);
           stopped = true;
           if (timer !== undefined) window.clearInterval(timer);
         })
@@ -480,7 +480,7 @@ export default function Dashboard() {
           uptimeSecs: data.uptimeSecs,
           startedAtMs: data.startedAtMs,
         });
-        if (data.outboundMode) setOutboundMode(data.outboundMode);
+        if (data.outboundMode) syncOutboundModeFromBackend(data.outboundMode);
       })
       .catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps

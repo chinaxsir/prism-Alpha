@@ -161,23 +161,32 @@ def inject
     end
   end
 
-  # CI 构建在 mobile.yml 中用 GITHUB_RUN_NUMBER 覆盖 CFBundleVersion，
-  # 此处仅设占位纯数字（Apple 规范禁止字母）
-  app_plist = File.join(GEN_APPLE, 'ios', 'App', 'Info.plist')
-  if File.exist?(app_plist)
-    system('/usr/libexec/PlistBuddy', '-c',
-           "Set :CFBundleVersion 1", app_plist)
+  # 动态解析主 App Info.plist（Tauri v2 路径为 <AppName>_iOS/Info.plist，
+  # 不再硬编码已废弃的 ios/App/Info.plist 以防快捷入口与方向锁静默跳过）
+  info_plist_rel = app_target.build_configurations
+                             .map { |c| c.build_settings['INFOPLIST_FILE'] }
+                             .find { |p| p && !p.to_s.strip.empty? }
+  app_plist_candidates = []
+  if info_plist_rel
+    cleaned = info_plist_rel.to_s.sub(/^\$\(SRCROOT\)\//, '')
+    app_plist_candidates << (cleaned.start_with?('/') ? cleaned : File.join(GEN_APPLE, cleaned))
   end
+  app_plist_candidates.concat(Dir[File.join(GEN_APPLE, '*_iOS', 'Info.plist')])
+  app_plist_candidates << File.join(GEN_APPLE, 'ios', 'App', 'Info.plist')
+  app_plist = app_plist_candidates.uniq.find { |p| File.exist?(p) }
+  abort "[inject-ios-vpn] 未找到主 App Info.plist：#{app_plist_candidates.join(', ')}" unless app_plist
+  puts "[inject-ios-vpn] resolved app Info.plist: #{app_plist}"
 
-  # IPA-3 任务1：全终端强制竖屏，禁止随设备旋转横屏（移动端布局仅适配竖屏）。
-  # iPhone 与 iPad 两个方向键都要覆盖，否则 iPad 横屏仍会旋转。
-  lock_portrait(app_plist) if File.exist?(app_plist)
-  # APP26 任务3.1：强制深色外观，避免浅色主题下白底系统快照
-  lock_dark_interface_style(app_plist) if File.exist?(app_plist)
+  system('/usr/libexec/PlistBuddy', '-c', 'Set :CFBundleVersion 1', app_plist)
+  # 全终端强制竖屏，禁止随设备旋转横屏（移动端布局仅适配竖屏）。
+  lock_portrait(app_plist)
+  # 不在此静态锁死 UIUserInterfaceStyle=Dark，保留「跟随系统」深浅色能力；
+  # 冷启动底色由 tauri.ios.conf.json backgroundColor=#000000 兜底，运行期由
+  # Rust apply_mobile_chrome_inner 按用户所选主题动态同步 overrideUserInterfaceStyle。
   # 相机与相册权限用途说明兜底（扫码 / 图片导入）
-  ensure_usage_descriptions(app_plist) if File.exist?(app_plist)
+  ensure_usage_descriptions(app_plist)
   # iOS 主屏长按快捷动作与 prism:// 快捷指令 URL Scheme
-  ensure_quick_entries(app_plist) if File.exist?(app_plist)
+  ensure_quick_entries(app_plist)
 
   # ---- 1. 拷贝扩展源文件 ----
   ext_dir = File.join(GEN_APPLE, EXT_NAME)

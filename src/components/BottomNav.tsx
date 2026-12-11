@@ -22,7 +22,7 @@ export default function BottomNav() {
   const versionPolicy = useAppControlStore((s) => s.versionPolicy);
   const showUpdateDot = hasUpdateBadge(versionPolicy);
   return (
-    <nav className="relative z-40 w-full shrink-0 md:hidden bg-tabbar border-t border-border pb-[env(safe-area-inset-bottom,0px)]">
+    <nav className="relative z-40 w-full shrink-0 md:hidden bg-tabbar border-t border-border pb-[max(env(safe-area-inset-bottom,0px),var(--prism-safe-bottom,0px))]">
       <div className="flex">
         {navItems.map(({ to, icon: Icon, labelKey }) => (
           <NavLink

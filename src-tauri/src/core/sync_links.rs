@@ -39,7 +39,7 @@ struct CloudLink {
     url: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "updated_at")]
     updated_at: Option<String>,
 }
 
@@ -161,9 +161,10 @@ async fn api_get_links(
             now,
         )
         .map_err(|e| {
+            tracing::warn!("sync_links signature verify failed: {e}");
             crate::core::logger::warn(
                 crate::core::logger::MOD_SUB,
-                &format!("云端订阅同步 Ed25519 验签失败，拒绝写入未签名链接：{e}"),
+                "云端订阅同步完整性校验未通过，已拒绝写入本次数据",
             );
             SyncError::Rejected(format!("signature_invalid: {e}"))
         })?;

@@ -1105,6 +1105,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.activeBoundIPv4 = latestPhy.ipv4
                 self.refreshOnDemandBypassIfNeeded(phyName: newIf, phyIPv4: latestPhy.ipv4)
                 self.isReloadingForNetworkChange = false
+                if self.pendingOutboundModeCheck {
+                    self.pendingOutboundModeCheck = false
+                    self.checkOutboundModeHotSwitchOnVpnQueue()
+                }
                 // 【APP69 任务2】软重启完成后的握手由 scheduleGoLanWarmup
                 // 内部的 kernel-start 统一触发，不再额外叠加 net-switch。
             }
@@ -1132,6 +1136,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.restartKernelOnCurrentQueue(newPhy: latestPhy)
                 self.refreshOnDemandBypassIfNeeded(phyName: latestPhy.name, phyIPv4: latestPhy.ipv4)
                 self.isReloadingForNetworkChange = false
+                if self.pendingOutboundModeCheck {
+                    self.pendingOutboundModeCheck = false
+                    self.checkOutboundModeHotSwitchOnVpnQueue()
+                }
             }
             self.pendingCellHandoverRestart = work
             self.vpnQueue.asyncAfter(deadline: .now() + 4.0, execute: work)
@@ -1251,7 +1259,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 NEIPv4Route(destinationAddress: epIP, subnetMask: "255.255.255.255")
             )
         }
-        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "180.76.76.76", "114.114.114.114"] {
+        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "119.28.28.28", "180.76.76.76", "114.114.114.114"] {
             excluded.append(
                 NEIPv4Route(destinationAddress: upstreamDNS, subnetMask: "255.255.255.255")
             )
@@ -1399,6 +1407,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.restartKernelOnCurrentQueue(newPhy: phy)
                 self.refreshOnDemandBypassIfNeeded(phyName: phy.name, phyIPv4: phy.ipv4)
                 self.isReloadingForNetworkChange = false
+                if self.pendingOutboundModeCheck {
+                    self.pendingOutboundModeCheck = false
+                    self.checkOutboundModeHotSwitchOnVpnQueue()
+                }
             }
             self.pendingConfigReload = work
             self.vpnQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
@@ -1497,6 +1509,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return mode.lowercased()
     }
 
+    /// 网络切换/配置重载期间若收到出站模式文件变更事件，置位并在重载完成后立即补检（仅在 vpnQueue 访问）
+    private var pendingOutboundModeCheck = false
+
     /// 运行期出站模式热更新 L3 excludedRoutes（必须在 vpnQueue 上调用，零内核重启）：
     /// - 切换至 global：移除 CN 直连网段排除，使国内 IPv4 流量同样经 TUN 走 GLOBAL 代理；
     /// - 切换回 rule / direct：恢复 158 条 CN 直连网段到 excludedRoutes，恢复硬件级直连效率；
@@ -1505,7 +1520,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stateLock.lock()
         let running = (currentState == .running)
         stateLock.unlock()
-        guard running, !isReloadingForNetworkChange else { return }
+        guard running else { return }
+        if isReloadingForNetworkChange {
+            pendingOutboundModeCheck = true
+            return
+        }
         guard let settings = lastAppliedTunSettings, let ipv4 = settings.ipv4Settings else { return }
 
         let nextMode = currentOutboundMode()
@@ -1516,9 +1535,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard nextMode != lastAppliedOutboundMode else { return }
         let prevExcludeCn = (lastAppliedOutboundMode != "global")
         let nextExcludeCn = (nextMode != "global")
-        lastAppliedOutboundMode = nextMode
         // rule <-> direct 之间 excludedRoutes 集合一致，无需触碰系统隧道网络设置
-        guard prevExcludeCn != nextExcludeCn else { return }
+        guard prevExcludeCn != nextExcludeCn else {
+            lastAppliedOutboundMode = nextMode
+            return
+        }
 
         var excluded: [NEIPv4Route] = []
         for cidrStr in loadGoLanBypassCidrs() {
@@ -1535,7 +1556,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 NEIPv4Route(destinationAddress: epIP, subnetMask: "255.255.255.255")
             )
         }
-        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "180.76.76.76", "114.114.114.114"] {
+        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "119.28.28.28", "180.76.76.76", "114.114.114.114"] {
             excluded.append(
                 NEIPv4Route(destinationAddress: upstreamDNS, subnetMask: "255.255.255.255")
             )
@@ -1553,10 +1574,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         ipv4.excludedRoutes = excluded
         setTunnelNetworkSettings(settings) { [weak self] error in
-            if let error = error {
-                self?.writeExtLog("WARN", "[Mode-HotSwitch] L3 路由热更新失败(\(nextMode)): \(error.localizedDescription)")
-            } else {
-                self?.writeExtLog("INFO", "[Mode-HotSwitch] 出站模式热切换(\(nextMode))：CN L3 排除=\(nextExcludeCn)")
+            guard let self = self else { return }
+            self.vpnQueue.async {
+                if let error = error {
+                    // 保持 lastAppliedOutboundMode 不变，允许下次事件或兜底周期自动重试
+                    self.writeExtLog("WARN", "[Mode-HotSwitch] L3 路由热更新失败(\(nextMode)): \(error.localizedDescription)")
+                } else {
+                    self.lastAppliedOutboundMode = nextMode
+                    self.clearNonLanClashConnections()
+                    self.writeExtLog("INFO", "[Mode-HotSwitch] 出站模式热切换(\(nextMode))：CN L3 排除=\(nextExcludeCn)")
+                    if self.currentOutboundMode() != nextMode {
+                        self.checkOutboundModeHotSwitchOnVpnQueue()
+                    }
+                }
             }
         }
     }
@@ -1848,7 +1878,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 223.6.6.6、119.29.29.29 备）以 /32 写入 excludedRoutes：iOS 内核
         // 强制这些 UDP 53 报文绕开 utun，从当前活跃物理网卡直接发出，
         // **永远不可能回环**，与 NEDNSSettings 中的虚拟地址 172.19.0.2 解耦。
-        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "180.76.76.76", "114.114.114.114"] {
+        for upstreamDNS in ["223.5.5.5", "223.6.6.6", "119.29.29.29", "119.28.28.28", "180.76.76.76", "114.114.114.114"] {
             excluded.append(
                 NEIPv4Route(destinationAddress: upstreamDNS, subnetMask: "255.255.255.255")
             )
@@ -2416,6 +2446,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         default:
             return
         }
+    }
+
+    /// L3 路由热切完成后仅关闭非 go-lan-* 的公网连接，消除异步 setTunnelNetworkSettings 窗口内的残留旧路径连接
+    private func clearNonLanClashConnections() {
+        let base = activeClashBase
+        let secret = activeClashSecret
+        guard !base.isEmpty, let listURL = URL(string: "\(base)/connections") else { return }
+        var listReq = URLRequest(url: listURL, timeoutInterval: 1.5)
+        if !secret.isEmpty {
+            listReq.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        }
+        URLSession.shared.dataTask(with: listReq) { [weak self] data, _, error in
+            guard error == nil, let data = data,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let conns = root["connections"] as? [[String: Any]]
+            else {
+                self?.clearClashConnections()
+                return
+            }
+            if conns.isEmpty { return }
+            let hasGoLan = conns.contains { c in
+                let chains = (c["chains"] as? [String]) ?? []
+                return chains.contains { $0.lowercased().hasPrefix("go-lan") }
+            }
+            if !hasGoLan {
+                self?.clearClashConnections()
+                return
+            }
+            for c in conns {
+                let chains = (c["chains"] as? [String]) ?? []
+                let isLan = chains.contains { $0.lowercased().hasPrefix("go-lan") }
+                if !isLan, let cid = c["id"] as? String, !cid.isEmpty,
+                   let delURL = URL(string: "\(base)/connections/\(cid)")
+                {
+                    var delReq = URLRequest(url: delURL, timeoutInterval: 1.0)
+                    delReq.httpMethod = "DELETE"
+                    if !secret.isEmpty {
+                        delReq.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+                    }
+                    URLSession.shared.dataTask(with: delReq).resume()
+                }
+            }
+        }.resume()
     }
 
     /// 清空内核中已失效的旧四元组连接（DELETE /connections）
@@ -3117,6 +3190,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var preservedDnsServers: [[String: Any]] = []
         var preservedDnsRules: [[String: Any]] = []
         var preservedCustomDnsRules: [[String: Any]] = []
+        var preservedPostGlobalDnsRules: [[String: Any]] = []
         if let oldDns = root["dns"] as? [String: Any] {
             if let servers = oldDns["servers"] as? [[String: Any]] {
                 for s in servers {
@@ -3135,7 +3209,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             if let oldRules = oldDns["rules"] as? [[String: Any]] {
+                var seenGlobalDnsRule = false
                 for r in oldRules {
+                    if (r["clash_mode"] as? String)?.lowercased() == "global" {
+                        seenGlobalDnsRule = true
+                        continue
+                    }
                     let server = (r["server"] as? String) ?? ""
                     let action = (r["action"] as? String) ?? ""
                     // 保留 Go Lan 家庭 DNS 规则（位于最前）
@@ -3174,14 +3253,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let suffixes = (r["domain_suffix"] as? [String]) ?? []
                         let keywords = (r["domain_keyword"] as? [String]) ?? []
                         let isResolverArpa = domains.contains("_dns.resolver.arpa")
+                        let isPrismDomain = domains.isEmpty && keywords.isEmpty && suffixes.count == 1 && suffixes[0] == "prism.sarl"
                         let isBuiltinCn = suffixes.contains("taobao.com") && suffixes.contains("alicdn.com")
                         let isBuiltinProxySuffix = suffixes.contains("openai.com") && suffixes.contains("googleapis.com")
                         let isBuiltinProxyKw = keywords.contains("openai") && keywords.contains("anthropic")
                         let isWgDomain = !wgServerDomains.isEmpty
                             && !domains.isEmpty
                             && domains.allSatisfy { wgServerDomains.contains($0) }
-                        if !isResolverArpa && !isBuiltinCn && !isBuiltinProxySuffix && !isBuiltinProxyKw && !isWgDomain {
-                            preservedCustomDnsRules.append(r)
+                        if !isResolverArpa && !isPrismDomain && !isBuiltinCn && !isBuiltinProxySuffix && !isBuiltinProxyKw && !isWgDomain {
+                            if seenGlobalDnsRule {
+                                preservedPostGlobalDnsRules.append(r)
+                            } else {
+                                preservedCustomDnsRules.append(r)
+                            }
                         }
                     }
                 }
@@ -3272,6 +3356,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "clash_mode": "global",
             "server": "dns-remote"
         ])
+        if !preservedPostGlobalDnsRules.isEmpty {
+            dnsRules.append(contentsOf: preservedPostGlobalDnsRules)
+        }
         dnsRules.append([
             // 【APP70 任务2.2】内置大陆核心域名后缀：iOS 扩展剥离
             // geosite: cn 后，规则模式下国内域名仍由本地 dns-direct 毫秒级解析
@@ -3325,7 +3412,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // 与 geosite 数据文件，保留会导致 sing-box 反复重试加载、推高启动内存与耗时。
             let hasGeosite = rule["geosite"] != nil
             let hasGeoip = rule["geoip"] != nil
-            return isDns || hasGeosite || hasGeoip
+            let directDnsCidrSet: Set<String> = [
+                "223.5.5.5/32", "223.6.6.6/32", "119.29.29.29/32",
+                "119.28.28.28/32", "180.76.76.76/32", "114.114.114.114/32"
+            ]
+            let portVal = rule["port"] as? Int
+            let isDupPort53 = rule.count == 2 && portVal == 53 && (rule["outbound"] as? String) == "dns-out"
+            let isDupPort853 = rule.count == 2 && portVal == 853 && (rule["outbound"] as? String) == "block"
+            let isDupPrivate = rule.count == 2 && (rule["ip_is_private"] as? Bool) == true && (rule["outbound"] as? String) == "direct"
+            let isDupDirectDns = rule.count == 2
+                && (rule["outbound"] as? String) == "direct"
+                && ((rule["ip_cidr"] as? [String]).map { !$0.isEmpty && $0.allSatisfy { directDnsCidrSet.contains($0) } } ?? false)
+            return isDns || hasGeosite || hasGeoip || isDupPort53 || isDupPort853 || isDupPrivate || isDupDirectDns
         }
 
         let finalDnsTag = dnsOutboundTag ?? "dns-out"
@@ -3533,7 +3631,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 之前。否则 dns-direct 发往 223.5.5.5:53 的查询会再次命中 53 劫持，
         // 触发 `DNS query loopback in transport[dns-direct]` 无限自环。
         finalHead.append([
-            "ip_cidr": ["223.5.5.5/32", "223.6.6.6/32", "119.29.29.29/32"],
+            "ip_cidr": ["223.5.5.5/32", "223.6.6.6/32", "119.29.29.29/32", "119.28.28.28/32", "180.76.76.76/32", "114.114.114.114/32"],
             "outbound": "direct"
         ])
         finalHead.append(contentsOf: headRules)
@@ -3642,7 +3740,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if (clashAPI["external_controller"] as? String ?? "").isEmpty {
             clashAPI["external_controller"] = "127.0.0.1:9090"
         }
-        if (clashAPI["default_mode"] as? String ?? "").isEmpty {
+        // 铁律：扩展启动/切网软重启/系统拉起时强制与 prism_outbound_mode.txt 对齐，
+        // 避免热切换模式后发生切网重启导致内核静默回退到旧 prism_config.json 的 default_mode。
+        let syncedMode = currentOutboundMode()
+        if syncedMode == "rule" || syncedMode == "global" || syncedMode == "direct" {
+            clashAPI["default_mode"] = syncedMode
+        } else if (clashAPI["default_mode"] as? String ?? "").isEmpty {
             clashAPI["default_mode"] = "rule"
         }
         experimental["clash_api"] = clashAPI

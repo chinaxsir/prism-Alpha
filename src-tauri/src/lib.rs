@@ -12,6 +12,128 @@ use tauri::{AppHandle, RunEvent, WindowEvent};
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
+/// 移动端全屏边缘到边缘视口与原生底色/外观同步（桌面端空操作，零影响 macOS 原生圆角与标题栏）。
+/// iOS 侧通过 Tauri 公开 `with_webview` 句柄关闭 `WKWebView.scrollView` 自动安全区缩进
+/// （`UIScrollViewContentInsetAdjustmentBehaviorNever = 2`），同步 `scrollView` / `UIWindow` 底色与
+/// `overrideUserInterfaceStyle`（不遍历任何子视图树、不设 `underPageBackgroundColor`、不改 `isOpaque`）。
+pub(crate) fn apply_mobile_chrome_inner(
+    win: &tauri::WebviewWindow,
+    theme_setting: &str,
+    resolved: &str,
+) {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let is_dark = resolved == "dark";
+        let (r_u8, g_u8, b_u8) = if is_dark { (0u8, 0u8, 0u8) } else { (242u8, 242u8, 247u8) };
+        let _ = win.set_background_color(Some(tauri::window::Color(r_u8, g_u8, b_u8, 255)));
+
+        #[cfg(target_os = "android")]
+        {
+            let _ = theme_setting;
+            crate::platform::android::apply_system_bars(is_dark);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let style: isize = match theme_setting {
+                "dark" => 2,  // UIUserInterfaceStyleDark
+                "light" => 1, // UIUserInterfaceStyleLight
+                _ => 0,       // UIUserInterfaceStyleUnspecified（保留跟随系统）
+            };
+            let (r, g, b) = (r_u8 as f64 / 255.0, g_u8 as f64 / 255.0, b_u8 as f64 / 255.0);
+            let _ = win.with_webview(move |wv| {
+                use objc2::runtime::{AnyObject, Bool};
+                use objc2::{class, msg_send};
+                #[cfg(target_pointer_width = "64")]
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct IosPoint {
+                    x: f64,
+                    y: f64,
+                }
+                #[cfg(target_pointer_width = "64")]
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct IosSize {
+                    w: f64,
+                    h: f64,
+                }
+                #[cfg(target_pointer_width = "64")]
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct IosRect {
+                    origin: IosPoint,
+                    size: IosSize,
+                }
+                #[cfg(target_pointer_width = "64")]
+                unsafe impl objc2::encode::Encode for IosPoint {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+                }
+                #[cfg(target_pointer_width = "64")]
+                unsafe impl objc2::encode::Encode for IosSize {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+                }
+                #[cfg(target_pointer_width = "64")]
+                unsafe impl objc2::encode::Encode for IosRect {
+                    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+                        "CGRect",
+                        &[IosPoint::ENCODING, IosSize::ENCODING],
+                    );
+                }
+                unsafe {
+                    let wk = wv.inner().cast::<AnyObject>();
+                    if wk.is_null() {
+                        return;
+                    }
+                    let ui_color: *mut AnyObject = msg_send![
+                        class!(UIColor),
+                        colorWithRed: r,
+                        green: g,
+                        blue: b,
+                        alpha: 1.0_f64
+                    ];
+                    let scroll_view: *mut AnyObject = msg_send![wk, scrollView];
+                    if !scroll_view.is_null() {
+                        // UIScrollViewContentInsetAdjustmentBehavior::Never = 2
+                        let _: () = msg_send![scroll_view, setContentInsetAdjustmentBehavior: 2isize];
+                        let _: () = msg_send![scroll_view, setAutomaticallyAdjustsScrollIndicatorInsets: Bool::NO];
+                        if !ui_color.is_null() {
+                            let _: () = msg_send![scroll_view, setBackgroundColor: ui_color];
+                        }
+                    }
+                    #[cfg(target_pointer_width = "64")]
+                    {
+                        let superview: *mut AnyObject = msg_send![wk, superview];
+                        if !superview.is_null() {
+                            let bounds: IosRect = msg_send![superview, bounds];
+                            if bounds.size.w > 0.0 && bounds.size.h > 0.0 {
+                                let _: () = msg_send![wk, setFrame: bounds];
+                            }
+                        }
+                    }
+                    let vc = wv.view_controller().cast::<AnyObject>();
+                    if !vc.is_null() {
+                        // UIRectEdgeAll = 15
+                        let _: () = msg_send![vc, setEdgesForExtendedLayout: 15usize];
+                        let _: () = msg_send![vc, setExtendedLayoutIncludesOpaqueBars: Bool::YES];
+                    }
+                    let ui_window: *mut AnyObject = msg_send![wk, window];
+                    if !ui_window.is_null() {
+                        if !ui_color.is_null() {
+                            let _: () = msg_send![ui_window, setBackgroundColor: ui_color];
+                        }
+                        let _: () = msg_send![ui_window, setOverrideUserInterfaceStyle: style];
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let _ = (win, theme_setting, resolved);
+}
+
 /// 桌面端退出状态守卫（防止 `app.exit(0)` 再次触发 `RunEvent::ExitRequested` 导致死循环无法退出）
 #[cfg(desktop)]
 static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -331,6 +453,19 @@ pub fn run() {
                 });
             }
 
+            // iOS 首帧即关闭 WKWebView.scrollView 自动安全区缩进并对齐冷启动底色，彻底消除底部留白
+            #[cfg(target_os = "ios")]
+            if let Some(win) = app.get_webview_window("main") {
+                let theme_pref = app
+                    .state::<core::state::AppState>()
+                    .settings
+                    .read()
+                    .theme
+                    .clone();
+                let initial_resolved = if theme_pref == "light" { "light" } else { "dark" };
+                apply_mobile_chrome_inner(&win, &theme_pref, initial_resolved);
+            }
+
             // 系统托盘与开机自启动路径自愈（仅桌面端；menu/tray API 在移动端被 cfg 移除）：
             // macOS 顶部状态栏：实时网速 + 快捷切换节点/模式/Pro 引擎菜单；
             // 若用户开启了开机自启动，启动时静默刷新一次可执行文件路径，防止覆盖安装或移动目录后失效。
@@ -371,6 +506,7 @@ pub fn run() {
             ipc::commands::get_core_status,
             ipc::commands::set_app_foreground,
             ipc::commands::app_window_control,
+            ipc::commands::sync_mobile_chrome,
             ipc::commands::open_external_url,
             ipc::commands::set_mode,
             ipc::commands::url_test,

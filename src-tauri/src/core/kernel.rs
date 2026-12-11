@@ -671,6 +671,27 @@ pub async fn try_reattach_running_kernel(
     }
     *state.started_at.write() = Some(std::time::Instant::now());
 
+    // 认领后台运行中的隧道后，强制将内核出站模式（及全局主节点）回对齐至用户持久化偏好
+    let (saved_mode, saved_node) = {
+        let s = state.settings.read();
+        (s.outbound_mode, s.selected_node.clone())
+    };
+    let reattach_api = state.kernel_api();
+    let target_mode = match saved_mode {
+        crate::core::state::OutboundMode::Rule => "rule",
+        crate::core::state::OutboundMode::Global => "global",
+        crate::core::state::OutboundMode::Direct => "direct",
+    };
+    if matches!(saved_mode, crate::core::state::OutboundMode::Global)
+        && let Some(node) = saved_node.as_deref()
+        && !node.is_empty()
+    {
+        let _ = reattach_api.select_proxy("GLOBAL", node).await;
+    }
+    if let Err(e) = reattach_api.patch_mode(target_mode).await {
+        tracing::warn!("[reattach] 对齐后台内核出站模式({target_mode})失败: {e}");
+    }
+
     tracing::info!("[reattach] 已认领后台运行中的隧道（api={api_addr}）");
     let _ = app.emit("proxies://changed", ());
     true
@@ -1137,25 +1158,56 @@ impl KernelApi {
     }
 
     /// 热切换出站模式：PATCH /configs {"mode": ...} 并回读 GET /configs 强校验。
-    /// 若内核因 mode-list 缺失目标模式而静默返回 HTTP 204 但未真正变更，主动返回 Err
+    /// 附加 2.5s 单次超时与 1 次瞬断/陈旧回读重试，若内核仍未真正变更则明确返回 Err
     /// 供上层自动触发配置重载自愈，绝不假成功。
     pub async fn patch_mode(&self, mode: &str) -> Result<()> {
         let target = mode.trim().to_ascii_lowercase();
-        let resp = self
-            .authed(shared_client().patch(format!("{}/configs", self.base)))
-            .json(&serde_json::json!({ "mode": target }))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("patch mode failed: HTTP {}", resp.status());
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let send_res = self
+                .authed(shared_client().patch(format!("{}/configs", self.base)))
+                .timeout(Duration::from_millis(2500))
+                .json(&serde_json::json!({ "mode": target }))
+                .send()
+                .await;
+            let resp = match send_res {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = Some(anyhow::anyhow!("patch mode failed: HTTP {}", resp.status()));
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    continue;
+                }
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(2000), self.get_mode()).await {
+                Ok(Ok(actual)) if actual == target => return Ok(()),
+                Ok(Ok(actual)) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "kernel mode did not change (expected '{target}', got '{actual}')"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(anyhow::anyhow!("verify kernel mode failed: {e}"));
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!("verify kernel mode timed out"));
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
         }
-        if let Ok(actual) = self.get_mode().await
-            && !actual.is_empty()
-            && actual != target
-        {
-            anyhow::bail!("kernel mode did not change (expected '{target}', got '{actual}')");
-        }
-        Ok(())
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("patch mode failed")))
     }
 
     /// 策略组整组测速：逐节点调用 /proxies/{name}/delay 并汇总为 map。
@@ -1420,23 +1472,47 @@ impl KernelApi {
         if !has_go_lan {
             return self.close_all_connections().await;
         }
-        for c in conns {
-            let is_lan = c
-                .get("chains")
-                .and_then(|ch| ch.as_array())
-                .is_some_and(|arr| {
-                    arr.iter().any(|item| {
-                        item.as_str()
-                            .is_some_and(|s| s.to_ascii_lowercase().starts_with("go-lan"))
-                    })
-                });
-            if !is_lan
-                && let Some(id) = c.get("id").and_then(|v| v.as_str())
-                && !id.is_empty()
-            {
-                let _ = self.close_connection(id).await;
-            }
+        let non_lan_ids: Vec<String> = conns
+            .iter()
+            .filter_map(|c| {
+                let is_lan = c
+                    .get("chains")
+                    .and_then(|ch| ch.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|item| {
+                            item.as_str()
+                                .is_some_and(|s| s.to_ascii_lowercase().starts_with("go-lan"))
+                        })
+                    });
+                if is_lan {
+                    return None;
+                }
+                c.get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+        if non_lan_ids.is_empty() {
+            return Ok(());
         }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        let mut set = tokio::task::JoinSet::new();
+        for id in non_lan_ids {
+            let api = self.clone();
+            let permit_sem = sem.clone();
+            set.spawn(async move {
+                let Ok(_permit) = permit_sem.acquire_owned().await else {
+                    return;
+                };
+                let _ = api
+                    .authed(shared_client().delete(format!("{}/connections/{}", api.base, id)))
+                    .timeout(Duration::from_millis(400))
+                    .send()
+                    .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
         Ok(())
     }
 
@@ -1625,7 +1701,7 @@ pub(crate) async fn auto_select_best_proxy(
         }
     }
     if state.settings.read().close_connections_on_switch {
-        if let Err(e) = api.close_all_connections().await {
+        if let Err(e) = api.close_non_lan_connections().await {
             tracing::warn!("自动选节点后清理旧连接失败: {e}");
         }
     }
@@ -1684,6 +1760,17 @@ async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppH
             180
         };
         tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+        // 直连模式下不探测代理节点、不触发故障转移断连（降功耗且绝不打断用户直连/Go Lan 会话）
+        if app_handle
+            .state::<crate::core::state::AppState>()
+            .settings
+            .read()
+            .outbound_mode
+            == crate::core::state::OutboundMode::Direct
+        {
+            consecutive_failures = 0;
+            continue;
+        }
         let (running, fg_after, now_today) = {
             let st = app_handle.state::<crate::core::state::AppState>();
             (

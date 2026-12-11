@@ -1,6 +1,12 @@
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
-import { getGoAimSnapshot } from "@/api/ipc";
+import { getGoAimSnapshot, setOutboundMode as ipcSetOutboundMode, syncMobileChrome } from "@/api/ipc";
+import { isMobile } from "@/pro/gating";
+
+/** 全站共享的出站模式切换协调状态（跨 TitleBar / Dashboard / 快捷入口单轨 latest-wins） */
+let outboundSwitchSeq = 0;
+let outboundInFlight = 0;
+let settledOutboundMode: OutboundMode = "rule";
 
 import type { Language, ThemePref } from "@/stores/prefs";
 import type {
@@ -98,6 +104,9 @@ export function applyThemeToDom(themeSetting: ThemeSetting): "dark" | "light" {
     document.head.appendChild(meta);
   }
   meta.setAttribute("content", bg);
+  if (typeof window !== "undefined" && isMobile()) {
+    void syncMobileChrome(themeSetting, resolved).catch(() => undefined);
+  }
   return resolved;
 }
 
@@ -265,6 +274,10 @@ interface CoreState {
   setStatus: (s: CoreStatus) => void;
   setMode: (m: RunMode) => void;
   setOutboundMode: (m: OutboundMode) => void;
+  /** 由后端状态轮询/广播驱动的模式对齐：若本地存在在途切换请求则忽略陈旧回包，防滑块回弹 */
+  syncOutboundModeFromBackend: (m: OutboundMode) => void;
+  /** 统一出站模式切换入口（乐观更新 + 全站共享 latest-wins 序号 + 失败精确回滚至最近权威态） */
+  switchOutboundMode: (next: OutboundMode) => Promise<void>;
   setTrafficRate: (up: number, down: number) => void;
   setMemoryUsage: (bytes: number) => void;
   setUptime: (secs: number) => void;
@@ -391,7 +404,40 @@ export const useCoreStore = create<CoreState>((set, get) => ({
 
   setStatus: (status) => set({ status }),
   setMode: (mode) => set({ mode }),
-  setOutboundMode: (outboundMode) => set({ outboundMode }),
+  setOutboundMode: (outboundMode) => {
+    if (outboundInFlight === 0) settledOutboundMode = outboundMode;
+    set((s) => ({ outboundMode, settings: { ...s.settings, outboundMode } }));
+  },
+  syncOutboundModeFromBackend: (outboundMode) => {
+    if (outboundInFlight > 0) return;
+    settledOutboundMode = outboundMode;
+    const cur = get();
+    if (cur.outboundMode === outboundMode && cur.settings.outboundMode === outboundMode) return;
+    set((s) => ({ outboundMode, settings: { ...s.settings, outboundMode } }));
+  },
+  switchOutboundMode: async (next) => {
+    if (next === get().outboundMode && outboundInFlight === 0) return;
+    const seq = ++outboundSwitchSeq;
+    outboundInFlight += 1;
+    const rollbackTo = settledOutboundMode;
+    set((s) => ({ outboundMode: next, settings: { ...s.settings, outboundMode: next } }));
+    try {
+      await ipcSetOutboundMode(next);
+      if (seq === outboundSwitchSeq) {
+        settledOutboundMode = next;
+      }
+    } catch (err) {
+      if (seq === outboundSwitchSeq) {
+        set((s) => ({
+          outboundMode: rollbackTo,
+          settings: { ...s.settings, outboundMode: rollbackTo },
+        }));
+        throw err;
+      }
+    } finally {
+      outboundInFlight = Math.max(0, outboundInFlight - 1);
+    }
+  },
   setTrafficRate: (upSpeed, downSpeed) => set({ upSpeed, downSpeed }),
   setMemoryUsage: (memoryUsage) => set({ memoryUsage }),
   setUptime: (uptimeSecs) => set({ uptimeSecs }),

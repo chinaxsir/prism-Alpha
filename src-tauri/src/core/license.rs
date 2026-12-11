@@ -980,13 +980,22 @@ struct ActivateResponse {
     token: Option<crate::core::ed25519_verify::SignedEnvelope>,
 }
 
+/// 兼容服务端显式返回 JSON `null` 的字符串字段（`#[serde(default)]` 仅覆盖缺省键，不覆盖显式 `null`）
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// GET /api/license/status 响应
 #[derive(Deserialize)]
 struct StatusResponse {
     valid: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     plan: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     status: String,
     expires_at: Option<String>,
     /// 验签通过的 signed.payload 中的 expiresAt（Unix 秒），优先于未签名顶层字段
@@ -1288,9 +1297,10 @@ async fn fetch_status(
             now,
         )
         .map_err(|e| {
+            tracing::warn!("license status signature verify failed: {e}");
             crate::core::logger::warn(
                 crate::core::logger::MOD_PRO,
-                &format!("GET /api/license/status Ed25519 验签失败：{e}"),
+                "授权状态完整性校验未通过，已拒绝采信本次响应",
             );
             StatusError::Rejected(401, format!("signature_invalid: {e}"))
         })?;
@@ -1328,10 +1338,7 @@ async fn fetch_status(
         status.max_seats = claims.max_seats.or(p_max).or(status.max_seats);
         status.used_seats = claims.used_seats.or(p_used).or(status.used_seats);
     } else {
-        crate::core::logger::info(
-            crate::core::logger::MOD_PRO,
-            "GET /api/license/status 返回扁平 JSON（无 signed 信封），直接采信",
-        );
+        crate::core::logger::info(crate::core::logger::MOD_PRO, "已同步授权状态快照");
     }
     // 顶层与嵌套对象多别名 + devices 数组计数兜底（若签名 payload 未携带 used_seats 则补齐）
     let (r_max, r_used) = extract_seat_counts(&root);
@@ -1344,6 +1351,7 @@ async fn fetch_status(
 const MAX_SEAT_KEYS: &[&str] = &[
     "max_seats",
     "maxSeats",
+    "seats",
     "seat_limit",
     "seatLimit",
     "max_devices",

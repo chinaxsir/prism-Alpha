@@ -45,7 +45,6 @@ import {
   getCoreStatus,
   getRuntimeSnapshot,
   getSettings,
-  setOutboundMode,
   startCore,
   stopCore,
   takePendingQuickAction,
@@ -77,26 +76,37 @@ export default function App() {
     if (mainRef.current) mainRef.current.scrollTop = 0;
   }, [location.pathname]);
 
-  // 移动端软键盘收起或屏幕旋转后将外层 WebView 滚动偏移归零，防止底部残余露白带
+  // 移动端软键盘收起、visualViewport 缩放或屏幕旋转后复位外层 WebView 滚动偏移（80ms + 320ms 覆盖 iOS 键盘退场动画）
   useEffect(() => {
     if (desktop) return;
-    let timer: number | null = null;
-    const resetWindowScroll = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        const active = document.activeElement?.tagName;
-        if (active === "INPUT" || active === "TEXTAREA" || active === "SELECT") return;
-        if (window.scrollX !== 0 || window.scrollY !== 0) {
-          window.scrollTo(0, 0);
-        }
-      }, 80);
+    const timers: number[] = [];
+    const clearTimers = () => {
+      while (timers.length > 0) {
+        const id = timers.pop();
+        if (id !== undefined) window.clearTimeout(id);
+      }
     };
+    const flushScroll = () => {
+      const active = document.activeElement?.tagName;
+      if (active === "INPUT" || active === "TEXTAREA" || active === "SELECT") return;
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    const resetWindowScroll = () => {
+      clearTimers();
+      timers.push(window.setTimeout(flushScroll, 80));
+      timers.push(window.setTimeout(flushScroll, 320));
+    };
+    const vv = window.visualViewport;
     window.addEventListener("focusout", resetWindowScroll);
     window.addEventListener("orientationchange", resetWindowScroll);
+    vv?.addEventListener("resize", resetWindowScroll);
     return () => {
-      if (timer !== null) window.clearTimeout(timer);
+      clearTimers();
       window.removeEventListener("focusout", resetWindowScroll);
       window.removeEventListener("orientationchange", resetWindowScroll);
+      vv?.removeEventListener("resize", resetWindowScroll);
     };
   }, [desktop]);
   const initPro = useProStore((s) => s.init);
@@ -129,7 +139,7 @@ export default function App() {
         const st = await withIpcTimeout(getCoreStatus());
         store.setStatus(st.status);
         store.setMode(st.mode);
-        if (st.outboundMode) store.setOutboundMode(st.outboundMode);
+        if (st.outboundMode) store.syncOutboundModeFromBackend(st.outboundMode);
         if (st.goLanProfileTransportMap) {
           store.setGoLanTransportMap(st.goLanProfileTransportMap);
         }
@@ -187,6 +197,7 @@ export default function App() {
         // 【APP-10 任务4】settings 写入全局 store：设置页各开关
         // （allowLan/ipv6/blockQuic 等）首帧直接读取真实状态，零闪烁
         useCoreStore.getState().setSettings(s);
+        if (s.outboundMode) useCoreStore.getState().syncOutboundModeFromBackend(s.outboundMode);
       })
       .catch(() => undefined);
   }, [setLanguage, setTheme]);
@@ -261,12 +272,12 @@ export default function App() {
     listen<UserSettings>("settings://updated", (e) => {
       if (e.payload) {
         store.setSettings(e.payload);
-        if (e.payload.outboundMode) store.setOutboundMode(e.payload.outboundMode);
+        if (e.payload.outboundMode) store.syncOutboundModeFromBackend(e.payload.outboundMode);
       }
     }).then((fn) => unsubs.push(fn));
     listen<OutboundMode>("outbound-mode://changed", (e) => {
       if (e.payload === "rule" || e.payload === "global" || e.payload === "direct") {
-        store.setOutboundMode(e.payload);
+        store.syncOutboundModeFromBackend(e.payload);
       }
     }).then((fn) => unsubs.push(fn));
     listen<GoLanSettings>("go-lan://updated", (e) => {
@@ -402,7 +413,7 @@ export default function App() {
       store.setUptime(uptimeSecs);
       // IPA-12：对齐连接起始基准时钟（亮屏 0ms 差值渲染）
       store.syncStartedAt({ status, uptimeSecs, startedAtMs });
-      if (outboundMode) store.setOutboundMode(outboundMode);
+      if (outboundMode) store.syncOutboundModeFromBackend(outboundMode);
       // 状态切换（启动/停止/重启）后立即对齐一次后端快照
       if (status === "stopped") store.clearRuntime();
       void refreshRuntime();
@@ -424,9 +435,15 @@ export default function App() {
 
   // 移动端系统级快捷入口统一执行器（Android 通知栏磁贴 / 桌面长按快捷方式 / iOS 主屏快捷动作 / prism://）
   useEffect(() => {
+    let lastAct = "";
+    let lastActAt = 0;
     const runQuickAction = async (raw: string | null | undefined) => {
       const act = (raw ?? "").trim().toLowerCase();
       if (!act) return;
+      const now = Date.now();
+      if (act === lastAct && now - lastActAt < 600) return;
+      lastAct = act;
+      lastActAt = now;
       const store = useCoreStore.getState();
       try {
         if (act === "start" || (act === "toggle" && store.status !== "running")) {
@@ -441,8 +458,7 @@ export default function App() {
           }
         } else if (act === "mode:rule" || act === "mode:global" || act === "mode:direct") {
           const next = act.split(":")[1] as OutboundMode;
-          await setOutboundMode(next);
-          store.setOutboundMode(next);
+          await store.switchOutboundMode(next);
         }
       } catch (e) {
         toast.error(sanitizeUiErrorText(e, lang));
@@ -463,6 +479,8 @@ export default function App() {
     };
     document.addEventListener("visibilitychange", onVisible);
     const unlisten = listen<string>("prism://quick-action", (event) => {
+      // 同步清空原生 pending 槽，防止暖唤醒时事件 + visibilitychange 重复执行同一动作
+      void takePendingQuickAction().catch(() => undefined);
       void runQuickAction(event.payload);
     });
     return () => {
@@ -743,7 +761,7 @@ export default function App() {
       {isMobile() && (
         <div
           className="w-full shrink-0 bg-surface"
-          style={{ height: "max(env(safe-area-inset-top, 0px), 48px)" }}
+          style={{ height: "max(env(safe-area-inset-top, 0px), var(--prism-safe-top, 0px), 48px)" }}
         />
       )}
       <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">

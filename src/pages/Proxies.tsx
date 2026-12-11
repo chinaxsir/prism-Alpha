@@ -295,7 +295,7 @@ export default function Proxies() {
     getCoreStatus()
       .then((d) => {
         setMainSelectorName(d.mainSelector ?? "");
-        if (d.outboundMode) useCoreStore.getState().setOutboundMode(d.outboundMode);
+        if (d.outboundMode) useCoreStore.getState().syncOutboundModeFromBackend(d.outboundMode);
         loadProxies(d.mainSelector ?? "");
       })
       .catch(() => loadProxies());

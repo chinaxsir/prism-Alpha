@@ -38,6 +38,12 @@ class PrismVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null && tunFd == null) {
+            Log.w(TAG, "recreated with null intent and no active tunnel; stopping stale service")
+            shutdown()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_DISCONNECT) {
             Log.i(TAG, "disconnect triggered from notification action")
             if (!PrismVpnBridge.tryDispatchQuickActionDirectly(this, "stop")) {
@@ -50,8 +56,8 @@ class PrismVpnService : VpnService() {
             }
             return START_NOT_STICKY
         }
-        // 桥已在 onCreate 完成 attach；保持粘性以应对系统回收
-        return START_STICKY
+        // 桥已在 onCreate 完成 attach；避免进程被杀后系统以 null intent 复活出无内核的假连接通知
+        return START_NOT_STICKY
     }
 
     // 由 Go（经 JNI）在 libbox 启动时调用

@@ -679,6 +679,10 @@ pub struct AppState {
     /// 本会话是否刚由用户正常执行过 stop_core：为 true 时下次点启动跳过无意义的
     /// 后台残留隧道认领（消除重复读大 JSON + 探测未监听端口延迟）
     pub clean_stop_in_session: std::sync::atomic::AtomicBool,
+    /// 出站模式切换异步串行互斥锁：防止快速连切（规则/全局/直连）并发竞争导致内核与设置漂移
+    pub outbound_mode_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// 设置落盘串行锁：保证磁盘 settings.json 与内存 RwLock 严格同序更新
+    settings_disk_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -763,6 +767,8 @@ impl AppState {
             version_policy: RwLock::new(None),
             reattach_attempted: std::sync::atomic::AtomicBool::new(false),
             clean_stop_in_session: std::sync::atomic::AtomicBool::new(false),
+            outbound_mode_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            settings_disk_lock: Mutex::new(()),
         }
     }
 
@@ -846,11 +852,25 @@ impl AppState {
         unlocked && !super::license::is_expired(&self.entitlement.read(), now)
     }
 
-    /// 保存设置到内存 + settings.json
+    /// 保存设置到内存 + settings.json（串行加锁防止并发写盘反转最终态）
     pub fn save_settings(&self, next: UserSettings) -> anyhow::Result<()> {
+        let _disk_guard = self.settings_disk_lock.lock();
         super::store::save_settings(&self.data_dir, &next)?;
         *self.settings.write() = next;
         Ok(())
+    }
+
+    /// 原子修改单个或少量设置字段并落盘，避免跨 await 写回过期整包快照覆盖并发修改
+    pub fn update_settings_with<F>(&self, mutate: F) -> anyhow::Result<UserSettings>
+    where
+        F: FnOnce(&mut UserSettings),
+    {
+        let _disk_guard = self.settings_disk_lock.lock();
+        let mut next = self.settings.read().clone();
+        mutate(&mut next);
+        super::store::save_settings(&self.data_dir, &next)?;
+        *self.settings.write() = next.clone();
+        Ok(next)
     }
 
     /// 【APP55 任务4】清空瞬时运行时数据（内核停止/启动时调用）。
@@ -1165,6 +1185,7 @@ impl AppState {
     fn status_payload(&self) -> serde_json::Value {
         let status = *self.status.read();
         let mode = *self.mode.read();
+        let outbound_mode = self.settings.read().outbound_mode;
         let main_selector = self.main_selector.read().clone();
         let uptime_secs = self
             .started_at
@@ -1175,6 +1196,7 @@ impl AppState {
         serde_json::json!({
             "status": status,
             "mode": mode,
+            "outboundMode": outbound_mode,
             "uptimeSecs": uptime_secs,
             "startedAtMs": started_at_ms,
             "mainSelector": main_selector,

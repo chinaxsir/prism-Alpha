@@ -5156,7 +5156,7 @@ async fn lock_node(
     }
     let _ = api.select_proxy("GLOBAL", &best.node_name).await;
     if close_conns {
-        let _ = api.close_all_connections().await;
+        let _ = api.close_non_lan_connections().await;
     }
 
     *state.aim_locked_node.write() = Some(best.node_name.clone());

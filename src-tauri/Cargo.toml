@@ -117,6 +117,10 @@ tauri-plugin-iap = "0.9"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
+# iOS 全屏视口与外观同步：直接复用作依赖树内已有的 objc2（零新增 crate 下载）
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

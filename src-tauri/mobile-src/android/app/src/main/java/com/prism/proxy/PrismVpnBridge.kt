@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.VpnService
@@ -16,9 +18,16 @@ import android.os.Looper
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -108,13 +117,99 @@ object PrismVpnBridge {
         }
     }
 
+    @Volatile
+    private var lastSafeTopDp = -1
+    @Volatile
+    private var lastSafeBottomDp = -1
+
     // 由 MainActivity.onCreate（super.onCreate 之后）调用：此时 Context 与 Intent 均已就绪，
-    // 可安全注册桌面动态快捷方式并处理冷启动携带的磁贴/深度链接动作。
+    // 配置全面屏透明 Edge-to-Edge 系统栏、注入旧版 WebView 安全区 CSS 变量兜底，
+    // 并注册桌面动态快捷方式及处理冷启动携带的磁贴/深度链接动作。
     @JvmStatic
     fun onActivityCreated(activity: ComponentActivity) {
         this.activity = activity
+        val nightMask = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        applyEdgeToEdgeWindow(activity, nightMask == Configuration.UI_MODE_NIGHT_YES)
+        installSafeAreaInsetsBridge(activity)
         registerDynamicShortcuts(activity)
         handleNewIntent(activity.intent)
+    }
+
+    // 供 Rust sync_mobile_chrome 经 JNI 在主题解析/切换后实时更新系统栏底色与图标明暗
+    @JvmStatic
+    fun applySystemBars(isDark: Boolean) {
+        val act = this.activity ?: return
+        act.runOnUiThread {
+            applyEdgeToEdgeWindow(act, isDark)
+            pushSafeAreaVars(act)
+        }
+    }
+
+    private fun applyEdgeToEdgeWindow(act: ComponentActivity, isDark: Boolean) {
+        try {
+            val window = act.window ?: return
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            val bgColor = if (isDark) Color.BLACK else Color.rgb(242, 242, 247)
+            window.decorView.setBackgroundColor(bgColor)
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !isDark
+            controller.isAppearanceLightNavigationBars = !isDark
+        } catch (t: Throwable) {
+            Log.w(TAG, "applyEdgeToEdgeWindow failed", t)
+        }
+    }
+
+    private fun installSafeAreaInsetsBridge(act: ComponentActivity) {
+        try {
+            val decor = act.window?.decorView ?: return
+            ViewCompat.setOnApplyWindowInsetsListener(decor) { _, insets ->
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                val density = act.resources.displayMetrics.density.coerceAtLeast(1f)
+                val topDp = (bars.top / density + 0.5f).toInt().coerceAtLeast(0)
+                val bottomDp = (bars.bottom / density + 0.5f).toInt().coerceAtLeast(0)
+                if (topDp != lastSafeTopDp || bottomDp != lastSafeBottomDp) {
+                    lastSafeTopDp = topDp
+                    lastSafeBottomDp = bottomDp
+                    pushSafeAreaVars(act)
+                }
+                insets
+            }
+            ViewCompat.requestApplyInsets(decor)
+        } catch (t: Throwable) {
+            Log.w(TAG, "installSafeAreaInsetsBridge failed", t)
+        }
+    }
+
+    private fun pushSafeAreaVars(act: ComponentActivity) {
+        if (lastSafeTopDp < 0 && lastSafeBottomDp < 0) return
+        val top = lastSafeTopDp.coerceAtLeast(0)
+        val bottom = lastSafeBottomDp.coerceAtLeast(0)
+        val webView = findWebView(act.window?.decorView) ?: return
+        val js = "document.documentElement.style.setProperty('--prism-safe-top','${top}px');" +
+            "document.documentElement.style.setProperty('--prism-safe-bottom','${bottom}px');"
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun findWebView(root: View?): WebView? {
+        if (root == null) return null
+        if (root is WebView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findWebView(root.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
     }
 
     // 系统 VPN 授权检查：

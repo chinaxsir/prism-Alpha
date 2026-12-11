@@ -4074,6 +4074,7 @@ dependencies = [
  "jni",
  "jsonwebtoken",
  "libc",
+ "objc2",
  "once_cell",
  "parking_lot",
  "pinyin",

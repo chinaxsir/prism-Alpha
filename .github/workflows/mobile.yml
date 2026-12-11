@@ -951,6 +951,13 @@ jobs:
           # 主程序
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Info.plist"
+          # 铁律校验：确保 UILaunchStoryboardName 存在，防止全面屏 iPhone/iPad 退化为上下黑边兼容模式
+          LAUNCH_SB=$(/usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "$APP/Info.plist" 2>/dev/null || true)
+          if [ -z "$LAUNCH_SB" ]; then
+            echo "::error::UILaunchStoryboardName missing from $APP/Info.plist (would disable full-screen layout)"
+            exit 1
+          fi
+          echo "UILaunchStoryboardName=$LAUNCH_SB"
 
           if [ -n "$APPEX" ]; then
             # 核心：大版本、小版本与主程序一字不差

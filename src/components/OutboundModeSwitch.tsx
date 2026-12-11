@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Sliders, Globe, Power } from "lucide-react";
 import clsx from "clsx";
 
-import { setOutboundMode } from "@/api/ipc";
 import { useCoreStore, type OutboundMode } from "@/stores/core";
 import { toast } from "@/components/ui/Toast";
 import { useTranslation } from "@/i18n";
@@ -17,27 +16,17 @@ const MODES: { key: OutboundMode; labelKey: string; Icon: typeof Globe }[] = [
 /**
  * 出站模式快捷切换条（仪表盘 / 节点页共用）。
  * - 切换成功保持静默（仅滑块与高亮色即时响应，不弹打扰式 Toast）；
- * - 失败时自动回滚至切换前模式并提示友好错误；
- * - 使用请求序号 latest-wins 并发守卫，支持用户连续快切而不锁死按钮。
+ * - 委托 useCoreStore.switchOutboundMode 共享全站 latest-wins 序号与权威回滚态。
  */
 export default function OutboundModeSwitch() {
   const { t, resolved: lang } = useTranslation();
   const mode = useCoreStore((s) => s.outboundMode);
-  const setStoreMode = useCoreStore((s) => s.setOutboundMode);
-  const reqSeqRef = useRef(0);
-  const settledModeRef = useRef<OutboundMode>(mode);
   const [animReady, setAnimReady] = useState(false);
 
   useEffect(() => {
     const raf = requestAnimationFrame(() => setAnimReady(true));
     return () => cancelAnimationFrame(raf);
   }, []);
-
-  useEffect(() => {
-    if (reqSeqRef.current === 0) {
-      settledModeRef.current = mode;
-    }
-  }, [mode]);
 
   const activeIndex = Math.max(
     0,
@@ -46,19 +35,10 @@ export default function OutboundModeSwitch() {
 
   const choose = async (key: OutboundMode) => {
     if (key === mode) return;
-    const seq = ++reqSeqRef.current;
-    const rollbackTo = settledModeRef.current;
-    setStoreMode(key);
     try {
-      await setOutboundMode(key);
-      if (seq === reqSeqRef.current) {
-        settledModeRef.current = key;
-      }
+      await useCoreStore.getState().switchOutboundMode(key);
     } catch (e) {
-      if (seq === reqSeqRef.current) {
-        setStoreMode(rollbackTo);
-        toast.error(t("toast.outboundFailed", { error: sanitizeUiErrorText(e, lang) }));
-      }
+      toast.error(t("toast.outboundFailed", { error: sanitizeUiErrorText(e, lang) }));
     }
   };
 

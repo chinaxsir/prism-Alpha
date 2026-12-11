@@ -461,7 +461,7 @@ export default function Settings() {
         useCoreStore.getState().setMode(data.mode);
         // 出站模式以内核当前状态为权威（热切换后与 settings.json 一致）
         if (data.outboundMode) {
-          useCoreStore.getState().setOutboundMode(data.outboundMode);
+          useCoreStore.getState().syncOutboundModeFromBackend(data.outboundMode);
           // 表单同步内核当前模式：避免用户在仪表盘切换后，设置页「保存」
           // 把过期的 form.outboundMode 覆盖回 settings.json
           setForm((f) => ({ ...f, outboundMode: data.outboundMode }));

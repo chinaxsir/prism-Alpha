@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Globe,
@@ -14,11 +14,12 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import clsx from "clsx";
 
-import { setOutboundMode, startCore, stopCore } from "@/api/ipc";
+import { startCore, stopCore } from "@/api/ipc";
 import { toast } from "@/components/ui/Toast";
 import { translateBackendMessage, useTranslation } from "@/i18n";
 import { isDesktop, isMacOS } from "@/pro/gating";
 import { useCoreStore, type OutboundMode } from "@/stores/core";
+import { sanitizeUiErrorText } from "@/utils/errorSanitizer";
 import { formatUptime } from "@/utils/format";
 
 const OUTBOUND_MODES: Array<{ key: OutboundMode; labelKey: string; icon: typeof Sliders }> = [
@@ -43,8 +44,6 @@ export default function TitleBar() {
   const startedAtMs = useCoreStore((s) => s.startedAtMs);
   const uptimeSecs = useCoreStore((s) => s.uptimeSecs);
 
-  const modeSeqRef = useRef(0);
-  const settledModeRef = useRef<OutboundMode>(outboundMode);
   const [animReady, setAnimReady] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
   const [tick, setTick] = useState(0);
@@ -53,12 +52,6 @@ export default function TitleBar() {
     const raf = requestAnimationFrame(() => setAnimReady(true));
     return () => cancelAnimationFrame(raf);
   }, []);
-
-  useEffect(() => {
-    if (modeSeqRef.current === 0) {
-      settledModeRef.current = outboundMode;
-    }
-  }, [outboundMode]);
 
   const activeModeIdx = Math.max(
     0,
@@ -102,23 +95,14 @@ export default function TitleBar() {
 
   const switchOutbound = async (next: OutboundMode) => {
     if (next === outboundMode) return;
-    const seq = ++modeSeqRef.current;
-    const rollbackTo = settledModeRef.current;
-    useCoreStore.getState().setOutboundMode(next);
     try {
-      await setOutboundMode(next);
-      if (seq === modeSeqRef.current) {
-        settledModeRef.current = next;
-      }
+      await useCoreStore.getState().switchOutboundMode(next);
     } catch (e) {
-      if (seq === modeSeqRef.current) {
-        useCoreStore.getState().setOutboundMode(rollbackTo);
-        toast.error(
-          t("toast.outboundFailed", {
-            error: translateBackendMessage(String(e), lang),
-          }),
-        );
-      }
+      toast.error(
+        t("toast.outboundFailed", {
+          error: sanitizeUiErrorText(e, lang),
+        }),
+      );
     }
   };
 
