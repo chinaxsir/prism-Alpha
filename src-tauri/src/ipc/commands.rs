@@ -677,12 +677,13 @@ async fn run_post_ready_node_optimization(app_handle: AppHandle, reason: &'stati
     }
 }
 
-/// 【APP82 任务3.2.1 / 启动加速】内核就绪后在后台执行启动/重启择优：
-/// 桌面/Android 仅留 200ms 缓冲，iOS 留 400ms 待 utun 路由稳定，大幅缩短启动后首包择优等待。
+/// 【APP82 任务3.2.1 / 启动加速】内核就绪后在后台执行启动/重启择优（不阻塞前端启动返回）：
+/// 桌面/Android 留 200ms 缓冲，iOS 留 1000ms 待 utun 路由与 Go Lan 首次握手收敛，
+/// 避免在隧道首帧尚未稳定时抢跑 Go AIM 快筛造成全量超时误杀。
 fn spawn_post_start_node_optimization(app_handle: AppHandle, _state: &AppState) {
     tauri::async_runtime::spawn(async move {
         #[cfg(target_os = "ios")]
-        let settle_ms = 400u64;
+        let settle_ms = 1000u64;
         #[cfg(not(target_os = "ios"))]
         let settle_ms = 200u64;
         tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
@@ -4479,9 +4480,16 @@ async fn run_all_delays(
                                 .unwrap_or(0) as u32
                         }
                     } else if running {
-                        // 手动测速保留 TLS 兜底，避免单一 204 端点异常误杀可用节点。
+                        // 手动测速：先经内核双端点 204 真实代理测速（gstatic + Cloudflare），
+                        // 均失败再回落 TLS 握手兜底，避免单一 204 端点受限误杀可用节点。
                         if let Some(d) = api
                             .test_delay(&n.name, "http://www.gstatic.com/generate_204", 2500)
+                            .await
+                            .filter(|d| *d >= 5)
+                        {
+                            d as u32
+                        } else if let Some(d) = api
+                            .test_delay(&n.name, "http://cp.cloudflare.com/generate_204", 2500)
                             .await
                             .filter(|d| *d >= 5)
                         {

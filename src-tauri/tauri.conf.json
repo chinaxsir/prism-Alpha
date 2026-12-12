@@ -44,7 +44,7 @@
     }
   },
   "productName": "Prism",
-  "version": "0.4.47",
+  "version": "0.4.48",
   "identifier": "com.prism.proxy",
   "plugins": {},
   "app": {

@@ -648,11 +648,13 @@ export default function Dashboard() {
   };
 
   // ---- 【v0.4.17 任务3】Pro 引擎状态：胶囊只放「短状态」，长句仅出现在底行简介 ----
-  // 旧实现把长描述同时塞进状态胶囊与副标题，移动端出现同一句话重复两遍，
-  // 且挤压掉 Go Lan / Go Cus 的「配置」按钮。
-  const aimRated = Object.keys(aim?.results ?? {}).length;
+  // 仅统计本轮或历史有效存活节点（delayMs > 0），避免全部超时写入的 dead_result 占位被误报为「已优选 · N 节点」。
+  const aimAliveCount = Object.values(aim?.results ?? {}).filter(
+    (r) => (r.delayMs ?? 0) > 0 && (r.delayMs ?? 0) < 3500,
+  ).length;
+  const aimFailed = Boolean(aim?.enabled && aimProgress.phase === "ERROR");
   // 【v0.4.19 任务2.2】完成态加固：后端在 28/28 后若 running 尚未收敛，
-  // 前端也必须立即判定为「已优选」，绝不再卡在「探测中 28/28」。
+  // 前端也必须立即判定为完成，绝不再卡在「探测中 28/28」。
   const isAimProbing = Boolean(
     aimProgress.running &&
     aimProgress.phase !== "FINISHED" &&
@@ -671,9 +673,13 @@ export default function Dashboard() {
     : aimRunning
       ? t("engine.status.probing", {
           done: aimProgress.done,
-          total: aimProgress.total || aimRated,
+          total: aimProgress.total || aimAliveCount || nodes.length,
         })
-      : t("engine.status.optimized", { count: aimRated });
+      : aimFailed
+        ? t("proxies.aimBoard.error")
+        : aimAliveCount > 0
+          ? t("engine.status.optimized", { count: aimAliveCount })
+          : t("engine.status.active");
   // Go AIM 底行：探测中动态展示当前检测节点与进度，平时展示功能简介
   const aimDesc = aimRunning
     ? t("dashboard.aim.probingDetail", {
@@ -1087,8 +1093,8 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* 第二层：实时吞吐与 60s 双轨波形卡（弹性占满中间区域，960×640 最小窗口下亦可单屏展示） */}
-        <div className="flex-1 flex flex-col min-h-[168px]">
+        {/* 第二层：实时吞吐与 60s 双轨波形卡（有界弹性布局：既保证 960×640 单屏无滚动，也避免高屏留出过长空白带） */}
+        <div className="flex-1 flex flex-col min-h-[168px] max-h-[260px]">
           <TrafficWaveformCard
             down={smoothDown}
             up={smoothUp}
@@ -1117,7 +1123,14 @@ export default function Dashboard() {
                     <span className="text-sm font-semibold text-text">{t("engine.goAim")}</span>
                     {!proUnlocked && <Lock size={11} className="text-text-muted" />}
                   </div>
-                  <div className="text-[11px] text-emerald-500 font-medium leading-tight mt-0.5">
+                  <div
+                    className={clsx(
+                      "text-[11px] font-medium leading-tight mt-0.5",
+                      aimFailed
+                        ? "text-rose-500 dark:text-rose-400"
+                        : "text-emerald-500",
+                    )}
+                  >
                     {aimPill}
                   </div>
                 </div>
@@ -1344,19 +1357,19 @@ export default function Dashboard() {
   }
 
   return (
-    // 【APC5 任务1】全视口自适应：外层 justify-between + min-h-full 消除底部留白；
-    // 顶部标题/模式栏/A卡/B卡 shrink-0，波形卡 flex-1 吸收剩余高度，
-    // 底部三联卡由 justify-between 推到底部导航栏上沿。
-    // 移动端 gap-2.5 释放 10px 纵向余量，确保 6.1" iPhone/Android 单屏完整呈现双轨波形零裁剪。
-    <div className="flex-1 flex flex-col justify-between gap-1.5 md:gap-3.5 min-h-full min-w-0 max-w-full pb-0.5 md:pb-2">
+    // 【铁律 8 + 商业黄金比例】全屏单屏自适应、非必要不滚动：
+    // 外层 flex-1 + justify-between + min-h-full 消除底部留白；
+    // 波形卡设定合理高度上限（移动端占屏约 24%~27%），将释放出的纵向空间均衡还给顶部状态卡、
+    // 双栏指标卡与底部 Pro 智联引擎区，避免 6.1"~6.9" 大屏手机出现过高空框。
+    <div className="flex-1 flex flex-col justify-between gap-2 min-[390px]:gap-2.5 md:gap-3.5 min-h-full min-w-0 max-w-full pb-0.5 md:pb-2">
       {/* 第一层：标题 + 出站模式分段控制器 */}
-      <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight shrink-0">{t("dashboard.title")}</h1>
-      <div className="shrink-0">
+      <div className="shrink-0 space-y-1.5 min-[390px]:space-y-2">
+        <h1 className="text-[20px] md:text-[22px] leading-tight font-bold tracking-tight">{t("dashboard.title")}</h1>
         <OutboundModeSwitch />
       </div>
 
-      {/* 【v0.4.18 任务3】卡片 A：移动端紧凑内边距，确保全系竖屏单屏无滚动展示 */}
-      <div className="prism-card card-sheen rounded-2xl px-3.5 py-2.5 md:p-4 shrink-0">
+      {/* 卡片 A：连接状态与启停控制 */}
+      <div className="prism-card card-sheen rounded-2xl px-3.5 py-2.5 min-[390px]:px-4 min-[390px]:py-3 md:p-4 shrink-0">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-xs text-gray-400">
@@ -1379,7 +1392,7 @@ export default function Dashboard() {
                     ? t("status.startFailed")
                     : t("status.disconnected")}
             </div>
-            <div className="mt-0.5 truncate text-xl leading-7 md:text-3xl font-bold font-mono tracking-tight tabular-nums text-gray-100">
+            <div className="mt-0.5 min-[390px]:mt-1 truncate text-xl leading-7 min-[390px]:text-2xl min-[390px]:leading-8 md:text-3xl font-bold font-mono tracking-tight tabular-nums text-gray-100">
               {running ? formatUptime(displayUptimeSecs) : "Prism"}
             </div>
           </div>
@@ -1402,15 +1415,14 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* 【v0.4.17 任务1】卡片 B：当前节点 + 今日流量 独立双栏 Bento 网格
-          （左 7/12 ≈ 62% 展示节点与延迟，右 5/12 ≈ 38% 展示今日流量） */}
-      <div className="grid grid-cols-12 gap-2 md:gap-3 shrink-0">
+      {/* 卡片 B：当前节点 + 今日流量 独立双栏 Bento 网格 */}
+      <div className="grid grid-cols-12 gap-2 min-[390px]:gap-2.5 md:gap-3 shrink-0">
         <button
           type="button"
           onClick={nodes.length > 0 ? () => setPickerOpen(true) : undefined}
           disabled={nodes.length === 0}
           className={clsx(
-            "prism-card col-span-7 md:col-span-8 min-w-0 rounded-2xl px-3 py-2 md:p-4 text-left flex flex-col justify-between transition-all",
+            "prism-card col-span-7 md:col-span-8 min-w-0 rounded-2xl px-3 py-2 min-[390px]:px-3.5 min-[390px]:py-2.5 md:p-4 text-left flex flex-col justify-between transition-all",
             nodes.length > 0
               ? "cursor-pointer hover:border-accent/30 active:opacity-80"
               : "cursor-default"
@@ -1442,21 +1454,21 @@ export default function Dashboard() {
             )}
           </div>
           <div
-            className="mt-0.5 md:mt-1 min-w-0 truncate text-sm md:text-base font-semibold text-text"
+            className="mt-0.5 min-[390px]:mt-1 min-w-0 truncate text-sm md:text-base font-semibold text-text"
             title={displayNodeName}
           >
             {displayNodeName}
           </div>
         </button>
 
-        <div className="prism-card col-span-5 md:col-span-4 min-w-0 rounded-2xl px-3 py-2 md:p-4 flex flex-col justify-between">
+        <div className="prism-card col-span-5 md:col-span-4 min-w-0 rounded-2xl px-3 py-2 min-[390px]:px-3.5 min-[390px]:py-2.5 md:p-4 flex flex-col justify-between">
           <div className="flex items-center gap-1.5 min-w-0">
             <Activity size={14} className="shrink-0 text-[#00C7BE]" />
             <span className="text-xs font-medium text-text-muted whitespace-nowrap">
               {t("metric.todayTraffic")}
             </span>
           </div>
-          <div className="mt-0.5 md:mt-1 min-w-0 truncate text-sm md:text-base font-bold font-mono tabular-nums text-text">
+          <div className="mt-0.5 min-[390px]:mt-1 min-w-0 truncate text-sm md:text-base font-bold font-mono tabular-nums text-text">
             {formatBytes(todayBytes || 0)}
           </div>
         </div>
@@ -1484,10 +1496,8 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* 第三层：实时速率监控 + 双轨流量波形图大卡片
-          【APC5】flex-1 flex-col 弹性吸收中部剩余高度；min-h 保底大于「指标头+内边距+画布最小高度」，
-          彻底杜绝 .card-sheen overflow-hidden 在 iPhone/Android 小屏上切掉底部基线与上传波形 */}
-      <div className="flex-1 flex flex-col min-h-[126px] md:min-h-[200px]">
+      {/* 第三层：实时速率监控 + 双轨流量波形图（有界弹性高度，移动端锁定合理占比 ~24%-27%，拒绝大屏空框） */}
+      <div className="flex-1 flex flex-col min-h-[124px] max-h-[176px] min-[390px]:max-h-[192px] md:min-h-[180px] md:max-h-[260px]">
         <TrafficWaveformCard
           down={smoothDown}
           up={smoothUp}
@@ -1502,70 +1512,75 @@ export default function Dashboard() {
         />
       </div>
 
-      {/* 第四层：Go AIM / Go Lan / Go Cus Pro 引擎卡片
-          移动端单列舒展，Mac 端等高三级列矩阵 */}
-      <div className="grid grid-cols-1 gap-1.5 md:grid-cols-3 md:gap-3.5 shrink-0">
-        <EngineCard
-          icon={<Crosshair size={16} className="text-surge-green" />}
-          tone="text-surge-green"
-          name={t("engine.goAim")}
-          status={aimPill}
-          subtitle={aimDesc}
-          enabled={proUnlocked && (aim?.enabled ?? false)}
-          locked={!proUnlocked}
-          onToggle={toggleAim}
-          action={
-            proUnlocked && aim?.enabled ? (
-              <button
-                onClick={runAimProbe}
-                disabled={isAimProbing}
-                className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap disabled:opacity-50"
-              >
-                {isAimProbing ? t("dashboard.aim.probing") : t("dashboard.aim.retest")}
-              </button>
-            ) : undefined
-          }
-        />
-        <EngineCard
-          icon={<Home size={16} className="text-surge-orange" />}
-          tone="text-surge-orange"
-          name={t("engine.goLan")}
-          status={lanPill}
-          subtitle={mobileLanSubtitle}
-          enabled={proUnlocked && (lan?.enabled ?? false)}
-          locked={!proUnlocked}
-          onToggle={toggleLan}
-          action={
-            proUnlocked ? (
-              <button
-                onClick={() => setGoLanModalOpen(true)}
-                className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap"
-              >
-                {t("common.configure")}
-              </button>
-            ) : undefined
-          }
-        />
-        <EngineCard
-          icon={<Wand2 size={16} className="text-surge-purple" />}
-          tone="text-surge-purple"
-          name={t("engine.goCus")}
-          status={cusPill}
-          subtitle={t("engine.goCus.desc")}
-          enabled={proUnlocked && (cus?.enabled ?? false)}
-          locked={!proUnlocked}
-          onToggle={toggleCus}
-          action={
-            proUnlocked ? (
-              <button
-                onClick={() => navigate("/proxies?tab=goCus")}
-                className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap"
-              >
-                {t("common.configure")}
-              </button>
-            ) : undefined
-          }
-        />
+      {/* 第四层：Go AIM / Go Lan / Go Cus Pro 引擎卡片 */}
+      <div className="shrink-0 space-y-1.5 min-[390px]:space-y-2 md:space-y-0">
+        <div className="px-1 text-[11px] font-semibold tracking-wide text-text-muted md:hidden">
+          {t("dashboard.proEngines")}
+        </div>
+        <div className="grid grid-cols-1 gap-1.5 min-[390px]:gap-2.5 md:grid-cols-3 md:gap-3.5">
+          <EngineCard
+            icon={<Crosshair size={16} className="text-surge-green" />}
+            tone="text-surge-green"
+            name={t("engine.goAim")}
+            status={aimPill}
+            statusTone={aimFailed ? "error" : undefined}
+            subtitle={aimDesc}
+            enabled={proUnlocked && (aim?.enabled ?? false)}
+            locked={!proUnlocked}
+            onToggle={toggleAim}
+            action={
+              proUnlocked && aim?.enabled ? (
+                <button
+                  onClick={runAimProbe}
+                  disabled={isAimProbing}
+                  className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  {isAimProbing ? t("dashboard.aim.probing") : t("dashboard.aim.retest")}
+                </button>
+              ) : undefined
+            }
+          />
+          <EngineCard
+            icon={<Home size={16} className="text-surge-orange" />}
+            tone="text-surge-orange"
+            name={t("engine.goLan")}
+            status={lanPill}
+            subtitle={mobileLanSubtitle}
+            enabled={proUnlocked && (lan?.enabled ?? false)}
+            locked={!proUnlocked}
+            onToggle={toggleLan}
+            action={
+              proUnlocked ? (
+                <button
+                  onClick={() => setGoLanModalOpen(true)}
+                  className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap"
+                >
+                  {t("common.configure")}
+                </button>
+              ) : undefined
+            }
+          />
+          <EngineCard
+            icon={<Wand2 size={16} className="text-surge-purple" />}
+            tone="text-surge-purple"
+            name={t("engine.goCus")}
+            status={cusPill}
+            subtitle={t("engine.goCus.desc")}
+            enabled={proUnlocked && (cus?.enabled ?? false)}
+            locked={!proUnlocked}
+            onToggle={toggleCus}
+            action={
+              proUnlocked ? (
+                <button
+                  onClick={() => navigate("/proxies?tab=goCus")}
+                  className="text-xs font-medium px-2.5 py-1 rounded-lg bg-accent/10 text-accent hover:bg-accent/20 transition-colors whitespace-nowrap"
+                >
+                  {t("common.configure")}
+                </button>
+              ) : undefined
+            }
+          />
+        </div>
       </div>
 
       {/* 节点选择器弹窗：Portal 挂载至 body，点击「当前节点」指标卡打开，按延迟从低到高排列 */}
@@ -1653,6 +1668,7 @@ function EngineCard({
   icon,
   name,
   status,
+  statusTone,
   subtitle,
   enabled,
   onToggle,
@@ -1663,6 +1679,7 @@ function EngineCard({
   icon: ReactNode;
   name: string;
   status: string;
+  statusTone?: "error";
   subtitle: string;
   enabled: boolean;
   onToggle: (v: boolean) => void;
@@ -1670,9 +1687,10 @@ function EngineCard({
   locked?: boolean;
   tone?: string;
 }) {
+  const isErrorTone = statusTone === "error" && enabled;
   return (
     <div
-      className={`prism-card card-sheen flex flex-col gap-0.5 md:gap-1.5 py-2 px-3 md:p-4 rounded-2xl transition-all ${
+      className={`prism-card card-sheen flex flex-col gap-0.5 min-[390px]:gap-1 md:gap-1.5 py-2 min-[390px]:py-2.5 px-3 min-[390px]:px-3.5 md:p-4 rounded-2xl transition-all ${
         locked ? "select-none cursor-not-allowed" : "hover:border-accent/35"
       }`}
     >
@@ -1693,16 +1711,22 @@ function EngineCard({
         <span
           className={clsx(
             "inline-flex min-w-0 items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-full font-medium whitespace-nowrap overflow-hidden",
-            enabled
-              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-              : "bg-surface-elevated text-gray-500"
+            isErrorTone
+              ? "bg-rose-500/12 text-rose-500 dark:text-rose-400"
+              : enabled
+                ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                : "bg-surface-elevated text-gray-500"
           )}
           title={status}
         >
           <span
             className={clsx(
               "w-1.5 h-1.5 shrink-0 rounded-full",
-              enabled ? "bg-emerald-500 animate-pulse" : "bg-gray-500"
+              isErrorTone
+                ? "bg-rose-500"
+                : enabled
+                  ? "bg-emerald-500 animate-pulse"
+                  : "bg-gray-500"
             )}
           />
           <span className="truncate">{status}</span>
@@ -1813,9 +1837,9 @@ function TrafficWaveformCard({
   const strokeWidth = desktop ? 2.15 : 2;
 
   return (
-    <div className="prism-card card-sheen flex-1 flex flex-col justify-between rounded-2xl p-2.5 md:p-4">
+    <div className="prism-card card-sheen flex-1 flex flex-col justify-between rounded-2xl px-3.5 py-2.5 md:p-4">
       {/* 顶部：左右严格对称 2 等分网格，中间细分隔线 */}
-      <div className="grid grid-cols-2 gap-3 pb-1.5 md:pb-3 border-b border-border shrink-0">
+      <div className="grid grid-cols-2 gap-3 pb-2 md:pb-3 border-b border-border shrink-0">
         {/* 左栏：下载 */}
         <div className="flex min-w-0 flex-col justify-between overflow-hidden">
           <div className="flex min-w-0 items-center justify-between gap-1.5 overflow-hidden">
@@ -1867,10 +1891,10 @@ function TrafficWaveformCard({
         </div>
       </div>
 
-      {/* 下部：1:1 真实像素无边框双轨波形画布（对齐 Surge / Shadowrocket 极简风格：去除嵌套内框，呼吸感更强） */}
+      {/* 下部：1:1 真实像素无边框双轨波形画布（有界比例，去除嵌套内框与过高空框） */}
       <div
         ref={canvasRef}
-        className="relative flex-1 min-h-[54px] md:min-h-[120px] mt-1.5 md:mt-2.5 w-full overflow-hidden"
+        className="relative flex-1 min-h-[54px] max-h-[92px] min-[390px]:max-h-[104px] md:min-h-[110px] md:max-h-[168px] mt-1.5 min-[390px]:mt-2 md:mt-2.5 w-full overflow-hidden"
       >
         <svg
           viewBox={`0 0 ${W} ${H}`}

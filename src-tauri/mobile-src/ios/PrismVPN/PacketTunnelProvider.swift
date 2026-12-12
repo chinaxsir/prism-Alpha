@@ -288,6 +288,9 @@ private var systemDefaultIsCellular: Bool = false
 /// 绑定到残留旧 IP 的 en0（log11 WG network is unreachable 根因）。
 private var systemDefaultUsesWifi: Bool = false
 private var prismPathMonitor: NWPathMonitor?
+private let initialPathSem = DispatchSemaphore(value: 0)
+private let initialPathLock = NSLock()
+private var initialPathReady = false
 
 /// 启动常驻 NWPathMonitor（幂等），实时记录系统默认路由使用的物理网卡
 private func startSystemPathMonitor() {
@@ -310,10 +313,31 @@ private func startSystemPathMonitor() {
                 !$0.name.hasPrefix("utun") && !$0.name.hasPrefix("ipsec")
                     && !$0.name.hasPrefix("ppp") && !$0.name.hasPrefix("llw")
                     && !$0.name.hasPrefix("awdl") && !$0.name.hasPrefix("lo")
+                    && !$0.name.hasPrefix("bridge") && !$0.name.hasPrefix("anpi")
+                    && !$0.name.hasPrefix("ap")
             }?.name ?? ""
         }
+        initialPathLock.lock()
+        let shouldSignal = !initialPathReady
+        if shouldSignal {
+            initialPathReady = true
+        }
+        initialPathLock.unlock()
+        if shouldSignal {
+            initialPathSem.signal()
+        }
     }
-    monitor.start(queue: DispatchQueue(label: "com.prism.proxy.pathMonitor", qos: .utility))
+    monitor.start(queue: DispatchQueue(label: "com.prism.proxy.pathMonitor", qos: .userInitiated))
+}
+
+/// 冷启动时最多等待 timeoutMs 让 NWPathMonitor 送达首帧系统路由快照（通常 2~10ms），
+/// 避免 startTunnel 在默认路由尚未就绪时盲选残留 en0，引发 2.5s 后切网软重启打断 Go AIM 首轮快筛。
+private func waitForInitialSystemPath(timeoutMs: Int = 120) {
+    initialPathLock.lock()
+    let ready = initialPathReady
+    initialPathLock.unlock()
+    guard !ready else { return }
+    _ = initialPathSem.wait(timeout: .now() + .milliseconds(timeoutMs))
 }
 
 /// 【APP40 任务2】内网档案侧车元数据（golan_profiles.json 的单条记录）。
@@ -535,7 +559,7 @@ private func findActivePhysicalInterface() -> PhysicalInterface {
 
         if isUp && !isLoopback, let addr = current.pointee.ifa_addr, isRoutableAddress(addr) {
             let name = String(cString: current.pointee.ifa_name)
-            if !name.hasPrefix("utun") && !name.hasPrefix("ipsec") && !name.hasPrefix("ppp") && !name.hasPrefix("llw") && !name.hasPrefix("awdl") && !name.hasPrefix("lo") {
+            if !name.hasPrefix("utun") && !name.hasPrefix("ipsec") && !name.hasPrefix("ppp") && !name.hasPrefix("llw") && !name.hasPrefix("awdl") && !name.hasPrefix("lo") && !name.hasPrefix("bridge") && !name.hasPrefix("anpi") && !name.hasPrefix("ap") {
                 let idx = if_nametoindex(name)
                 if idx > 0 {
                     if name == "en0" {
@@ -925,13 +949,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping (Error?) -> Void
     ) {
         prismProviderRef = self
-        // 【APP-2】启动常驻 NWPathMonitor（幂等），供 findActivePhysicalInterface
-        // 精准识别系统默认路由网卡（弱 Wi-Fi 自动切走 / 双卡 VoLTE 场景）
+        // 【APP-2】启动常驻 NWPathMonitor（幂等），短暂等待首帧路由快照落定后再选物理网卡，
+        // 避免冷启动瞬间误选残留网卡导致 2.5s 后切网软重启中断在途测速与首包连接。
         startSystemPathMonitor()
-        // 【APP-3】事件驱动切网检测（替代 3 秒轮询定时器）
-        startNetworkPathMonitor()
+        waitForInitialSystemPath(timeoutMs: 120)
         let phy = findActivePhysicalInterface()
         activeBoundInterface = phy.name
+        activeBoundIPv4 = phy.ipv4
+        // 【APP-3】事件驱动切网检测（替代 3 秒轮询定时器）
+        startNetworkPathMonitor()
 
         if let configPath = (protocolConfiguration as? NETunnelProviderProtocol)?
             .providerConfiguration?["config_path"] as? String,
@@ -1041,6 +1067,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.vpnQueue.async { [weak self] in
                     guard let self = self else { return }
+                    self.writeExtLog(
+                        "INFO",
+                        "[Start] 隧道已就绪: 网卡=\(currentPhy.name) ipv4=\(currentPhy.ipv4.isEmpty ? "-" : currentPhy.ipv4) 模式=\(self.currentOutboundMode())"
+                    )
                     self.writeGoLanExtLog(sanitizedConfig)
                     self.scheduleGoLanWarmup(sanitizedConfig: sanitizedConfig)
                 }
@@ -2600,10 +2630,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let cacheDBURL = workDir.appendingPathComponent("cache.db")
         try? FileManager.default.removeItem(at: cacheDBURL)
 
-        // 【APP35 任务2.1】物理网卡名以 getifaddrs 扫描为准（不受 utun 是否
-        // 已启动影响），go-lan-home / direct / 各代理节点的 bind_interface
-        // 全部以此为准（不再使用全局 route.default_interface）。
-        let physIfName = findPhysicalInterfaceName()
+        // 【APP35 任务2.1】优先锁定调用方传入的活跃物理网卡名，保证 activeBoundInterface、
+        // route.default_interface 与各出站 bind_interface 严格一致；仅当未传入时再扫描。
+        let physIfName = !phyName.isEmpty ? phyName : findPhysicalInterfaceName()
 
         // 【APP70 任务2.1】QUIC 阻断已统一由 Rust config_builder 依据
         // settings.block_quic 生成；扩展层只读取、绝不重复生成。此处仅

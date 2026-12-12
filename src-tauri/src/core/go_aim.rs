@@ -82,8 +82,16 @@ const PER_NODE_PLATFORM_CONCURRENCY: usize = 4;
 const SCREEN_BATCH_SIZE: usize = 6;
 #[cfg(not(target_os = "ios"))]
 const SCREEN_BATCH_SIZE: usize = 8;
-/// 【APP80 任务2.1.2】阶段1 单次测速超时（3500ms，与「⚡ 测速」按钮一致）
+/// 【APP80 任务2.1.2】阶段1 测速超时上限（3500ms，与「⚡ 测速」按钮一致）
+#[allow(dead_code)]
 const SCREEN_TIMEOUT_MS: u64 = 3500;
+/// 阶段1 主测速超时（2200ms）：为单节点外层看门狗留出备选重试预算
+const SCREEN_PRIMARY_TIMEOUT_MS: u64 = 2200;
+/// 阶段1 备选重试超时（2400ms）：主测（Cloudflare 204）超时或受限时切换 gstatic 204
+const SCREEN_RETRY_TIMEOUT_MS: u64 = 2400;
+/// 阶段1 单节点外层硬超时（5600ms > 主测 2200ms + 备测 2400ms + 1000ms 余量），
+/// 根治旧版 2800ms < 3500ms 在主测尚未返回前即腰斩协程、导致备选 URL 从未执行的全量误杀缺陷
+const SCREEN_OUTER_TIMEOUT_MS: u64 = 5600;
 /// 【APP80 任务2.1.2】阶段1 主测速 URL：与「⚡ 测速」按钮完全相同的
 /// Cloudflare generate_204（任何出口都应 204）
 const SCREEN_URL: &str = "http://cp.cloudflare.com/generate_204";
@@ -1657,6 +1665,8 @@ async fn probe_all(
                 .collect()
         })
         .unwrap_or_default();
+    let first_screen_err: Arc<parking_lot::Mutex<Option<String>>> =
+        Arc::new(parking_lot::Mutex::new(None));
     // 【APP75 任务3.1】阶段1 严禁历史缓存延迟冒充本轮存活：
     // 只有本轮实时测速成功（delay > 0）才允许进入深度检测队列。此处不再
     // 读取 aim_results 的历史延迟，主备两次实时测速均失败即 ScreenedDead。
@@ -1664,6 +1674,7 @@ async fn probe_all(
         use futures_util::StreamExt as _;
         let sem = Arc::new(tokio::sync::Semaphore::new(SCREEN_BATCH_SIZE));
         let ep_map_c = ep_map.clone();
+        let err_slot_c = first_screen_err.clone();
         // 【APP84 任务2.1】阶段一复用「全量测速」的 60 秒内新鲜结果：
         // 内核刚启动时 commands.rs 的 test_all_delays 与 Go AIM 会同时抢
         // Clash API，28 个正常节点在队列里被挤成 0ms 假死（diagnostic-log
@@ -1687,6 +1698,7 @@ async fn probe_all(
                 let api = api.clone();
                 let sem = sem.clone();
                 let ep_map = ep_map_c.clone();
+                let err_slot = err_slot_c.clone();
                 let cached = fresh_delays.get(&name).copied();
                 async move {
                     // 已在本轮全量测速中测出的节点直接复用，不占用并发许可
@@ -1694,13 +1706,11 @@ async fn probe_all(
                         return (name, Some(d));
                     }
                     let _permit = sem.acquire_owned().await.ok();
-                    // 【v0.4.16 任务1】每节点 stage-1 快筛硬超时 2800ms：
-                    // 死节点会让 Clash API /delay 在底层 TCP 重传上挂起数秒，
-                    // 47 节点并发 8 最坏 253s。硬超时包住「真实测速逻辑」
-                    // （permit 已获取，排队等待时间不计入），超时节点本轮
-                    // 回退历史延迟，绝不阻塞整轮。
-                    let timed =
-                        tokio::time::timeout(std::time::Duration::from_millis(2800), async {
+                    // 每节点阶段1 外层看门狗硬超时 5600ms（覆盖主测 2200ms + 备测 2400ms + 调度余量），
+                    // 既防死节点无限挂起，又确保主测超时时备选 204 端点必被完整执行。
+                    let timed = tokio::time::timeout(
+                        std::time::Duration::from_millis(SCREEN_OUTER_TIMEOUT_MS),
+                        async {
                             if let Some((server, port)) = ep_map.get(&name) {
                                 // 预览模式：离线 TCP 握手测速
                                 crate::ipc::commands::measure_offline_node_delay(
@@ -1710,29 +1720,59 @@ async fn probe_all(
                                 )
                                 .await
                             } else {
-                                // 【APP80 任务2.1.2】与「⚡ 测速」同源的稳健快筛：
-                                // 先 cp.cloudflare.com，未响应再 gstatic 重试 1 次；
-                                // 仍失败者由下方调用方回退到 state.node_delays 的
-                                // 有效历史延迟，绝不轻易判死。
-                                let first = api
-                                    .test_delay(&name, SCREEN_URL, SCREEN_TIMEOUT_MS as u32)
-                                    .await;
-                                if matches!(first, Some(d) if d > 0 && d < PROBE_MAX_DELAY_MS) {
-                                    first
-                                } else {
-                                    api.test_delay(
+                                // 双端点稳健快筛：先 cp.cloudflare.com（2200ms），未响应再 gstatic（2400ms）重试 1 次
+                                match api
+                                    .test_delay_diagnostic(
                                         &name,
-                                        SCREEN_RETRY_URL,
-                                        SCREEN_TIMEOUT_MS as u32,
+                                        SCREEN_URL,
+                                        SCREEN_PRIMARY_TIMEOUT_MS as u32,
                                     )
                                     .await
+                                {
+                                    Ok(d) if d > 0 && d < PROBE_MAX_DELAY_MS => Some(d),
+                                    first_res => {
+                                        let retry_res = api
+                                            .test_delay_diagnostic(
+                                                &name,
+                                                SCREEN_RETRY_URL,
+                                                SCREEN_RETRY_TIMEOUT_MS as u32,
+                                            )
+                                            .await;
+                                        match retry_res {
+                                            Ok(d) if d > 0 && d < PROBE_MAX_DELAY_MS => Some(d),
+                                            other => {
+                                                let mut slot = err_slot.lock();
+                                                if slot.is_none() {
+                                                    let first_e = first_res
+                                                        .err()
+                                                        .unwrap_or_else(|| "主测无效延迟".into());
+                                                    let retry_e = other
+                                                        .err()
+                                                        .unwrap_or_else(|| "备测无效延迟".into());
+                                                    *slot = Some(format!(
+                                                        "主测={first_e}；备测={retry_e}"
+                                                    ));
+                                                }
+                                                None
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     let delay = match timed {
                         Ok(d) => d,
-                        Err(_) => None,
+                        Err(_) => {
+                            let mut slot = err_slot.lock();
+                            if slot.is_none() {
+                                *slot = Some(format!(
+                                    "阶段1外层看门狗超时({SCREEN_OUTER_TIMEOUT_MS}ms)"
+                                ));
+                            }
+                            None
+                        }
                     };
                     (name, delay)
                 }
@@ -1867,6 +1907,109 @@ async fn probe_all(
             }
         }
     }
+    // 若全量快筛 0 存活且隧道仍在运行：短暂等待 700ms（给 iOS 切网软重启/首帧路由收敛收口），
+    // 再用低并发 3 路对最多 6 个节点做一次 gstatic + HTTPS Cloudflare 复测，避免启动窗口瞬时抖动全军覆没。
+    if alive.is_empty()
+        && !preview_mode
+        && is_running(state)
+        && !generation_changed(state)
+        && state.settings.read().go_aim_enabled
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        if state.settings.read().go_aim_enabled && is_running(state) && !generation_changed(state) {
+            use futures_util::StreamExt as _;
+            let rescue_api = state.kernel_api();
+            let mut rescue_targets: Vec<String> = Vec::with_capacity(6);
+            if let Some(sel) = selected_node.as_ref()
+                && nodes.iter().any(|(n, _)| n == sel)
+            {
+                rescue_targets.push(sel.clone());
+            }
+            for (n, _) in &nodes {
+                if rescue_targets.len() >= 6 {
+                    break;
+                }
+                if !rescue_targets.contains(n) {
+                    rescue_targets.push(n.clone());
+                }
+            }
+            let rescue_err_slot = first_screen_err.clone();
+            let mut rescue_stream = futures_util::stream::iter(rescue_targets)
+                .map(move |name| {
+                    let api = rescue_api.clone();
+                    let err_slot = rescue_err_slot.clone();
+                    async move {
+                        let d = match api
+                            .test_delay_diagnostic(&name, SCREEN_RETRY_URL, 2600)
+                            .await
+                        {
+                            Ok(ms) if ms > 0 && ms < PROBE_MAX_DELAY_MS => Some(ms),
+                            _ => match api
+                                .test_delay_diagnostic(&name, SCREEN_PROBE_RETRY_URL, 2600)
+                                .await
+                            {
+                                Ok(ms) if ms > 0 && ms < PROBE_MAX_DELAY_MS => Some(ms),
+                                Err(e) => {
+                                    *err_slot.lock() = Some(format!("收敛复测={e}"));
+                                    None
+                                }
+                                Ok(_) => None,
+                            },
+                        };
+                        (name, d)
+                    }
+                })
+                .buffer_unordered(3);
+            let mut rescued_count = 0usize;
+            while let Some((name, maybe_delay)) = rescue_stream.next().await {
+                if let Some(d) = maybe_delay {
+                    rescued_count += 1;
+                    alive.push((name.clone(), d));
+                    unmeasured.retain(|x| x != &name);
+                    state.record_node_delays(std::iter::once((name.clone(), d as u32)));
+                    let _ = app.emit("delays://updated", serde_json::json!({ name.clone(): d }));
+                    let placeholder = AimNodeResult {
+                        node_name: name.clone(),
+                        unlocked_tags: vec![],
+                        ai_unlocked: false,
+                        media_unlocked: false,
+                        score: 0,
+                        delay_ms: d,
+                        updated_at: now_secs(),
+                        probed: false,
+                        proxy_health: ProxyHealthStatus::ProxyUnknown,
+                        probe_stage: AimProbeStage::ScreenedAlive,
+                        overall_status: AimNodeOverallStatus::Unknown,
+                        probe_version: CURRENT_AIM_PROBE_VERSION,
+                        rule_version: CURRENT_AIM_RULE_VERSION,
+                        node_id: node_ids.get(&name).cloned().unwrap_or_default(),
+                        mode: Some(AimProbeMode::Fast),
+                        ..Default::default()
+                    };
+                    state
+                        .aim_results
+                        .write()
+                        .insert(name.clone(), placeholder.clone());
+                    let _ = app.emit(
+                        AIM_EVENT,
+                        serde_json::json!({ "name": name, "result": placeholder }),
+                    );
+                }
+            }
+            if rescued_count > 0 {
+                {
+                    let mut p = state.aim_progress.lock();
+                    p.fast_alive += rescued_count;
+                    p.failed_count = p.failed_count.saturating_sub(rescued_count);
+                    p.recompute_aim();
+                }
+                crate::core::logger::info(
+                    crate::core::logger::MOD_NODE,
+                    &format!("[GoAim] 隧道收敛后复测恢复 {rescued_count} 个存活节点"),
+                );
+            }
+        }
+    }
     let alive = AimPriorityQueue::new(
         alive,
         selected_node.as_deref(),
@@ -1875,6 +2018,14 @@ async fn probe_all(
     );
     let alive_count = alive.len();
     if alive.is_empty() {
+        let diag = first_screen_err
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "全部节点测速超时".to_string());
+        crate::core::logger::warn(
+            crate::core::logger::MOD_NODE,
+            &format!("[GoAim] 阶段1 快筛后无存活节点（采样诊断：{diag}）"),
+        );
         return Err("阶段1 快筛后无存活节点".into());
     }
     tracing::info!("[go-aim] 阶段1 快筛完成：{} 个节点存活", alive.len());
@@ -6918,5 +7069,15 @@ mod tests {
             "TASK_TIMEOUT 必须记录真实耗时，严禁显示 elapsed=0ms: {:?}",
             res.elapsed_ms
         );
+    }
+
+    #[test]
+    fn screen_timeout_budget_covers_primary_and_retry() {
+        assert!(
+            SCREEN_OUTER_TIMEOUT_MS >= SCREEN_PRIMARY_TIMEOUT_MS + SCREEN_RETRY_TIMEOUT_MS + 600,
+            "阶段1 外层看门狗({SCREEN_OUTER_TIMEOUT_MS}ms) 必须大于主测({SCREEN_PRIMARY_TIMEOUT_MS}ms) + 备测({SCREEN_RETRY_TIMEOUT_MS}ms) + 调度余量，避免主测未完即腰斩导致备选 204 从未执行"
+        );
+        assert!(SCREEN_PRIMARY_TIMEOUT_MS < PROBE_MAX_DELAY_MS);
+        assert!(SCREEN_RETRY_TIMEOUT_MS < PROBE_MAX_DELAY_MS);
     }
 }

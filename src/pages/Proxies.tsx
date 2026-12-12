@@ -656,20 +656,21 @@ export default function Proxies() {
     totalCount > 0
       ? Math.min(100, Math.round((delayDone * 100) / totalCount))
       : 0;
+  // 【APP71 任务2.4/2.5】双阶段看板文案与并发槽位实时详情
+  const aimPhase = aimProgress.phase ?? "";
   /// 【APP73 任务3.4】AIM 支持节点：综合评分 > 0（ACCESSIBLE 起步）
   const supportedAimCount = nodes.filter(
     (n) => aimScoreOf(aimResults[n.name]) > 0 && isValidDelay(lastDelay(n)),
   ).length;
   const aimDone = isAimProbing ? aimProgress.done : testedCount;
-  const aimPct = aimRunning
-    ? aimProgress.percent
-    : totalCount > 0
-      ? Math.min(100, Math.round((aimDone * 100) / totalCount))
-      : 0;
+  const aimPct =
+    aimRunning || aimPhase === "ERROR" || aimPhase === "CANCELLED"
+      ? aimProgress.percent
+      : totalCount > 0
+        ? Math.min(100, Math.round((aimDone * 100) / totalCount))
+        : 0;
   const progressPct = isProAimMode ? aimPct : delayPct;
 
-  // 【APP71 任务2.4/2.5】双阶段看板文案与并发槽位实时详情
-  const aimPhase = aimProgress.phase ?? "";
   const aimPhaseText =
     aimPhase === "SCREEN"
       ? t("proxies.aimBoard.screen")
@@ -942,9 +943,11 @@ export default function Proxies() {
           <span
             className={clsx(
               "block h-full rounded-full transition-all",
-              isProAimMode
-                ? "bg-[#24B414] dark:bg-[#30D158]"
-                : "bg-[#007AFF] dark:bg-[#0A84FF]",
+              isProAimMode && aimPhase === "ERROR"
+                ? "bg-rose-500"
+                : isProAimMode
+                  ? "bg-[#24B414] dark:bg-[#30D158]"
+                  : "bg-[#007AFF] dark:bg-[#0A84FF]",
             )}
             style={{ width: `${progressPct}%` }}
           />

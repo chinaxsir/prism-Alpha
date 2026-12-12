@@ -1516,8 +1516,13 @@ impl KernelApi {
         Ok(())
     }
 
-    /// 单节点测延迟：GET /proxies/{name}/delay，返回毫秒数；超时/失败返回 None
-    pub async fn test_delay(&self, name: &str, url: &str, timeout_ms: u32) -> Option<u64> {
+    /// 单节点测延迟（含脱敏失败原因）：GET /proxies/{name}/delay，返回毫秒数或简明诊断原因
+    pub async fn test_delay_diagnostic(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u32,
+    ) -> std::result::Result<u64, String> {
         let resp = self
             .authed(shared_client().get(format!(
                 "{}/proxies/{}/delay",
@@ -1531,9 +1536,37 @@ impl KernelApi {
             .timeout(Duration::from_millis(timeout_ms as u64 + 2000))
             .send()
             .await
-            .ok()?;
-        let json = resp.json::<serde_json::Value>().await.ok()?;
-        json.get("delay").and_then(|d| d.as_u64())
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "请求内核测速超时".to_string()
+                } else if e.is_connect() {
+                    "无法连接本地内核控制端口".to_string()
+                } else {
+                    format!("内核测速请求异常: {e}")
+                }
+            })?;
+        let status = resp.status();
+        let json = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|_| format!("HTTP {}（响应解析失败）", status.as_u16()))?;
+        if let Some(delay) = json.get("delay").and_then(|d| d.as_u64())
+            && delay > 0
+        {
+            return Ok(delay);
+        }
+        let msg = json
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("节点超时或无响应");
+        Err(format!("HTTP {} ({msg})", status.as_u16()))
+    }
+
+    /// 单节点测延迟：GET /proxies/{name}/delay，返回毫秒数；超时/失败返回 None
+    pub async fn test_delay(&self, name: &str, url: &str, timeout_ms: u32) -> Option<u64> {
+        self.test_delay_diagnostic(name, url, timeout_ms).await.ok()
     }
 }
 
@@ -1678,8 +1711,17 @@ pub(crate) async fn auto_select_best_proxy(
         (aim_rank, delay_rank)
     });
 
-    let best =
-        test_fastest_bounded(api, &ordered, PRIMARY_URL, FALLBACK_URL, TEST_TIMEOUT_MS).await;
+    let (best, wave_alive) = test_fastest_bounded_with_alive(
+        api,
+        &ordered,
+        PRIMARY_URL,
+        FALLBACK_URL,
+        TEST_TIMEOUT_MS,
+    )
+    .await;
+    if !wave_alive.is_empty() {
+        state.record_node_delays(wave_alive);
+    }
     let (node, delay) = best.context("所有节点真实测速均超时，保持当前选择")?;
 
     // 同步主组、GLOBAL 与全部其他非内置 Selector，防止规则走子分组回退死节点
@@ -1839,17 +1881,14 @@ async fn run_node_failover(api: KernelApi, final_group: String, app_handle: AppH
     }
 }
 
-/// 分波有界并发真实代理测速（Clash API `/proxies/{tag}/delay`）：
-/// - iOS 限制每波 6 路并发（守住 50MB Jetsam 红线），其余平台 8 路；
-/// - 只要某一波测出 ≥1 个真实可用节点（delay >= 5ms），即返回该波延迟最低者，
-///   在 1–2 秒内完成死节点应急恢复，不浪费电量空等全量上百个节点。
-pub(crate) async fn test_fastest_bounded(
+/// 分波有界并发真实代理测速（同时返回该波全部存活节点延迟，供 Go AIM 阶段1 零开销复用）。
+pub(crate) async fn test_fastest_bounded_with_alive(
     api: &KernelApi,
     nodes: &[String],
     primary_url: &str,
     fallback_url: &str,
     timeout_ms: u32,
-) -> Option<(String, u64)> {
+) -> (Option<(String, u64)>, Vec<(String, u32)>) {
     #[cfg(target_os = "ios")]
     const WAVE_SIZE: usize = 6;
     #[cfg(not(target_os = "ios"))]
@@ -1877,18 +1916,37 @@ pub(crate) async fn test_fastest_bounded(
             });
         }
         let mut wave_best: Option<(String, u64)> = None;
+        let mut wave_alive: Vec<(String, u32)> = Vec::new();
         while let Some(res) = set.join_next().await {
-            if let Ok(Some((name, delay))) = res
-                && wave_best.as_ref().is_none_or(|(_, best)| delay < *best)
-            {
-                wave_best = Some((name, delay));
+            if let Ok(Some((name, delay))) = res {
+                wave_alive.push((name.clone(), delay as u32));
+                if wave_best.as_ref().is_none_or(|(_, best)| delay < *best) {
+                    wave_best = Some((name, delay));
+                }
             }
         }
         if wave_best.is_some() {
-            return wave_best;
+            return (wave_best, wave_alive);
         }
     }
-    None
+    (None, Vec::new())
+}
+
+/// 分波有界并发真实代理测速（Clash API `/proxies/{tag}/delay`）：
+/// - iOS 限制每波 6 路并发（守住 50MB Jetsam 红线），其余平台 8 路；
+/// - 只要某一波测出 ≥1 个真实可用节点（delay >= 5ms），即返回该波延迟最低者，
+///   在 1–2 秒内完成死节点应急恢复，不浪费电量空等全量上百个节点。
+#[allow(dead_code)]
+pub(crate) async fn test_fastest_bounded(
+    api: &KernelApi,
+    nodes: &[String],
+    primary_url: &str,
+    fallback_url: &str,
+    timeout_ms: u32,
+) -> Option<(String, u64)> {
+    test_fastest_bounded_with_alive(api, nodes, primary_url, fallback_url, timeout_ms)
+        .await
+        .0
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
