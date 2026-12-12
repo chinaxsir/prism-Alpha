@@ -1721,7 +1721,7 @@ pub fn export_logs(data_dir: &std::path::Path, module_filter: Option<&str>) -> S
         (MOD_GO_AIM, "=== [Go AIM] ==="),
         (MOD_GO_LAN, "=== [Go Lan] ==="),
         (MOD_GO_CUS, "=== [Go Cus] ==="),
-        (MOD_SUB, "=== [订阅 Sub] ==="),
+        (MOD_SUB, "=== [订阅与同步 Sub] ==="),
     ];
     for (module, title) in SECTIONS {
         if module_filter.is_some_and(|f| f != *module) {
@@ -1782,7 +1782,7 @@ pub fn export_diagnostic_text_filtered(
         (MOD_GO_AIM, "=== [Go AIM] ==="),
         (MOD_GO_LAN, "=== [Go Lan] ==="),
         (MOD_GO_CUS, "=== [Go Cus] ==="),
-        (MOD_SUB, "=== [订阅 Sub] ==="),
+        (MOD_SUB, "=== [订阅与同步 Sub] ==="),
     ];
     for (module, title) in SECTIONS {
         if let Some(filter) = module_filter {
@@ -2265,7 +2265,7 @@ mod tests {
             "=== [Go AIM] ===",
             "=== [Go Lan] ===",
             "=== [Go Cus] ===",
-            "=== [订阅 Sub] ===",
+            "=== [订阅与同步 Sub] ===",
         ] {
             assert!(text.contains(title), "缺少章节 {title}");
         }

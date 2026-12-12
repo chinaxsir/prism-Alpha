@@ -1,7 +1,7 @@
 {
   "name": "prism-proxy",
   "private": true,
-  "version": "0.4.48",
+  "version": "0.4.49",
   "type": "module",
   "scripts": {
     "dev": "vite",

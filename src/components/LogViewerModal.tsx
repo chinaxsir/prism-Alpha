@@ -72,7 +72,11 @@ function normalizeCat(raw?: string | null): string {
       return "GoCus";
     case "sub":
     case "subscription":
+    case "sync":
+    case "backup":
     case "订阅":
+    case "同步":
+    case "订阅与同步":
       return "Sub";
     default:
       return "Kernel";

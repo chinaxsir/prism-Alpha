@@ -99,7 +99,7 @@ const zh: Record<string, string> = {
   "logs.filterAll": "全部",
   "logs.filterGoLan": "Go Lan",
   "logs.filterKernel": "内核",
-  "logs.filterSub": "订阅",
+  "logs.filterSub": "订阅与同步",
   "logs.filterPro": "Pro 功能",
   "logs.filterRule": "规则运行",
   "logs.filterNode": "节点连接",
@@ -358,6 +358,9 @@ const zh: Record<string, string> = {
   "pro.err.license_expired.detail": "请续费后再重新激活。",
   "pro.err.license_blocked.title": "该授权码或当前设备已被管理员禁用",
   "pro.err.license_blocked.detail": "如有疑问请联系客服申诉。",
+  "pro.err.activation_locked.title": "该授权已开启新设备激活锁",
+  "pro.err.activation_locked.detail":
+    "授权持有人已锁定新设备绑定。请先登录官网个人控制台（设备管理）临时解锁，完成激活后再重新上锁。",
   "pro.err.alpha_device_bound.title": "内测授权已绑定其他设备",
   "pro.err.alpha_device_bound.detail":
     "Alpha 内测 Key 仅支持绑定 1 台设备，客户端不支持自行解绑，请联系管理员解绑后再激活。",
@@ -368,7 +371,7 @@ const zh: Record<string, string> = {
   "pro.modules.goLan": "Go Lan · 回家内网直通",
   "pro.modules.goCus": "Go Cus · 覆写/改写/脚本",
   "pro.modules.proxySuite": "代理套件 · 实时连接与规则",
-  "pro.modules.cloudSync": "云端同步 · 多设备订阅自动同步",
+  "pro.modules.cloudSync": "云端同步 · 多设备订阅与配置自动同步",
   "pro.remainDays": "剩余 {days} 天",
   "pro.unboundBanner":
     "当前设备已在官网控制台解除绑定，Go Aim / Go Lan / Go Cus 与连接监控等 Pro 功能已自动停止。请前往「设置 → Prism Pro」重新激活。",
@@ -677,7 +680,7 @@ const en: Record<string, string> = {
   "logs.filterAll": "All",
   "logs.filterGoLan": "Go Lan",
   "logs.filterKernel": "Kernel",
-  "logs.filterSub": "Subs",
+  "logs.filterSub": "Sync & Subs",
   "logs.filterPro": "Pro Features",
   "logs.filterRule": "Rules",
   "logs.filterNode": "Nodes",
@@ -951,6 +954,9 @@ const en: Record<string, string> = {
   "pro.err.license_blocked.title":
     "This License Key or device has been disabled by the administrator",
   "pro.err.license_blocked.detail": "Contact support if you need assistance.",
+  "pro.err.activation_locked.title": "Activation Lock is enabled on this license",
+  "pro.err.activation_locked.detail":
+    "The license owner has locked new device activations. Sign in to the web console (Devices) to unlock it temporarily, then activate again.",
   "pro.err.alpha_device_bound.title":
     "Alpha license already bound to another device",
   "pro.err.alpha_device_bound.detail":
@@ -962,7 +968,7 @@ const en: Record<string, string> = {
   "pro.modules.goLan": "Go Lan · Home Intranet",
   "pro.modules.goCus": "Go Cus · Override & Script",
   "pro.modules.proxySuite": "Proxy Suite · Connections & Rules",
-  "pro.modules.cloudSync": "Cloud Sync · Multi-device Subscriptions",
+  "pro.modules.cloudSync": "Cloud Sync · Multi-device Subscriptions & Config",
   "pro.remainDays": "{days} days left",
   "pro.unboundBanner":
     "This device has been unbound from your account. Go Aim, Go Lan, Go Cus and Connection Monitor have been stopped. Re-activate in Settings → Prism Pro.",

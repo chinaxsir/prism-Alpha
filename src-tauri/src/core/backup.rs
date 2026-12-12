@@ -460,12 +460,19 @@ pub fn export_backup(
         }
     };
 
+    let subs_count = payload.subscriptions.as_ref().map_or(0, Vec::len);
+    let rules_count = payload.custom_rules.as_ref().map_or(0, Vec::len);
+    super::logger::info(
+        super::logger::MOD_SUB,
+        format!("[配置备份] 已导出本地配置（订阅 {subs_count} 条、自定义规则 {rules_count} 条）"),
+    );
+
     Ok(BackupExportResult {
         file_name,
         content,
         saved_path,
-        subscriptions_count: payload.subscriptions.as_ref().map_or(0, Vec::len),
-        custom_rules_count: payload.custom_rules.as_ref().map_or(0, Vec::len),
+        subscriptions_count: subs_count,
+        custom_rules_count: rules_count,
         go_lan_profiles_count: payload.go_lan.as_ref().map_or(0, |g| g.profiles.len()),
         go_cus_modules_count: payload.go_cus.as_ref().map_or(0, |c| c.modules.len()),
         includes_settings: payload.settings.is_some(),
@@ -691,7 +698,7 @@ pub fn apply_backup(
     current_go_cus: &mut GoCusSettings,
 ) -> Result<BackupImportResult> {
     let payload = open_payload(content, passphrase)?;
-    apply_payload(
+    let res = apply_payload(
         data_dir,
         payload,
         mode,
@@ -700,7 +707,15 @@ pub fn apply_backup(
         current_settings,
         current_go_lan,
         current_go_cus,
-    )
+    )?;
+    super::logger::info(
+        super::logger::MOD_SUB,
+        format!(
+            "[配置备份] 已从本地备份恢复配置（订阅 {} 条、自定义规则 {} 条）",
+            res.subscriptions_imported, res.custom_rules_imported
+        ),
+    );
+    Ok(res)
 }
 
 // ===== Pro / 买断会员专属云端自动备份与同步 =====
@@ -1014,8 +1029,13 @@ pub async fn push_cloud_backup(
 
     if !is_auto {
         super::logger::info(
-            super::logger::MOD_RULE,
-            format!("配置已同步至云端（版本 #{revision}）"),
+            super::logger::MOD_SUB,
+            format!("[云端同步] 配置已上传至云端（版本 #{revision}）"),
+        );
+    } else if !unchanged {
+        super::logger::info(
+            super::logger::MOD_SUB,
+            format!("[云端同步] 自动备份已同步至云端（版本 #{revision}）"),
         );
     }
 
@@ -1155,9 +1175,9 @@ pub async fn restore_cloud_backup(
     let _ = app.emit("subscriptions://changed", ());
 
     super::logger::info(
-        super::logger::MOD_RULE,
+        super::logger::MOD_SUB,
         format!(
-            "已从云端同步配置：订阅 {} 条、自定义规则 {} 条",
+            "[云端同步] 已从云端同步配置：订阅 {} 条、自定义规则 {} 条",
             result.subscriptions_imported, result.custom_rules_imported
         ),
     );
@@ -1189,6 +1209,10 @@ pub async fn delete_cloud_backup(state: &AppState) -> Result<()> {
     }
 
     save_cloud_state(&state.data_dir, &LocalCloudSyncState::default());
+    super::logger::info(
+        super::logger::MOD_SUB,
+        "[云端同步] 已清除当前账号的云端配置快照",
+    );
     Ok(())
 }
 

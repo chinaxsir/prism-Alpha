@@ -14,7 +14,7 @@ export const sanitizeKernelText = (msg: string): string =>
 
 /** 需要原样透传给业务层解析的错误码（Pro 激活 / 限流 / 反激活 / 验签 / VPN 权限引导） */
 const PRESERVE_ERROR_RE =
-  /(rate_limited:|err_code:|err_raw:|invalid_key\b|email_mismatch\b|seat_limit_reached\b|activation_failed\b|activation_throttled\b|license_expired\b|license_blocked\b|alpha_device_bound\b|signature_invalid\b|trial_unbind_not_allowed\b|alpha_unbind_not_allowed\b|unbind_not_allowed\b|server_error\b)/i;
+  /(rate_limited:|err_code:|err_raw:|invalid_key\b|email_mismatch\b|seat_limit_reached\b|activation_failed\b|activation_locked\b|activation_throttled\b|license_expired\b|license_blocked\b|alpha_device_bound\b|signature_invalid\b|trial_unbind_not_allowed\b|alpha_unbind_not_allowed\b|unbind_not_allowed\b|server_error\b)/i;
 const PRESERVE_HINTS = [
   "nevnperrordomain",
   "permission denied",

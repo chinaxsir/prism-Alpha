@@ -43,6 +43,11 @@ const LICENSE_ERROR_MAP: Record<
     titleKey: "pro.err.activation_failed.title",
     detailKey: "pro.err.activation_failed.detail",
   },
+  activation_locked: {
+    code: "activation_locked",
+    titleKey: "pro.err.activation_locked.title",
+    detailKey: "pro.err.activation_locked.detail",
+  },
   seat_limit_reached: {
     code: "seat_limit_reached",
     titleKey: "pro.err.seat_limit_reached.title",

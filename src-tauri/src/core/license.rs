@@ -1136,6 +1136,8 @@ fn map_activation_error(http: u16, machine: &str, server_msg: &str) -> Option<&'
     let hit = |words: &[&str]| words.iter().any(|w| hay.contains(w));
     if hit(&["not_found", "invalid_key", "invalid_license", "no_such"]) || http == 404 {
         Some("invalid_key")
+    } else if hit(&["activation_locked", "新设备激活锁"]) {
+        Some("activation_locked")
     } else if hit(&["alpha_device_bound", "alpha_unbind", "内测授权已绑定"]) {
         // 【APP48】内测 Key 只能绑 1 台设备；提示联系管理员解绑，绝不重复重试
         Some("alpha_device_bound")
